@@ -211,7 +211,7 @@ An endpoint registered with `body=ucall.BodyDelivery.STREAMED`, on `add_endpoint
 
 ## Batches
 
-A batch endpoint gathers matching requests from every event loop into one queue and hands them to its handler in batches, which suits work that is cheaper per request in bulk, like GPU inference.
+A pooled batch endpoint gathers matching requests from every event loop into one queue and hands them to its handler in batches, which suits work that is cheaper per request in bulk, like GPU inference.
 
 ```python
 import threading
@@ -222,7 +222,7 @@ import ucall
 server = ucall.Server(ucall.Interface("127.0.0.1:0", pipelined_requests=8))
 
 
-@server.batch("/infer", min_size=16, max_size=64, max_latency_microseconds=2_000)
+@server.pooled_batch("/infer", min_size=16, max_size=64, max_latency_microseconds=2_000)
 def infer(requests: list[ucall.Request]):
     scores = [str(len(request.body)).encode() for request in requests]
     for request, score in zip(requests, scores, strict=True):
@@ -239,11 +239,13 @@ for thread in threads:
     thread.join()
 ```
 
-`server.batch` registers the function through `add_batch_endpoint` and replaces it with its `BatchEndpoint`, which `server.batch_endpoints` lists too.
+`server.pooled_batch` registers the function through `add_pooled_batch_endpoint` and replaces it with its `PooledBatchEndpoint`, which `server.pooled_batch_endpoints` lists too.
 A batch is due as soon as `min_size` requests wait, holds at most `max_size`, and goes smaller once its oldest request waited `max_latency_microseconds`; zeros mean 1, 32 and 10 milliseconds.
 The handler runs on the thread polling the endpoint through `take_batch` or `take_batches`, never on an event loop, so a slow batch never stalls the network.
 It receives a list of `Request` objects in arrival order, and may reply in any order or keep requests to answer later from any thread.
 When the handler raises, every request it left unanswered answers 500.
+`server.local_batch` takes the same arguments, registering through `add_local_batch_endpoint`, but each event loop batches its own requests and runs the handler inside `take_call` or `take_calls`, with no thread polling the endpoint.
+It returns a `LocalBatchEndpoint`, which only counts through `statistics()` and stays out of `server.pooled_batch_endpoints`, so `server.run()` serves it, and its handler must not take calls itself.
 
 The queue holds as many requests as the interfaces admit at once, connections times pipelined requests, and refuses more with 503.
 `server.stop()` releases the requests still queued without a reply.
@@ -399,8 +401,8 @@ On the serving side, failures become replies rather than exceptions: 400 for par
 
 ## Threads & Polling
 
-The package starts no threads and needs no event loop of its own: a route handler runs on the thread inside `take_call`, `take_calls` or `run` for its event loop, a batch handler on the thread inside `take_batch` or `take_batches` for its endpoint, and a peer authorizer on the thread completing the handshake.
-Each event loop and each batch endpoint has one polling owner at a time.
+The package starts no threads and needs no event loop of its own: a route handler runs on the thread inside `take_call`, `take_calls` or `run` for its event loop, a pooled batch handler on the thread inside `take_batch` or `take_batches` for its endpoint, and a peer authorizer on the thread completing the handshake.
+Each event loop and each pooled batch endpoint has one polling owner at a time.
 `take_calls` and `take_batches` run until `server.stop()`, while `take_call` and `take_batch` return after one round, waiting up to their timeout.
 `server.stop()` works from any thread, handlers included, and wakes every polling thread; the first stop drains the requests already held, and a second cuts the replies still in flight.
 
@@ -411,7 +413,7 @@ import ucall
 
 server = ucall.Server(ucall.Interface("127.0.0.1:0", event_loops=4))
 threads = [threading.Thread(target=server.take_calls, args=(loop,)) for loop in range(server.event_loops)]
-threads += [threading.Thread(target=endpoint.take_batches) for endpoint in server.batch_endpoints]
+threads += [threading.Thread(target=endpoint.take_batches) for endpoint in server.pooled_batch_endpoints]
 for thread in threads:
     thread.start()
 server.stop()
@@ -420,7 +422,7 @@ for thread in threads:
 ```
 
 Every polling call releases the interpreter lock while it waits on the network and takes it back only to run Python code, so loops parse, route and send in parallel while Python handlers take turns on the lock; on a free-threaded interpreter they run at once.
-`server.run()` serves one event loop and no batch endpoints on the calling thread, polling in slices of 100 milliseconds so Ctrl+C raises `KeyboardInterrupt`, and the blocking client calls wait in the same slices.
+`server.run()` serves one event loop and no pooled batch endpoints on the calling thread, polling in slices of 100 milliseconds so Ctrl+C raises `KeyboardInterrupt`, and the blocking client calls wait in the same slices.
 Signals reach Python only on the main thread, so `take_calls` and `take_batches` belong on other threads.
 A `Client` belongs to the thread that created it, and any other thread calling it gets `Status.INVALID_ARGUMENT`, while a `Request` and a `Response` move freely between threads.
 Every thread that polls, replies or reads must run on a CPU supporting the resolved CPU class, so `CPUClass.SERIAL` is the safe choice on machines mixing CPU generations.

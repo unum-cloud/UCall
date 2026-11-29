@@ -43,7 +43,9 @@ struct batch_endpoint : ucall_http_batch_endpoint_handle_t {
 
     explicit batch_endpoint(allocator_t const& allocator) noexcept
         : slots(rebound_allocator<server_exchange_t*> {allocator}),
-          collected(rebound_allocator<ucall_received_http_request_t> {allocator}) {}
+          collected(rebound_allocator<ucall_received_http_request_t> {allocator}),
+          local_rows(rebound_allocator<local_row_t> {allocator}),
+          local_slots(rebound_allocator<ucall_received_http_request_t> {allocator}) {}
     batch_endpoint(batch_endpoint const&) = delete;
     batch_endpoint& operator=(batch_endpoint const&) = delete;
     batch_endpoint(batch_endpoint&&) = delete;
@@ -92,8 +94,19 @@ struct batch_endpoint : ucall_http_batch_endpoint_handle_t {
     /** Passed to @c callback unchanged. */
     void* context {};
 
-    /** Advanced by the polling owner, loaded relaxed by any thread. */
+    /** Advanced by the polling owner, or by each loop of a local endpoint; loaded relaxed. */
     ucall_batch_endpoint_statistics_t statistics {};
+
+    /** How many requests one loop's row of @c local_slots holds, a line apart from the next. */
+    struct local_row_t {
+        alignas(fu::default_alignment_k) std::size_t count;
+    };
+
+    /** One row per event loop of a local endpoint, written by that loop alone, else empty. */
+    vector<local_row_t> local_rows {};
+
+    /** @c max_batch_size request handles per loop, row after row, which each loop fires itself. */
+    vector<ucall_received_http_request_t> local_slots {};
 };
 
 template <typename network_type_>

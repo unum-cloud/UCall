@@ -200,12 +200,13 @@ Shorter segments copy, as pinning them costs more than the copy.
 Batch callbacks receive the server, a counted array of retained request handles, and the registered context, as request callbacks receive the server, one request and the context.
 The array is valid only during the callback; copy its handles into application-owned storage to defer work without copying request bytes.
 Every loop deposits into one queue per batch endpoint, so batches mix requests from all loops, and partial batches flush at their configured deadline.
+A local batch endpoint, from `ucall_server_add_http_local_batch_endpoint()`, keeps one batch per event loop instead and fires it inside `ucall_server_take_call()` on that loop, with no polling owner.
 
 The batch endpoint's polling owner can also manage the queues the batch feeds, with no thread of its own per queue.
 Each USearch, UStore and UForm executor runs one call at a time, and a deferred call on a caller-exclusive executor finishes on that executor's threads, so the owner submits one deferred call per executor and replies from the status words:
 
 ```c
-ucall_server_take_batch(&take);                     // its callback copies the request handles out
+ucall_server_take_pooled_batch(&take);              // its callback copies the request handles out
 search.completion = usearch_completion_deferred_k;  // every query of the batch, in one call
 usearch_dense_search(&search);
 read.completion = ustore_completion_deferred_k;     // every document of the batch, in one call
@@ -369,7 +370,7 @@ A completed client call has its own outcome, independent of the acceptance one, 
 
 UCall creates no threads.
 Each loop has one application polling owner, and endpoint callbacks execute synchronously on that caller.
-Each batch endpoint has one polling owner, and its callbacks execute on the thread calling `ucall_server_take_batch()` or `ucall_server_take_batches()` with the handle its registration returned.
+Each batch endpoint has one polling owner, and its callbacks execute on the thread calling `ucall_server_take_pooled_batch()` or `ucall_server_take_pooled_batches()` with the handle its registration returned.
 A deadline cannot preempt a callback.
 One owner at a time may submit, poll, or free a client, on any thread.
 CPU classes select compiled string, cryptographic, and atomic kernels once, at initialization, under the `cpu_class_ceiling` intersected with the initialization thread's capabilities.

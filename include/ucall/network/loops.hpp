@@ -471,6 +471,9 @@ struct event_loop {
     /** When the reserves a host short of more than descriptors held closed reopen, unless a
      *  connection closes first; zero when every reserve is open or shedding. */
     std::uint64_t accept_deadline {};
+
+    /** When the oldest partial local batch waiting here falls due; zero while none waits. */
+    std::uint64_t batch_due {};
     void notify() noexcept {
         // A running loop meets what was listed before it sleeps, so only a sleeper is written.
         if (atomic_ref<wake_state_t> {wake_state}.exchange(wake_state_t::notified_k, std::memory_order_acq_rel) ==

@@ -38,16 +38,17 @@ from ucall.client import (
 from ucall.library import Library
 from ucall.server import (
     Batch,
-    BatchEndpoint,
     BatchEndpointStatistics,
     Batching,
     DetachedRequest,
     EventLoopStatistics,
     FileRange,
     Interface,
+    LocalBatchEndpoint,
     Metrics,
     Peer,
     Polling,
+    PooledBatchEndpoint,
     ReplyPart,
     ReplyStream,
     Request,

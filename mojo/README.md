@@ -177,13 +177,14 @@ def score(batch: Batch):
 
 def main() raises:
     var server = Server(Library(), [Interface("127.0.0.1:0")])
-    var scores = server.batch["/score", score](Verb.POST, Batching(16, 64, 2_000))
+    var scores = server.pooled_batch["/score", score](Verb.POST, Batching(16, 64, 2_000))
     scores.take_batches()  # on its own thread, until server.stop()
 ```
 
 `Batching(min_size, max_size, max_latency_microseconds)` dispatches as soon as `min_size` requests wait, never more than `max_size` at once, and a smaller batch once the oldest waited the latency; zeros mean 1, 32 and 10 milliseconds.
-Requests from every event loop share one queue per endpoint, drained by whichever thread polls it through `take_batch` or `take_batches`; requests the handler does not take answer 500 once it returns.
+Requests from every event loop share one queue per pooled endpoint, drained by whichever thread polls it through `take_batch` or `take_batches`; requests the handler does not take answer 500 once it returns.
 `scores.statistics()` counts the batches and requests it handed out.
+`server.local_batch["/score", score](Verb.POST, batching)` takes the same handler and `Batching`, but each event loop fires its own batches inside `take_call` or `take_calls`, so no thread drains them; its `LocalBatchEndpoint` offers only `statistics()`.
 
 ## Calling
 
@@ -278,7 +279,7 @@ except error:
 ## Threads & Polling
 
 The binding starts no threads and keeps no queues; the application polls every event loop, batch endpoint and client on threads it owns.
-A route handler runs on the thread inside `take_call` or `take_calls` for its event loop, and a batch handler on the thread inside `take_batches` for its endpoint.
+A route handler runs on the thread inside `take_call` or `take_calls` for its event loop, a `pooled_batch` handler on the thread inside `take_batch` or `take_batches` for its endpoint, and a `local_batch` handler inside `take_call` or `take_calls` for the loop whose requests it holds.
 On the polling thread nothing arrives while a handler runs, so a pull finding nothing there raises `WOULD_BLOCK` instead of waiting, and a streamed body is read from another thread.
 `take_calls` runs until `server.stop()`, while `take_call` returns after one round, so a thread interleaves polling with its other work:
 

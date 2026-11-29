@@ -235,7 +235,7 @@ A pull from another thread blocks in `wait()` until the bytes arrive; on the pol
 
 ## Batches
 
-A batch endpoint gathers matching requests from every event loop into one queue and hands them to its handler in batches, which suits work that is cheaper per request in bulk, like GPU inference.
+A pooled batch endpoint gathers matching requests from every event loop into one queue and hands them to its handler in batches, which suits work that is cheaper per request in bulk, like GPU inference.
 
 ```cpp
 void infer(uc::batch_t batch) noexcept {
@@ -251,7 +251,7 @@ void infer(uc::batch_t batch) noexcept {
 uc::interface_t const interfaces[] {{.address = "127.0.0.1:0", .max_pipelined_requests = 8}};
 auto [server, server_status] = uc::server_t::make(interfaces);
 uc::batching_t const batching {.min_batch_size = 16, .max_batch_size = 64, .max_latency = std::chrono::milliseconds(2)};
-auto [endpoint, endpoint_status] = server.batch<infer>("/infer", ucall_verb_post_k, batching);
+auto [endpoint, endpoint_status] = server.pooled_batch<infer>("/infer", ucall_verb_post_k, batching);
 std::thread polling([&server] { [[maybe_unused]] uc::status_t const polled = server.take_calls(0); });
 std::thread batching_thread([&endpoint] { [[maybe_unused]] uc::status_t const taken = endpoint.take_batches(); });
 ```
@@ -261,7 +261,8 @@ The handler runs on the thread polling the endpoint through `take_batch` or `tak
 A `batch_t` holds its requests in arrival order: `take(index)` hands one over, and iterating it hands over each in turn, once, answering 500 for one passed without being taken.
 A request never taken stays unanswered until the server is destroyed, so take every one; a taken request answers 500 if it is destroyed unreplied.
 The queue holds as many requests as the interfaces admit at once, connections times pipelined requests, and refuses more with 503.
-`batch_endpoint_t::statistics` counts batches and requests, and whether each was dispatched on reaching the maximum size, the minimum size, or the latency.
+`pooled_batch_endpoint_t::statistics` counts batches and requests, and whether each was dispatched on reaching the maximum size, the minimum size, or the latency.
+`local_batch` takes the same handlers and `batching_t`, but each event loop fires its own batches inside `take_call` or `take_calls`, so no thread drains them and the handler may reply there; its `local_batch_endpoint_t` offers only `statistics`.
 
 ## Calling
 
@@ -380,7 +381,7 @@ HTTP error statuses are ordinary responses.
 The interface starts no threads and needs no runtime: every callback runs on a thread the application gave to a polling call.
 
 - A route handler runs on the thread inside `take_call` or `take_calls` for the event loop that received the request.
-- A batch handler runs on the thread inside `take_batch` or `take_batches` for its endpoint, never on an event loop.
+- A `pooled_batch` handler runs on the thread inside `take_batch` or `take_batches` for its endpoint, never on an event loop, while a `local_batch` handler runs inside `take_call` or `take_calls` for the loop whose requests it holds.
 - A server's peer authorizer runs on the polling thread completing the handshake, and a client's on the client's own thread inside `take_completed` or a blocking call.
 - A deferred reply or pull finishes as its event loop polls, so its awaiter re-polls through the caller's scheduler on that same thread.
 

@@ -245,7 +245,7 @@ On the polling goroutine a pull with nothing decoded fails with `StatusWouldBloc
 
 ## Batches
 
-A batch endpoint gathers matching requests from every event loop into one queue and hands them to its handler in batches, which suits work that is cheaper per request in bulk, like GPU inference.
+A pooled batch endpoint gathers matching requests from every event loop into one queue and hands them to its handler in batches, which suits work that is cheaper per request in bulk, like GPU inference.
 
 ```go
 network := ucall.NewInterface("127.0.0.1:0")
@@ -255,7 +255,7 @@ if err != nil {
 	return err
 }
 batching := ucall.Batching{MinSize: 16, MaxSize: 64, MaxLatency: 2 * time.Millisecond}
-infer, err := server.Batch("/infer", ucall.VerbPost, batching, func(batch ucall.Batch) {
+infer, err := server.PooledBatch("/infer", ucall.VerbPost, batching, func(batch ucall.Batch) {
 	for index := range batch.Len() {
 		request := batch.Take(index)
 		body, err := request.Body()
@@ -277,7 +277,8 @@ go infer.TakeBatches()
 The handler runs on the goroutine polling the endpoint through `TakeBatch` or `TakeBatches`, never on an event loop, so a slow batch never stalls the network.
 A `Batch` holds its requests in arrival order, and `Take` hands one over, to be replied to then or later from any goroutine; a request never taken stays unanswered until the server closes.
 The queue holds as many requests as the interfaces admit at once, connections times pipelined requests, and refuses more with 503.
-`BatchEndpoint.Statistics` counts batches and requests, and whether each was dispatched on reaching `MaxSize`, on reaching `MinSize`, or once `MaxLatency` passed.
+`PooledBatchEndpoint.Statistics` counts batches and requests, and whether each was dispatched on reaching `MaxSize`, on reaching `MinSize`, or once `MaxLatency` passed.
+`Server.LocalBatch` takes the same handler and `Batching`, but each event loop fires its own batches inside `TakeCall` or `TakeCalls`, so no goroutine drains them and the handler may reply there; its `LocalBatchEndpoint` offers only `Statistics`.
 
 ## Calling
 
@@ -435,7 +436,7 @@ A request or response lookup that finds nothing fails with `StatusNotFound` besi
 The package starts no goroutines: every callback runs on a goroutine the application gave to a polling call, which stays on one thread for that call.
 
 - A route handler runs on the goroutine inside `TakeCall` or `TakeCalls` for the event loop that received the request.
-- A batch handler runs on the goroutine inside `TakeBatch` or `TakeBatches` for its endpoint, never on an event loop.
+- A `PooledBatch` handler runs on the goroutine inside `TakeBatch` or `TakeBatches` for its endpoint, never on an event loop, while a `LocalBatch` handler runs inside `TakeCall` or `TakeCalls` for the loop whose requests it holds.
 - A server's peer authorizer runs on the polling goroutine completing the handshake, and a client's on the goroutine inside `TakeCompleted` or a blocking call.
 
 Each event loop and each batch endpoint has one polling owner at a time.

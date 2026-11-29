@@ -27,13 +27,16 @@ struct ucall_server_handle_t {
     struct api_t {
         void (*free)(ucall_server_t);
         void (*stop)(ucall_server_t);
+        void (*bind_client)(ucall_client_init_t*);
         void (*take_call)(ucall_server_take_call_t*);
         void (*take_calls)(ucall_server_take_calls_t*);
         void (*event_loop_statistics)(ucall_server_event_loop_statistics_t*);
-        void (*take_batch)(ucall_server_take_batch_t*);
-        void (*take_batches)(ucall_server_take_batches_t*);
-        void (*batch_endpoint_statistics)(ucall_server_batch_endpoint_statistics_t*);
         void (*add_http_endpoint)(ucall_server_add_http_endpoint_t*);
+        void (*add_http_pooled_batch_endpoint)(ucall_server_add_http_pooled_batch_endpoint_t*);
+        void (*add_http_local_batch_endpoint)(ucall_server_add_http_local_batch_endpoint_t*);
+        void (*take_pooled_batch)(ucall_server_take_pooled_batch_t*);
+        void (*take_pooled_batches)(ucall_server_take_pooled_batches_t*);
+        void (*batch_endpoint_statistics)(ucall_server_batch_endpoint_statistics_t*);
         ucall_verb_t (*request_verb)(ucall_server_t, ucall_received_http_request_t);
         void (*request_path)(ucall_server_request_path_t*);
         std::size_t (*request_path_segments_count)(ucall_server_t, ucall_received_http_request_t);
@@ -46,17 +49,15 @@ struct ucall_server_handle_t {
         void (*request_query)(ucall_server_request_query_t*);
         void (*request_peer)(ucall_server_request_peer_t*);
         void (*request_body)(ucall_server_request_body_t*);
+        void (*request_body_chunk)(ucall_server_request_body_chunk_t*);
+        std::size_t (*request_parts_count)(ucall_server_t, ucall_received_http_request_t);
+        void (*request_part)(ucall_server_request_part_t*);
         void (*reply_content)(ucall_server_reply_content_t*);
         void (*reply_error)(ucall_server_reply_error_t*);
-        void (*add_http_batch_endpoint)(ucall_server_add_http_batch_endpoint_t*);
         void (*reply_vectored)(ucall_server_reply_vectored_t*);
         void (*reply_begin)(ucall_server_reply_begin_t*);
         void (*reply_append)(ucall_server_reply_append_t*);
         void (*reply_end)(ucall_server_reply_end_t*);
-        void (*request_body_chunk)(ucall_server_request_body_chunk_t*);
-        std::size_t (*request_parts_count)(ucall_server_t, ucall_received_http_request_t);
-        void (*request_part)(ucall_server_request_part_t*);
-        void (*bind_client)(ucall_client_init_t*);
     };
 
     /** The verbs of the instantiation that created this server, set once at initialization. */
@@ -99,6 +100,10 @@ enum class server_stage_t : std::uint32_t { serving_k, draining_k, cutting_k };
  *  each on a listener of its own in one @c SO_REUSEPORT group, which Linux spreads connections
  *  across by a hash of each peer's address. */
 enum class listen_queues_t : std::uint8_t { shared_k, per_loop_k };
+
+/** Whether a batch endpoint gathers every loop's requests in one ring its polling owner drains, or
+ *  each loop's in a row of its own, which that loop fires on itself. */
+enum class batch_queues_t : std::uint8_t { pooled_k, local_k };
 
 /** Where a socket is: none yet, a client's connect in flight, the Noise handshake and the
  *  authorizer, which plaintext passes at once, or open for requests and replies. Closing, which any

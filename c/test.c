@@ -448,10 +448,10 @@ static void test_handle_refusals(void) {
                  .event_loop_index = 1, .statistics = &loop_statistics);
     expect_call_(ucall_status_success_k, ucall_server_event_loop_statistics, .server = server,
                  .statistics = &loop_statistics);
-    expect_call_(ucall_status_uninitialized_k, ucall_server_take_batch, .server = NULL);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_take_batch, .server = server, .endpoint = NULL);
-    expect_call_(ucall_status_uninitialized_k, ucall_server_take_batches, .server = NULL);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_take_batches, .server = server, .endpoint = NULL);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_take_pooled_batch, .server = NULL);
+    expect_call_(ucall_status_invalid_argument_k, ucall_server_take_pooled_batch, .server = server, .endpoint = NULL);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_take_pooled_batches, .server = NULL);
+    expect_call_(ucall_status_invalid_argument_k, ucall_server_take_pooled_batches, .server = server, .endpoint = NULL);
     expect_call_(ucall_status_uninitialized_k, ucall_server_batch_endpoint_statistics, .server = NULL,
                  .statistics = &batch_statistics);
     expect_call_(ucall_status_invalid_argument_k, ucall_server_batch_endpoint_statistics, .server = server,
@@ -487,22 +487,22 @@ static void test_handle_refusals(void) {
                  .uri_template = view_of_("/users/{id}/posts"), .verb = ucall_verb_get_k, .callback = on_request);
 
     ucall_http_batch_endpoint_t endpoint = NULL;
-    expect_call_(ucall_status_uninitialized_k, ucall_server_add_http_batch_endpoint, .server = NULL,
+    expect_call_(ucall_status_uninitialized_k, ucall_server_add_http_pooled_batch_endpoint, .server = NULL,
                  .uri_template = view_of_("/batch"), .verb = ucall_verb_post_k, .callback = on_batch,
                  .endpoint = &endpoint);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_batch_endpoint, .server = server,
+    expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_pooled_batch_endpoint, .server = server,
                  .uri_template = view_of_("/batch"), .verb = ucall_verb_post_k, .callback = on_batch, .endpoint = NULL);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_batch_endpoint, .server = server,
+    expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_pooled_batch_endpoint, .server = server,
                  .uri_template = view_of_("/batch"), .verb = ucall_verb_post_k, .callback = NULL,
                  .endpoint = &endpoint);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_batch_endpoint, .server = server,
+    expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_pooled_batch_endpoint, .server = server,
                  .uri_template = view_of_("/batch"), .verb = ucall_verb_post_k, .callback = on_batch,
                  .min_batch_size = 8, .max_batch_size = 4, .endpoint = &endpoint);
-    expect_call_(ucall_status_success_k, ucall_server_add_http_batch_endpoint, .server = server,
+    expect_call_(ucall_status_success_k, ucall_server_add_http_pooled_batch_endpoint, .server = server,
                  .uri_template = view_of_("/batch"), .verb = ucall_verb_post_k, .callback = on_batch,
                  .endpoint = &endpoint);
     expect_(endpoint != NULL);
-    expect_call_(ucall_status_already_exists_k, ucall_server_add_http_batch_endpoint, .server = server,
+    expect_call_(ucall_status_already_exists_k, ucall_server_add_http_pooled_batch_endpoint, .server = server,
                  .uri_template = view_of_("/batch"), .verb = ucall_verb_post_k, .callback = on_batch,
                  .endpoint = &endpoint);
     expect_call_(ucall_status_already_exists_k, ucall_server_add_http_endpoint, .server = server,

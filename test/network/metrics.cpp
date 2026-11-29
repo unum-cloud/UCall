@@ -142,10 +142,10 @@ static void test_statsd_skips_refused_batch(sweep_cell_t const& cell) {
              {added_t {"/kept", ucall_status_success_k}, added_t {"/refused/{", ucall_status_invalid_argument_k}}) {
             ucall_outcome_t outcome {};
             ucall_http_batch_endpoint_t endpoint {};
-            ucall_server_add_http_batch_endpoint_t add {
+            ucall_server_add_http_pooled_batch_endpoint_t add {
                 fixture.server, &outcome, bytes_view(uri_template), ucall_verb_post_k, +ignore, nullptr, 1, 4,
                 1000,           &endpoint};
-            ucall_server_add_http_batch_endpoint(&add);
+            ucall_server_add_http_pooled_batch_endpoint(&add);
             expect_true(outcome.status == expected, "{} answered {}", uri_template, ucall_status_name(outcome.status));
         }
         std::vector<std::string> lines;

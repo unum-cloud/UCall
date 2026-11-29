@@ -2,7 +2,7 @@
  *  @file python/server.c
  *  @author Ash Vardanian
  *  @date January 30, 2023
- *  @brief The serving half of `ucall.lib`: `Interface`, `Server`, `Request` and `BatchEndpoint`.
+ *  @brief The serving half of @c ucall.lib: interfaces, servers, requests and batch endpoints.
  */
 #include "lib.h"
 
@@ -415,7 +415,7 @@ typedef struct Server {
     /** The @c Interface tuple, keeping each authorizer the C interface reads alive. */
     PyObject* interfaces;
 
-    /** Every endpoint context the C interface reads, an @c Endpoint or @c BatchEndpoint. */
+    /** Every endpoint context the C interface reads, an @c Endpoint or a batch endpoint. */
     PyObject* endpoints;
 
     /** The callable receiving log lines, which the C interface reads and this server keeps alive,
@@ -2592,8 +2592,8 @@ typedef struct BatchEndpoint {
     PyObject* handler;
 } BatchEndpoint;
 
-/** Runs a batch endpoint's Python handler on its polling owner's thread with a list of its
- *  requests. */
+/** Runs a batch endpoint's Python handler with a list of its requests, on its polling owner's
+ *  thread or, for a local one, on the thread polling the loop that collected them. */
 static void call_batch_endpoint([[maybe_unused]] ucall_server_t server, ucall_received_http_request_t const* handles,
                                 size_t count, void* context) {
     PyGILState_STATE const state = PyGILState_Ensure();
@@ -2646,12 +2646,12 @@ static int batch_endpoint_live(BatchEndpoint* self) {
     return -1;
 }
 
-static char const doc_BatchEndpoint_take_batch[] =                                                         //
+static char const doc_PooledBatchEndpoint_take_batch[] =                                                   //
     "take_batch(timeout_microseconds=0) -> None\n"                                                         //
     "\n"                                                                                                   //
     "Runs the handler on this thread if a batch is due, waiting for one at most `timeout_microseconds`.\n" //
     "\n"                                                                                                   //
-    "Each batch endpoint has one polling owner, and the wait polls no event loop.\n"                       //
+    "Each pooled batch endpoint has one polling owner, and the wait polls no event loop.\n"                //
     "\n"                                                                                                   //
     "Args:\n"                                                                                              //
     "  timeout_microseconds (int, optional): The longest wait in microseconds; 0 checks once.\n"           //
@@ -2662,8 +2662,8 @@ static char const doc_BatchEndpoint_take_batch[] =                              
     "Example:\n"                                                                                           //
     "  >>> endpoint.take_batch(timeout_microseconds=1_000)";
 
-static PyObject* BatchEndpoint_take_batch(BatchEndpoint* self, PyObject* const* values, Py_ssize_t count,
-                                          PyObject* names) {
+static PyObject* PooledBatchEndpoint_take_batch(BatchEndpoint* self, PyObject* const* values, Py_ssize_t count,
+                                                PyObject* names) {
     PyObject* timeout = NULL;
     ucall_py_argument_t const arguments[] = {{"timeout_microseconds", &timeout}};
     if (ucall_py_parse_fast("take_batch", values, count, names, 0, 1, arguments, 1) != 0) return NULL;
@@ -2672,15 +2672,15 @@ static PyObject* BatchEndpoint_take_batch(BatchEndpoint* self, PyObject* const* 
         batch_endpoint_live(self) != 0)
         return NULL;
     ucall_outcome_t outcome = {0};
-    ucall_server_take_batch_t take = {self->server->handle, &outcome, self->handle, microseconds};
+    ucall_server_take_pooled_batch_t take = {self->server->handle, &outcome, self->handle, microseconds};
     Py_BEGIN_ALLOW_THREADS;
-    ucall_server_take_batch(&take);
+    ucall_server_take_pooled_batch(&take);
     Py_END_ALLOW_THREADS;
     if (ucall_py_raise_outcome(&outcome) != 0) return NULL;
     Py_RETURN_NONE;
 }
 
-static char const doc_BatchEndpoint_take_batches[] =                                     //
+static char const doc_PooledBatchEndpoint_take_batches[] =                               //
     "take_batches() -> None\n"                                                           //
     "\n"                                                                                 //
     "Runs every due batch on this thread, sleeping in between, until `Server.stop()`.\n" //
@@ -2694,12 +2694,12 @@ static char const doc_BatchEndpoint_take_batches[] =                            
     "  >>> poller = threading.Thread(target=endpoint.take_batches)\n"                    //
     "  >>> poller.start()";
 
-static PyObject* BatchEndpoint_take_batches(BatchEndpoint* self, [[maybe_unused]] PyObject* unused) {
+static PyObject* PooledBatchEndpoint_take_batches(BatchEndpoint* self, [[maybe_unused]] PyObject* unused) {
     if (batch_endpoint_live(self) != 0) return NULL;
     ucall_outcome_t outcome = {0};
-    ucall_server_take_batches_t take = {self->server->handle, &outcome, self->handle};
+    ucall_server_take_pooled_batches_t take = {self->server->handle, &outcome, self->handle};
     Py_BEGIN_ALLOW_THREADS;
-    ucall_server_take_batches(&take);
+    ucall_server_take_pooled_batches(&take);
     Py_END_ALLOW_THREADS;
     if (ucall_py_raise_outcome(&outcome) != 0) return NULL;
     Py_RETURN_NONE;
@@ -2738,10 +2738,10 @@ static PyObject* BatchEndpoint_statistics(BatchEndpoint* self, [[maybe_unused]] 
                          "expired_batches", (unsigned long long)counters.expired_batches);
 }
 
-static PyMethodDef BatchEndpoint_methods[] = {
-    {"take_batch", (PyCFunction)(void (*)(void))BatchEndpoint_take_batch, ucall_py_method_flags_k,
-     doc_BatchEndpoint_take_batch},
-    {"take_batches", (PyCFunction)BatchEndpoint_take_batches, METH_NOARGS, doc_BatchEndpoint_take_batches},
+static PyMethodDef PooledBatchEndpoint_methods[] = {
+    {"take_batch", (PyCFunction)(void (*)(void))PooledBatchEndpoint_take_batch, ucall_py_method_flags_k,
+     doc_PooledBatchEndpoint_take_batch},
+    {"take_batches", (PyCFunction)PooledBatchEndpoint_take_batches, METH_NOARGS, doc_PooledBatchEndpoint_take_batches},
     {"statistics", (PyCFunction)BatchEndpoint_statistics, METH_NOARGS, doc_BatchEndpoint_statistics},
     {NULL, NULL, 0, NULL},
 };
@@ -2752,30 +2752,61 @@ static PyGetSetDef BatchEndpoint_getset[] = {
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-static char const doc_BatchEndpoint[] =                                                                   //
-    "One batching route of a server, polled by one application thread.\n"                                 //
+static char const doc_PooledBatchEndpoint[] =                                                             //
+    "One pooled batching route of a server, polled by one application thread.\n"                          //
     "\n"                                                                                                  //
     "Requests matching it from every event loop share one queue, which `take_batch` and `take_batches`\n" //
     "hand to the handler as a list once enough arrived or the oldest waited long enough. The handler\n"   //
     "runs on its polling owner's thread and replies to each request, in any order.\n"                     //
     "\n"                                                                                                  //
     "Example:\n"                                                                                          //
-    "  >>> @server.batch(\"/infer\", min_size=8, max_size=64, max_latency_microseconds=500)\n"            //
+    "  >>> @server.pooled_batch(\"/infer\", min_size=8, max_size=64, max_latency_microseconds=500)\n"     //
     "  ... def infer(requests: list[ucall.Request]):\n"                                                   //
     "  ...     for request in requests:\n"                                                                //
     "  ...         request.reply(bytes(request.body))\n"                                                  //
-    "  >>> infer in server.batch_endpoints\n"                                                             //
+    "  >>> infer in server.pooled_batch_endpoints\n"                                                      //
     "  True";
 
-PyTypeObject BatchEndpointType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.BatchEndpoint",
+PyTypeObject PooledBatchEndpointType = {
+    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.PooledBatchEndpoint",
     .tp_basicsize = sizeof(BatchEndpoint),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_doc = doc_BatchEndpoint,
+    .tp_doc = doc_PooledBatchEndpoint,
     .tp_traverse = (traverseproc)BatchEndpoint_traverse,
     .tp_clear = (inquiry)BatchEndpoint_clear,
     .tp_dealloc = (destructor)BatchEndpoint_dealloc,
-    .tp_methods = BatchEndpoint_methods,
+    .tp_methods = PooledBatchEndpoint_methods,
+    .tp_getset = BatchEndpoint_getset,
+};
+
+static PyMethodDef LocalBatchEndpoint_methods[] = {
+    {"statistics", (PyCFunction)BatchEndpoint_statistics, METH_NOARGS, doc_BatchEndpoint_statistics},
+    {NULL, NULL, 0, NULL},
+};
+
+static char const doc_LocalBatchEndpoint[] =                                                            //
+    "One local batching route of a server, which each event loop fires on its own requests.\n"          //
+    "\n"                                                                                                //
+    "The handler runs inside `take_call` or `take_calls` on the loop that collected the batch, so no\n" //
+    "thread polls the endpoint and its batches mix no two loops; the handler must not take calls.\n"    //
+    "\n"                                                                                                //
+    "Example:\n"                                                                                        //
+    "  >>> @server.local_batch(\"/infer\", min_size=8, max_size=64)\n"                                  //
+    "  ... def infer(requests: list[ucall.Request]):\n"                                                 //
+    "  ...     for request in requests:\n"                                                              //
+    "  ...         request.reply(bytes(request.body))\n"                                                //
+    "  >>> infer in server.pooled_batch_endpoints\n"                                                    //
+    "  False";
+
+PyTypeObject LocalBatchEndpointType = {
+    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.LocalBatchEndpoint",
+    .tp_basicsize = sizeof(BatchEndpoint),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_doc = doc_LocalBatchEndpoint,
+    .tp_traverse = (traverseproc)BatchEndpoint_traverse,
+    .tp_clear = (inquiry)BatchEndpoint_clear,
+    .tp_dealloc = (destructor)BatchEndpoint_dealloc,
+    .tp_methods = LocalBatchEndpoint_methods,
     .tp_getset = BatchEndpoint_getset,
 };
 
@@ -2783,34 +2814,34 @@ PyTypeObject BatchEndpointType = {
 
 #pragma region Server
 
-static char const doc_Server[] =                                                                     //
-    "Server(*interfaces, backend=Backend.AUTOMATIC, cpu_class_ceiling=CPUClass.UNKNOWN,\n"           //
-    "    log=None, log_level=LogLevel.DEBUG, log_format=LogFormat.HUMAN, metrics=None)\n"            //
-    "\n"                                                                                             //
-    "An HTTP server over one or more interfaces, polled by threads the application starts.\n"        //
-    "\n"                                                                                             //
-    "It starts no threads: each event loop needs one owner calling `take_calls`, and each batch\n"   //
-    "endpoint one calling `BatchEndpoint.take_batches`, while `run` serves the simplest server on\n" //
-    "the calling thread. Register every endpoint before the first poll.\n"                           //
-    "\n"                                                                                             //
-    "Args:\n"                                                                                        //
-    "  *interfaces (Interface): Where to answer; none answers on `DEFAULT_ADDRESS`.\n"               //
-    "  backend (Backend, optional): The I/O implementation. Defaults to `Backend.AUTOMATIC`.\n"      //
-    "  cpu_class_ceiling (CPUClass, optional): The newest CPU kernels to use; the newest compiled\n" //
-    "    class fitting both it and this machine runs. Defaults to `CPUClass.UNKNOWN`, no ceiling.\n" //
-    "  log (Callable[[LogLevel, str], object], optional): Receives every line the server writes,\n"  //
-    "    on whichever thread wrote it, holding the interpreter lock; None writes nothing.\n"         //
-    "  log_level (LogLevel, optional): The least severe line `log` receives. Defaults to DEBUG.\n"   //
-    "  log_format (LogFormat, optional): How lines are spelled. Defaults to `LogFormat.HUMAN`.\n"    //
-    "  metrics (Metrics, optional): Where to send StatsD datagrams; None sends none.\n"              //
-    "\n"                                                                                             //
-    "Raises:\n"                                                                                      //
-    "  Error: An interface that cannot be bound, such as an address in use, or a reply directory\n"  //
-    "    that cannot be opened.\n"                                                                   //
-    "\n"                                                                                             //
-    "Example:\n"                                                                                     //
-    "  >>> server = ucall.Server(ucall.Interface(\"127.0.0.1:0\"), backend=\"posix\")\n"             //
-    "  >>> server.event_loops, server.backend\n"                                                     //
+static char const doc_Server[] =                                                                       //
+    "Server(*interfaces, backend=Backend.AUTOMATIC, cpu_class_ceiling=CPUClass.UNKNOWN,\n"             //
+    "    log=None, log_level=LogLevel.DEBUG, log_format=LogFormat.HUMAN, metrics=None)\n"              //
+    "\n"                                                                                               //
+    "An HTTP server over one or more interfaces, polled by threads the application starts.\n"          //
+    "\n"                                                                                               //
+    "It starts no threads: each event loop needs one owner calling `take_calls`, and each pooled\n"    //
+    "batch endpoint one calling `PooledBatchEndpoint.take_batches`, while `run` serves the simplest\n" //
+    "server on the calling thread. Register every endpoint before the first poll.\n"                   //
+    "\n"                                                                                               //
+    "Args:\n"                                                                                          //
+    "  *interfaces (Interface): Where to answer; none answers on `DEFAULT_ADDRESS`.\n"                 //
+    "  backend (Backend, optional): The I/O implementation. Defaults to `Backend.AUTOMATIC`.\n"        //
+    "  cpu_class_ceiling (CPUClass, optional): The newest CPU kernels to use; the newest compiled\n"   //
+    "    class fitting both it and this machine runs. Defaults to `CPUClass.UNKNOWN`, no ceiling.\n"   //
+    "  log (Callable[[LogLevel, str], object], optional): Receives every line the server writes,\n"    //
+    "    on whichever thread wrote it, holding the interpreter lock; None writes nothing.\n"           //
+    "  log_level (LogLevel, optional): The least severe line `log` receives. Defaults to DEBUG.\n"     //
+    "  log_format (LogFormat, optional): How lines are spelled. Defaults to `LogFormat.HUMAN`.\n"      //
+    "  metrics (Metrics, optional): Where to send StatsD datagrams; None sends none.\n"                //
+    "\n"                                                                                               //
+    "Raises:\n"                                                                                        //
+    "  Error: An interface that cannot be bound, such as an address in use, or a reply directory\n"    //
+    "    that cannot be opened.\n"                                                                     //
+    "\n"                                                                                               //
+    "Example:\n"                                                                                       //
+    "  >>> server = ucall.Server(ucall.Interface(\"127.0.0.1:0\"), backend=\"posix\")\n"               //
+    "  >>> server.event_loops, server.backend\n"                                                       //
     "  (1, <Backend.POSIX: 1>)";
 
 /** The interfaces a server answers on: the positional @c Interface objects, or the default one. */
@@ -3056,42 +3087,74 @@ static PyObject* Server_add_endpoint(Server* self, PyObject* const* values, Py_s
     return added ? Py_NewRef(handler) : NULL;
 }
 
-static char const doc_Server_add_batch_endpoint[] =                                                     //
-    "add_batch_endpoint(path, verb, handler, /, min_size=0, max_size=0, max_latency_microseconds=0)\n"  //
-    "    -> BatchEndpoint\n"                                                                            //
-    "\n"                                                                                                //
-    "Queues matching requests from every event loop for `handler(requests)`, called in batches.\n"      //
-    "\n"                                                                                                //
-    "A batch is due once `min_size` requests arrived, `max_size` are queued, or the oldest waited\n"    //
-    "`max_latency_microseconds`. The handler runs on the thread polling the returned endpoint and\n"    //
-    "replies to each request.\n"                                                                        //
-    "\n"                                                                                                //
-    "Args:\n"                                                                                           //
-    "  path (str): A URI template such as \"/infer\".\n"                                                //
-    "  verb (Verb): The method to answer; `Verb.ANY` answers every one.\n"                              //
-    "  handler (Callable[[list[Request]], object]): The function handed each batch.\n"                  //
-    "  min_size (int, optional): Requests that make a batch due at once; 0 means 1.\n"                  //
-    "  max_size (int, optional): Requests one batch holds at most; 0 means 32.\n"                       //
-    "  max_latency_microseconds (int, optional): The longest the oldest request waits for a batch to\n" //
-    "    fill, in microseconds; 0 means 10 ms.\n"                                                       //
-    "\n"                                                                                                //
-    "Returns:\n"                                                                                        //
-    "  BatchEndpoint: The endpoint to drain.\n"                                                         //
-    "\n"                                                                                                //
-    "Raises:\n"                                                                                         //
-    "  Error: A duplicate route or an invalid template.\n"                                              //
-    "\n"                                                                                                //
-    "Example:\n"                                                                                        //
-    "  >>> endpoint = server.add_batch_endpoint(\"/sizes\", \"POST\", lambda requests: None, 4)\n"      //
-    "  >>> endpoint in server.batch_endpoints\n"                                                        //
+static char const doc_Server_add_pooled_batch_endpoint[] =                                                //
+    "add_pooled_batch_endpoint(path, verb, handler, /, min_size=0, max_size=0,\n"                         //
+    "    max_latency_microseconds=0) -> PooledBatchEndpoint\n"                                            //
+    "\n"                                                                                                  //
+    "Queues matching requests from every event loop for `handler(requests)`, called in batches.\n"        //
+    "\n"                                                                                                  //
+    "A batch is due once `min_size` requests arrived, `max_size` are queued, or the oldest waited\n"      //
+    "`max_latency_microseconds`. The handler runs on the thread polling the returned endpoint and\n"      //
+    "replies to each request.\n"                                                                          //
+    "\n"                                                                                                  //
+    "Args:\n"                                                                                             //
+    "  path (str): A URI template such as \"/infer\".\n"                                                  //
+    "  verb (Verb): The method to answer; `Verb.ANY` answers every one.\n"                                //
+    "  handler (Callable[[list[Request]], object]): The function handed each batch.\n"                    //
+    "  min_size (int, optional): Requests that make a batch due at once; 0 means 1.\n"                    //
+    "  max_size (int, optional): Requests one batch holds at most; 0 means 32.\n"                         //
+    "  max_latency_microseconds (int, optional): The longest the oldest request waits for a batch to\n"   //
+    "    fill, in microseconds; 0 means 10 ms.\n"                                                         //
+    "\n"                                                                                                  //
+    "Returns:\n"                                                                                          //
+    "  PooledBatchEndpoint: The endpoint to drain with `take_batch` or `take_batches`.\n"                 //
+    "\n"                                                                                                  //
+    "Raises:\n"                                                                                           //
+    "  Error: A duplicate route or an invalid template.\n"                                                //
+    "\n"                                                                                                  //
+    "Example:\n"                                                                                          //
+    "  >>> endpoint = server.add_pooled_batch_endpoint(\"/sizes\", \"POST\", lambda requests: None, 4)\n" //
+    "  >>> endpoint in server.pooled_batch_endpoints\n"                                                   //
     "  True";
 
-static PyObject* Server_add_batch_endpoint(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+static char const doc_Server_add_local_batch_endpoint[] =                                                //
+    "add_local_batch_endpoint(path, verb, handler, /, min_size=0, max_size=0,\n"                         //
+    "    max_latency_microseconds=0) -> LocalBatchEndpoint\n"                                            //
+    "\n"                                                                                                 //
+    "Batches matching requests on each event loop apart for `handler(requests)`.\n"                      //
+    "\n"                                                                                                 //
+    "Takes the bounds of `add_pooled_batch_endpoint`, but each event loop runs the handler on its own\n" //
+    "requests inside `take_call` or `take_calls`, so nothing polls the endpoint, its batches mix no\n"   //
+    "two loops, and the handler must not take calls.\n"                                                  //
+    "\n"                                                                                                 //
+    "Args:\n"                                                                                            //
+    "  path (str): A URI template such as \"/infer\".\n"                                                 //
+    "  verb (Verb): The method to answer; `Verb.ANY` answers every one.\n"                               //
+    "  handler (Callable[[list[Request]], object]): The function handed each batch.\n"                   //
+    "  min_size (int, optional): Requests that make a batch due at once; 0 means 1.\n"                   //
+    "  max_size (int, optional): Requests one batch holds at most; 0 means 32.\n"                        //
+    "  max_latency_microseconds (int, optional): The longest the oldest request waits for a batch to\n"  //
+    "    fill, in microseconds; 0 means 10 ms.\n"                                                        //
+    "\n"                                                                                                 //
+    "Returns:\n"                                                                                         //
+    "  LocalBatchEndpoint: The endpoint to count with `statistics`.\n"                                   //
+    "\n"                                                                                                 //
+    "Raises:\n"                                                                                          //
+    "  Error: A duplicate route or an invalid template.\n"                                               //
+    "\n"                                                                                                 //
+    "Example:\n"                                                                                         //
+    "  >>> endpoint = server.add_local_batch_endpoint(\"/sizes\", \"POST\", lambda requests: None, 4)\n" //
+    "  >>> endpoint in server.pooled_batch_endpoints\n"                                                  //
+    "  False";
+
+static PyObject* server_add_batch_endpoint(Server* self, char const* method, PyTypeObject* type,
+                                           void (*add_endpoint)(ucall_server_add_http_pooled_batch_endpoint_t*),
+                                           PyObject* const* values, Py_ssize_t count, PyObject* names) {
     PyObject *path = NULL, *verb = NULL, *handler = NULL, *min_size = NULL, *max_size = NULL, *max_latency = NULL;
     ucall_py_argument_t const arguments[] = {{"path", &path},         {"verb", &verb},
                                              {"handler", &handler},   {"min_size", &min_size},
                                              {"max_size", &max_size}, {"max_latency_microseconds", &max_latency}};
-    if (ucall_py_parse_fast("add_batch_endpoint", values, count, names, 3, 6, arguments, 6) != 0) return NULL;
+    if (ucall_py_parse_fast(method, values, count, names, 3, 6, arguments, 6) != 0) return NULL;
     ucall_bytes_view_t template_view;
     int verb_value = 0;
     size_t minimum = 0, maximum = 0, latency = 0;
@@ -3103,22 +3166,34 @@ static PyObject* Server_add_batch_endpoint(Server* self, PyObject* const* values
         return NULL;
     if (!PyCallable_Check(handler))
         return PyErr_Format(PyExc_TypeError, "'handler' must be callable, got %s", Py_TYPE(handler)->tp_name);
-    BatchEndpoint* const endpoint = PyObject_GC_New(BatchEndpoint, &BatchEndpointType);
+    BatchEndpoint* const endpoint = PyObject_GC_New(BatchEndpoint, type);
     if (!endpoint) return NULL;
     endpoint->handle = NULL;
     endpoint->server = (Server*)Py_NewRef(self);
     endpoint->handler = Py_NewRef(handler);
     PyObject_GC_Track(endpoint);
     ucall_outcome_t outcome = {0};
-    ucall_server_add_http_batch_endpoint_t add = {
+    ucall_server_add_http_pooled_batch_endpoint_t add = {
         self->handle, &outcome, template_view, (ucall_verb_t)verb_value, call_batch_endpoint, endpoint,
         minimum,      maximum,  latency,       &endpoint->handle};
-    ucall_server_add_http_batch_endpoint(&add);
+    add_endpoint(&add);
     if (ucall_py_raise_outcome(&outcome) != 0 || PyList_Append(self->endpoints, (PyObject*)endpoint) != 0) {
         Py_DECREF(endpoint);
         return NULL;
     }
     return (PyObject*)endpoint;
+}
+
+static PyObject* Server_add_pooled_batch_endpoint(Server* self, PyObject* const* values, Py_ssize_t count,
+                                                  PyObject* names) {
+    return server_add_batch_endpoint(self, "add_pooled_batch_endpoint", &PooledBatchEndpointType,
+                                     ucall_server_add_http_pooled_batch_endpoint, values, count, names);
+}
+
+static PyObject* Server_add_local_batch_endpoint(Server* self, PyObject* const* values, Py_ssize_t count,
+                                                 PyObject* names) {
+    return server_add_batch_endpoint(self, "add_local_batch_endpoint", &LocalBatchEndpointType,
+                                     ucall_server_add_http_local_batch_endpoint, values, count, names);
 }
 
 /** A registration as a decorator: `functools.partial(self.<method>, path, verb, **keywords)`. */
@@ -3291,11 +3366,11 @@ static PyObject* Server_patch(Server* self, PyObject* const* values, Py_ssize_t 
     return server_route_verb(self, "patch", ucall_verb_patch_k, values, count, names);
 }
 
-static char const doc_Server_batch[] =                                                                     //
-    "batch(path, verb=Verb.POST, *, min_size=0, max_size=0, max_latency_microseconds=0)\n"                 //
-    "    -> Callable[[Callable[[list[Request]], object]], BatchEndpoint]\n"                                //
+static char const doc_Server_pooled_batch[] =                                                              //
+    "pooled_batch(path, verb=Verb.POST, *, min_size=0, max_size=0, max_latency_microseconds=0)\n"          //
+    "    -> Callable[[Callable[[list[Request]], object]], PooledBatchEndpoint]\n"                          //
     "\n"                                                                                                   //
-    "Registers the decorated `handler(requests)` as a batch endpoint, replacing it with that.\n"           //
+    "Registers the decorated `handler(requests)` as a pooled batch endpoint, replacing it with that.\n"    //
     "\n"                                                                                                   //
     "Args:\n"                                                                                              //
     "  path (str): A URI template such as \"/infer\".\n"                                                   //
@@ -3306,24 +3381,50 @@ static char const doc_Server_batch[] =                                          
     "    0 means 10 ms.\n"                                                                                 //
     "\n"                                                                                                   //
     "Returns:\n"                                                                                           //
-    "  Callable: A decorator calling `add_batch_endpoint` and returning its `BatchEndpoint`.\n"            //
+    "  Callable: A decorator calling `add_pooled_batch_endpoint` and returning the endpoint it made.\n"    //
     "\n"                                                                                                   //
     "Example:\n"                                                                                           //
-    "  >>> @server.batch(\"/reverse\", min_size=4, max_size=4)\n"                                          //
+    "  >>> @server.pooled_batch(\"/reverse\", min_size=4, max_size=4)\n"                                   //
     "  ... def reverse(requests: list[ucall.Request]):\n"                                                  //
     "  ...     for request in reversed(requests):\n"                                                       //
     "  ...         request.reply(request.body)\n"                                                          //
     "  >>> type(reverse).__name__\n"                                                                       //
-    "  'BatchEndpoint'";
+    "  'PooledBatchEndpoint'";
 
-static PyObject* Server_batch(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+static char const doc_Server_local_batch[] =                                                               //
+    "local_batch(path, verb=Verb.POST, *, min_size=0, max_size=0, max_latency_microseconds=0)\n"           //
+    "    -> Callable[[Callable[[list[Request]], object]], LocalBatchEndpoint]\n"                           //
+    "\n"                                                                                                   //
+    "Registers the decorated `handler(requests)` as a local batch endpoint, replacing it with that.\n"     //
+    "\n"                                                                                                   //
+    "Args:\n"                                                                                              //
+    "  path (str): A URI template such as \"/infer\".\n"                                                   //
+    "  verb (Verb, optional): The method to answer. Defaults to `Verb.POST`.\n"                            //
+    "  min_size (int, optional): Requests that make a batch due at once; 0 means 1.\n"                     //
+    "  max_size (int, optional): Requests one batch holds at most; 0 means 32.\n"                          //
+    "  max_latency_microseconds (int, optional): The longest the oldest request waits, in microseconds;\n" //
+    "    0 means 10 ms.\n"                                                                                 //
+    "\n"                                                                                                   //
+    "Returns:\n"                                                                                           //
+    "  Callable: A decorator calling `add_local_batch_endpoint` and returning the endpoint it made.\n"     //
+    "\n"                                                                                                   //
+    "Example:\n"                                                                                           //
+    "  >>> @server.local_batch(\"/reverse\", min_size=4, max_size=4)\n"                                    //
+    "  ... def reverse(requests: list[ucall.Request]):\n"                                                  //
+    "  ...     for request in reversed(requests):\n"                                                       //
+    "  ...         request.reply(request.body)\n"                                                          //
+    "  >>> type(reverse).__name__\n"                                                                       //
+    "  'LocalBatchEndpoint'";
+
+static PyObject* server_batch_decorator(Server* self, char const* method, char const* registration,
+                                        PyObject* const* values, Py_ssize_t count, PyObject* names) {
     PyObject *path = NULL, *verb = NULL, *min_size = NULL, *max_size = NULL, *max_latency = NULL;
     ucall_py_argument_t const arguments[] = {{"path", &path},
                                              {"verb", &verb},
                                              {"min_size", &min_size},
                                              {"max_size", &max_size},
                                              {"max_latency_microseconds", &max_latency}};
-    if (ucall_py_parse_fast("batch", values, count, names, 1, 2, arguments, 5) != 0) return NULL;
+    if (ucall_py_parse_fast(method, values, count, names, 1, 2, arguments, 5) != 0) return NULL;
     ucall_bytes_view_t template_view;
     int verb_value = ucall_verb_post_k;
     if (ucall_py_text_from_object(path, "path", &template_view) != 0 ||
@@ -3335,11 +3436,18 @@ static PyObject* Server_batch(Server* self, PyObject* const* values, Py_ssize_t 
         if (*arguments[index].value &&
             PyDict_SetItemString(keywords, arguments[index].name, *arguments[index].value) != 0)
             Py_CLEAR(keywords);
-    PyObject* const decorator = keywords ? registration_decorator(self, "add_batch_endpoint", path, member, keywords)
-                                         : NULL;
+    PyObject* const decorator = keywords ? registration_decorator(self, registration, path, member, keywords) : NULL;
     Py_XDECREF(keywords);
     Py_XDECREF(member);
     return decorator;
+}
+
+static PyObject* Server_pooled_batch(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+    return server_batch_decorator(self, "pooled_batch", "add_pooled_batch_endpoint", values, count, names);
+}
+
+static PyObject* Server_local_batch(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+    return server_batch_decorator(self, "local_batch", "add_local_batch_endpoint", values, count, names);
 }
 
 static size_t event_loop_index(PyObject* object, int* failed) {
@@ -3422,25 +3530,25 @@ static PyObject* Server_take_calls(Server* self, PyObject* const* values, Py_ssi
     Py_RETURN_NONE;
 }
 
-static Py_ssize_t server_batch_endpoints_count(Server* self) {
+static Py_ssize_t server_pooled_batch_endpoints_count(Server* self) {
     Py_ssize_t const count = self->endpoints ? PyList_GET_SIZE(self->endpoints) : 0;
     Py_ssize_t batches = 0;
     for (Py_ssize_t index = 0; index != count; ++index)
-        batches += Py_IS_TYPE(PyList_GET_ITEM(self->endpoints, index), &BatchEndpointType);
+        batches += Py_IS_TYPE(PyList_GET_ITEM(self->endpoints, index), &PooledBatchEndpointType);
     return batches;
 }
 
 static char const doc_Server_run[] =                                                               //
     "run() -> None\n"                                                                              //
     "\n"                                                                                           //
-    "Serves a server of one event loop and no batch endpoints on the calling thread.\n"            //
+    "Serves a server of one event loop and no pooled batch endpoints on the calling thread.\n"     //
     "\n"                                                                                           //
     "It returns after `stop()` or `KeyboardInterrupt`, polling in slices of 100 ms and checking\n" //
     "for signals between them, and once stopped it lets the loop finish the requests in flight;\n" //
     "a second `KeyboardInterrupt` cuts them.\n"                                                    //
     "\n"                                                                                           //
     "Raises:\n"                                                                                    //
-    "  RuntimeError: The server has more than one event loop or any batch endpoint.\n"             //
+    "  RuntimeError: The server has more than one event loop or any pooled batch endpoint.\n"      //
     "  KeyboardInterrupt: Ctrl+C arrived while serving.\n"                                         //
     "  Error: An I/O failure.\n"                                                                   //
     "\n"                                                                                           //
@@ -3467,12 +3575,12 @@ static void server_stop_serving(Server* self) {
 }
 
 static PyObject* Server_run(Server* self, [[maybe_unused]] PyObject* unused) {
-    Py_ssize_t const batches = server_batch_endpoints_count(self);
+    Py_ssize_t const batches = server_pooled_batch_endpoints_count(self);
     if (self->event_loops != 1 || batches)
         return PyErr_Format(PyExc_RuntimeError,
                             "Server.run() polls one event loop on the calling thread, and this server has %zu event " //
-                            "loops and %zd batch endpoints, so poll each loop with take_calls and drain each batch "  //
-                            "endpoint with take_batches on threads of your own.",
+                            "loops and %zd pooled batch endpoints, so poll each loop with take_calls and drain each " //
+                            "pooled batch endpoint with take_batches on threads of your own.",
                             self->event_loops, batches);
     ucall_outcome_t outcome = {0};
     int failed = 0;
@@ -3645,12 +3753,12 @@ static PyObject* Server_get_memory_domains(Server* self, [[maybe_unused]] void* 
     return domains;
 }
 
-static PyObject* Server_get_batch_endpoints(Server* self, [[maybe_unused]] void* closure) {
-    PyObject* const endpoints = PyTuple_New(server_batch_endpoints_count(self));
+static PyObject* Server_get_pooled_batch_endpoints(Server* self, [[maybe_unused]] void* closure) {
+    PyObject* const endpoints = PyTuple_New(server_pooled_batch_endpoints_count(self));
     Py_ssize_t const count = self->endpoints ? PyList_GET_SIZE(self->endpoints) : 0;
     for (Py_ssize_t index = 0, found = 0; endpoints && index != count; ++index) {
         PyObject* const endpoint = PyList_GET_ITEM(self->endpoints, index);
-        if (Py_IS_TYPE(endpoint, &BatchEndpointType)) PyTuple_SET_ITEM(endpoints, found++, Py_NewRef(endpoint));
+        if (Py_IS_TYPE(endpoint, &PooledBatchEndpointType)) PyTuple_SET_ITEM(endpoints, found++, Py_NewRef(endpoint));
     }
     return endpoints;
 }
@@ -3658,15 +3766,19 @@ static PyObject* Server_get_batch_endpoints(Server* self, [[maybe_unused]] void*
 static PyMethodDef Server_methods[] = {
     {"add_endpoint", (PyCFunction)(void (*)(void))Server_add_endpoint, ucall_py_method_flags_k,
      doc_Server_add_endpoint},
-    {"add_batch_endpoint", (PyCFunction)(void (*)(void))Server_add_batch_endpoint, ucall_py_method_flags_k,
-     doc_Server_add_batch_endpoint},
+    {"add_pooled_batch_endpoint", (PyCFunction)(void (*)(void))Server_add_pooled_batch_endpoint,
+     ucall_py_method_flags_k, doc_Server_add_pooled_batch_endpoint},
+    {"add_local_batch_endpoint", (PyCFunction)(void (*)(void))Server_add_local_batch_endpoint, ucall_py_method_flags_k,
+     doc_Server_add_local_batch_endpoint},
     {"route", (PyCFunction)(void (*)(void))Server_route, ucall_py_method_flags_k, doc_Server_route},
     {"get", (PyCFunction)(void (*)(void))Server_get, ucall_py_method_flags_k, doc_Server_get},
     {"post", (PyCFunction)(void (*)(void))Server_post, ucall_py_method_flags_k, doc_Server_post},
     {"put", (PyCFunction)(void (*)(void))Server_put, ucall_py_method_flags_k, doc_Server_put},
     {"delete", (PyCFunction)(void (*)(void))Server_delete, ucall_py_method_flags_k, doc_Server_delete},
     {"patch", (PyCFunction)(void (*)(void))Server_patch, ucall_py_method_flags_k, doc_Server_patch},
-    {"batch", (PyCFunction)(void (*)(void))Server_batch, ucall_py_method_flags_k, doc_Server_batch},
+    {"pooled_batch", (PyCFunction)(void (*)(void))Server_pooled_batch, ucall_py_method_flags_k,
+     doc_Server_pooled_batch},
+    {"local_batch", (PyCFunction)(void (*)(void))Server_local_batch, ucall_py_method_flags_k, doc_Server_local_batch},
     {"take_call", (PyCFunction)(void (*)(void))Server_take_call, ucall_py_method_flags_k, doc_Server_take_call},
     {"take_calls", (PyCFunction)(void (*)(void))Server_take_calls, ucall_py_method_flags_k, doc_Server_take_calls},
     {"run", (PyCFunction)Server_run, METH_NOARGS, doc_Server_run},
@@ -3684,8 +3796,8 @@ static PyGetSetDef Server_getset[] = {
     {"addresses", (getter)Server_get_addresses, NULL, "The resolved \"host:port\" of each interface.", NULL},
     {"memory_domains", (getter)Server_get_memory_domains, NULL,
      "The NUMA node each interface's device is tied to, or -1.", NULL},
-    {"batch_endpoints", (getter)Server_get_batch_endpoints, NULL, "Batch endpoints, each needing a polling owner.",
-     NULL},
+    {"pooled_batch_endpoints", (getter)Server_get_pooled_batch_endpoints, NULL,
+     "Pooled batch endpoints, each needing a polling owner.", NULL},
     {NULL, NULL, NULL, NULL, NULL},
 };
 

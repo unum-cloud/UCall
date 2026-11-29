@@ -454,8 +454,8 @@ typedef struct ucall_server_event_loop_statistics_t {
  */
 UCALL_EXPORT void ucall_server_event_loop_statistics(ucall_server_event_loop_statistics_t* arguments);
 
-/** Arguments of @c ucall_server_take_batch(). */
-typedef struct ucall_server_take_batch_t {
+/** Arguments of @c ucall_server_take_pooled_batch(). */
+typedef struct ucall_server_take_pooled_batch_t {
 
     /** Initialized server that registered @c endpoint. */
     ucall_server_t server;
@@ -463,13 +463,13 @@ typedef struct ucall_server_take_batch_t {
     /** Outcome of this round. */
     ucall_outcome_t* outcome;
 
-    /** Endpoint from @c ucall_server_add_http_batch_endpoint(); each has one polling owner. */
+    /** Endpoint from @c ucall_server_add_http_pooled_batch_endpoint(), with one polling owner. */
     ucall_http_batch_endpoint_t endpoint;
 
     /** Maximum wait for a due batch; zero performs one nonblocking round. */
     size_t timeout_microseconds;
 
-} ucall_server_take_batch_t;
+} ucall_server_take_pooled_batch_t;
 
 /**
  *  @brief Invokes one batch endpoint's callback if a batch is due, with requests from every
@@ -481,14 +481,15 @@ typedef struct ucall_server_take_batch_t {
  *
  *  @par Statuses:
  *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c endpoint is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c endpoint is @c NULL, or fires on its loops, as one
+ *    from @c ucall_server_add_http_local_batch_endpoint() does.
  *  - @c ucall_status_contended_k Another call polls this endpoint, so this one returns at once and
  *    takes no batch.
  */
-UCALL_EXPORT void ucall_server_take_batch(ucall_server_take_batch_t* arguments);
+UCALL_EXPORT void ucall_server_take_pooled_batch(ucall_server_take_pooled_batch_t* arguments);
 
-/** Arguments of @c ucall_server_take_batches(). */
-typedef struct ucall_server_take_batches_t {
+/** Arguments of @c ucall_server_take_pooled_batches(). */
+typedef struct ucall_server_take_pooled_batches_t {
 
     /** Initialized server that registered @c endpoint. */
     ucall_server_t server;
@@ -496,10 +497,10 @@ typedef struct ucall_server_take_batches_t {
     /** Final outcome after polling stops. */
     ucall_outcome_t* outcome;
 
-    /** Endpoint from @c ucall_server_add_http_batch_endpoint(); each has one polling owner. */
+    /** Endpoint from @c ucall_server_add_http_pooled_batch_endpoint(), with one polling owner. */
     ucall_http_batch_endpoint_t endpoint;
 
-} ucall_server_take_batches_t;
+} ucall_server_take_pooled_batches_t;
 
 /**
  *  @brief Invokes one batch endpoint's due callbacks on the calling thread, sleeping in between,
@@ -509,11 +510,12 @@ typedef struct ucall_server_take_batches_t {
  *
  *  @par Statuses:
  *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c endpoint is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c endpoint is @c NULL, or fires on its loops, as one
+ *    from @c ucall_server_add_http_local_batch_endpoint() does.
  *  - @c ucall_status_contended_k Another call polls this endpoint, so this one returns at once and
  *    takes no batch.
  */
-UCALL_EXPORT void ucall_server_take_batches(ucall_server_take_batches_t* arguments);
+UCALL_EXPORT void ucall_server_take_pooled_batches(ucall_server_take_pooled_batches_t* arguments);
 
 /**
  *  @brief Counters of one batch endpoint since registration; they say how large its batches were
@@ -550,7 +552,7 @@ typedef struct ucall_server_batch_endpoint_statistics_t {
     /** The verb's status, listed on the verb. */
     ucall_outcome_t* outcome;
 
-    /** Endpoint from @c ucall_server_add_http_batch_endpoint(). */
+    /** Endpoint from @c ucall_server_add_http_pooled_batch_endpoint(). */
     ucall_http_batch_endpoint_t endpoint;
 
     /** Output for a snapshot of the endpoint's counters, zeroed on failure. */
@@ -643,11 +645,14 @@ UCALL_EXPORT void ucall_server_add_http_endpoint(ucall_server_add_http_endpoint_
 typedef void (*ucall_received_http_batch_callback_t)( //
     ucall_server_t server, ucall_received_http_request_t const* requests, size_t count, void* context);
 
-/** Arguments of @c ucall_server_add_http_batch_endpoint().
+/**
+ *  @brief Arguments of @c ucall_server_add_http_pooled_batch_endpoint() and
+ *      @c ucall_server_add_http_local_batch_endpoint().
  *
  *  Batching improves throughput for high-latency operations (e.g., GPU inference) by
- *  accumulating multiple requests and processing them together. */
-typedef struct ucall_server_add_http_batch_endpoint_t {
+ *  accumulating multiple requests and processing them together.
+ */
+typedef struct ucall_server_add_http_pooled_batch_endpoint_t {
 
     /** The server this call operates on. */
     ucall_server_t server;
@@ -676,15 +681,19 @@ typedef struct ucall_server_add_http_batch_endpoint_t {
     /** Maximum wait time for partial batches. Default: 10'000, i.e. 10 milliseconds. */
     size_t max_latency_microseconds;
 
-    /** Receives the endpoint that @c ucall_server_take_batch() and @c ucall_server_take_batches()
-     *  poll; required. */
+    /** Receives the endpoint, which @c ucall_server_take_pooled_batch() and
+     *  @c ucall_server_take_pooled_batches() poll, or which reports statistics alone; required. */
     ucall_http_batch_endpoint_t* endpoint;
 
-} ucall_server_add_http_batch_endpoint_t;
+} ucall_server_add_http_pooled_batch_endpoint_t;
+
+/** Arguments of @c ucall_server_add_http_local_batch_endpoint(), the same as a pooled one's. */
+typedef ucall_server_add_http_pooled_batch_endpoint_t ucall_server_add_http_local_batch_endpoint_t;
 
 /**
- *  @brief Registers a batching callback to collect multiple requests and process them together.
- *      Very handy for batch-processing and high-latency operations (e.g., GPU inference).
+ *  @brief Registers a pooled batch endpoint: one queue that every event loop's requests join, which
+ *      a thread of the caller's drains, as slow batched work such as GPU inference wants. Its twin,
+ *      @c ucall_server_add_http_local_batch_endpoint(), batches on each loop instead.
  *
  *  Unlike client-side batching, which packs several calls into one request, the server aggregates
  *  independent requests from different sources and dispatches them together.
@@ -696,7 +705,8 @@ typedef struct ucall_server_add_http_batch_endpoint_t {
  *
  *  Requests from every event loop share one queue per batch endpoint. The callback receives a
  *  counted array of request handles on the thread polling that endpoint through
- *  @c ucall_server_take_batch() or @c ucall_server_take_batches(), never on an event loop.
+ *  @c ucall_server_take_pooled_batch() or @c ucall_server_take_pooled_batches(), never on an event
+ *  loop.
  *  Registration returns the endpoint's handle, so each endpoint can have its own polling thread.
  *  Copy the request handles into application-owned storage to process them later; received bytes
  *  need no copy.
@@ -712,7 +722,29 @@ typedef struct ucall_server_add_http_batch_endpoint_t {
  *  - @c ucall_status_already_exists_k An endpoint of the same @c verb has the same or an equivalent
  *    template.
  */
-UCALL_EXPORT void ucall_server_add_http_batch_endpoint(ucall_server_add_http_batch_endpoint_t* arguments);
+UCALL_EXPORT void ucall_server_add_http_pooled_batch_endpoint(ucall_server_add_http_pooled_batch_endpoint_t* arguments);
+
+/**
+ *  @brief Registers a local batch endpoint: each event loop batches and fires its own requests,
+ *      with no shared queue and no polling thread, as cheap batched work on every core wants. Its
+ *      twin, @c ucall_server_add_http_pooled_batch_endpoint(), pools every loop's requests.
+ *
+ *  Takes the arguments of @c ucall_server_add_http_pooled_batch_endpoint() and its batching bounds,
+ *  applied per loop: a loop fires its batch once it holds @c min_batch_size requests or
+ *  @c max_batch_size of them, or once its oldest waited @c max_latency_microseconds, so no batch
+ *  mixes two loops. The callback runs on the request's loop, inside @c ucall_server_take_call() or
+ *  @c ucall_server_take_calls(), and may reply there as an endpoint callback does; it must not take
+ *  calls itself. A draining server fires what waits, and a cut ends it unanswered.
+ *
+ *  @c endpoint receives a handle for @c ucall_server_batch_endpoint_statistics(), which
+ *  @c ucall_server_take_pooled_batch() and @c ucall_server_take_pooled_batches() refuse.
+ *
+ *  @note Call during setup only, before any loop is polled.
+ *
+ *  @par Statuses:
+ *  - The statuses of @c ucall_server_add_http_pooled_batch_endpoint().
+ */
+UCALL_EXPORT void ucall_server_add_http_local_batch_endpoint(ucall_server_add_http_local_batch_endpoint_t* arguments);
 
 /**
  *  @brief Returns the HTTP method of the received request. Never @c ucall_verb_any_k.

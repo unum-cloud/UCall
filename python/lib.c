@@ -373,27 +373,27 @@ static PyMethodDef module_methods[] = {
 
 PyObject* ucall_py_json_dumps = NULL;
 
-static char const doc_module[] =                                                                     //
-    "Native HTTP and Noise networking with caller-owned polling and request batching.\n"             //
-    "\n"                                                                                             //
-    "A `Server` answers on one or more `Interface`s, and a `Client` calls other servers. Neither\n"  //
-    "starts a thread: the application polls each event loop with `Server.take_calls`, drains each\n" //
-    "`BatchEndpoint` with `take_batches`, and drives each `Client` from the thread that made it.\n"  //
-    "Handlers registered with `Server.get` and its siblings bind typed parameters from the path,\n"  //
-    "the query and a JSON body, and what they return becomes the reply.\n"                           //
-    "\n"                                                                                             //
-    "Example:\n"                                                                                     //
-    "  >>> import threading, ucall\n"                                                                //
-    "  >>> server = ucall.Server(ucall.Interface(\"127.0.0.1:0\"))\n"                                //
-    "  >>> @server.get(\"/sum\")\n"                                                                  //
-    "  ... def sum(a: int, b: int):\n"                                                               //
-    "  ...     return a + b\n"                                                                       //
-    "  >>> thread = threading.Thread(target=server.run)\n"                                           //
-    "  >>> thread.start()\n"                                                                         //
-    "  >>> client = ucall.Client(connections=1)\n"                                                   //
-    "  >>> bytes(client.get(f\"http://{server.addresses[0]}/sum?a=1&b=2\").body)\n"                  //
-    "  b'3'\n"                                                                                       //
-    "  >>> server.stop()\n"                                                                          //
+static char const doc_module[] =                                                                      //
+    "Native HTTP and Noise networking with caller-owned polling and request batching.\n"              //
+    "\n"                                                                                              //
+    "A `Server` answers on one or more `Interface`s, and a `Client` calls other servers. Neither\n"   //
+    "starts a thread: the application polls each event loop with `Server.take_calls`, drains each\n"  //
+    "`PooledBatchEndpoint` with `take_batches`, and drives each `Client` from the thread that made\n" //
+    "it. Handlers registered with `Server.get` and its siblings bind typed parameters from the\n"     //
+    "path, the query and a JSON body, and what they return becomes the reply.\n"                      //
+    "\n"                                                                                              //
+    "Example:\n"                                                                                      //
+    "  >>> import threading, ucall\n"                                                                 //
+    "  >>> server = ucall.Server(ucall.Interface(\"127.0.0.1:0\"))\n"                                 //
+    "  >>> @server.get(\"/sum\")\n"                                                                   //
+    "  ... def sum(a: int, b: int):\n"                                                                //
+    "  ...     return a + b\n"                                                                        //
+    "  >>> thread = threading.Thread(target=server.run)\n"                                            //
+    "  >>> thread.start()\n"                                                                          //
+    "  >>> client = ucall.Client(connections=1)\n"                                                    //
+    "  >>> bytes(client.get(f\"http://{server.addresses[0]}/sum?a=1&b=2\").body)\n"                   //
+    "  b'3'\n"                                                                                        //
+    "  >>> server.stop()\n"                                                                           //
     "  >>> thread.join()";
 
 /** Every type the module readies and its name there; a nameless row stays internal. */
@@ -418,7 +418,8 @@ static struct {
     {"Memory", &MemoryType},
     {"Deferred", &DeferredType},
     {"ReplyStream", &ReplyStreamType},
-    {"BatchEndpoint", &BatchEndpointType},
+    {"PooledBatchEndpoint", &PooledBatchEndpointType},
+    {"LocalBatchEndpoint", &LocalBatchEndpointType},
     {"Client", &ClientType},
     {"Completed", &CompletedType},
     {"Response", &ResponseType},

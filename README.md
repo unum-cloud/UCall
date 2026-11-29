@@ -194,7 +194,7 @@ For heavy operations, there is no secret pill, but there is a common "latency hi
 Batch endpoints group independent requests by their configured size and latency budgets.
 Endpoint callbacks run synchronously on the application polling caller; a deadline cannot preempt a callback.
 Registering a batch endpoint returns its `ucall_http_batch_endpoint_t` handle.
-Each batch endpoint has one queue fed by every event loop and one application thread polling that handle through `ucall_server_take_batches()`, so its callback never runs on an event loop.
+Each batch endpoint has one queue fed by every event loop and one application thread polling that handle through `ucall_server_take_pooled_batches()`, so its callback never runs on an event loop.
 With `max_pipelined_requests` on an interface and `max_pipelined_calls` on a client, one connection holds several requests at once, so a single client can fill a batch; replies still leave in request order.
 Replies ready together leave in one gathered send, as many as the socket's send buffer takes, where the backend gathers, as every POSIX one does.
 

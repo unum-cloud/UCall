@@ -1,11 +1,12 @@
 //! Servers: the interfaces they answer on, the endpoints they route to, the requests those
 //! endpoints receive, and the polling verbs application threads drive them with.
 //!
-//! UCall starts no threads. Each event loop is driven by one application thread at a time
-//! through [`Server::take_call`] or [`Server::take_calls`], and each batch endpoint by one thread
-//! at a time through [`BatchEndpoint::take_batch`] or [`BatchEndpoint::take_batches`]. Plain
-//! handlers run on the polling thread, batch handlers on their endpoint's polling owner, and
-//! either may hand its [`Request`] to any other thread to reply.
+//! UCall starts no threads. Each event loop is driven by one application thread at a time through
+//! [`Server::take_call`] or [`Server::take_calls`], and each pooled batch endpoint by one thread at
+//! a time through [`PooledBatchEndpoint::take_batch`] or [`PooledBatchEndpoint::take_batches`].
+//! Route and local batch handlers run on the thread polling their event loop, pooled batch handlers
+//! on their endpoint's polling owner, and each may hand its [`Request`] to any other thread to
+//! reply.
 //!
 //! File: rust/server.rs
 //! Author: Ash Vardanian
@@ -108,7 +109,7 @@ struct ucall_server_event_loop_statistics_t {
 }
 
 #[repr(C)]
-struct ucall_server_take_batch_t {
+struct ucall_server_take_pooled_batch_t {
     server: ucall_server_t,
     outcome: *mut ucall_outcome_t,
     endpoint: ucall_http_batch_endpoint_t,
@@ -116,7 +117,7 @@ struct ucall_server_take_batch_t {
 }
 
 #[repr(C)]
-struct ucall_server_take_batches_t {
+struct ucall_server_take_pooled_batches_t {
     server: ucall_server_t,
     outcome: *mut ucall_outcome_t,
     endpoint: ucall_http_batch_endpoint_t,
@@ -156,7 +157,7 @@ struct ucall_server_add_http_endpoint_t {
 }
 
 #[repr(C)]
-struct ucall_server_add_http_batch_endpoint_t {
+struct ucall_server_add_http_pooled_batch_endpoint_t {
     server: ucall_server_t,
     outcome: *mut ucall_outcome_t,
     uri_template: ucall_bytes_view_t,
@@ -168,6 +169,8 @@ struct ucall_server_add_http_batch_endpoint_t {
     max_latency_microseconds: usize,
     endpoint: *mut ucall_http_batch_endpoint_t,
 }
+
+type ucall_server_add_http_local_batch_endpoint_t = ucall_server_add_http_pooled_batch_endpoint_t;
 
 #[repr(C)]
 struct ucall_server_request_path_t {
@@ -369,11 +372,12 @@ unsafe extern "C" {
     fn ucall_server_take_call(arguments: *mut ucall_server_take_call_t);
     fn ucall_server_take_calls(arguments: *mut ucall_server_take_calls_t);
     fn ucall_server_event_loop_statistics(arguments: *mut ucall_server_event_loop_statistics_t);
-    fn ucall_server_take_batch(arguments: *mut ucall_server_take_batch_t);
-    fn ucall_server_take_batches(arguments: *mut ucall_server_take_batches_t);
+    fn ucall_server_take_pooled_batch(arguments: *mut ucall_server_take_pooled_batch_t);
+    fn ucall_server_take_pooled_batches(arguments: *mut ucall_server_take_pooled_batches_t);
     fn ucall_server_batch_endpoint_statistics(arguments: *mut ucall_server_batch_endpoint_statistics_t);
     fn ucall_server_add_http_endpoint(arguments: *mut ucall_server_add_http_endpoint_t);
-    fn ucall_server_add_http_batch_endpoint(arguments: *mut ucall_server_add_http_batch_endpoint_t);
+    fn ucall_server_add_http_pooled_batch_endpoint(arguments: *mut ucall_server_add_http_pooled_batch_endpoint_t);
+    fn ucall_server_add_http_local_batch_endpoint(arguments: *mut ucall_server_add_http_local_batch_endpoint_t);
     fn ucall_server_request_verb(server: ucall_server_t, request: ucall_received_http_request_t) -> ucall_verb_t;
     fn ucall_server_request_path(arguments: *mut ucall_server_request_path_t);
     fn ucall_server_request_path_segments_count(
@@ -614,9 +618,9 @@ impl Drop for ServerCore {
     }
 }
 
-/// A plain endpoint's handler and the server its requests retain: a request may outlive the
-/// handler and the [`Server`], so it shares the core rather than the raw server the library
-/// passes.
+/// A plain or local batch endpoint's handler and the server its requests retain: a request may
+/// outlive the handler and the [`Server`], so it shares the core rather than the raw server the
+/// library passes.
 struct Route {
     server: Arc<ServerCore>,
     handler: *const c_void,
@@ -637,6 +641,22 @@ unsafe extern "C" fn route_trampoline<F: Fn(Request) + Sync>(
     handler(request);
 }
 
+/// # Safety
+/// `context` must address a live [`Route`] whose handler is an `F`, and `requests` a counted array
+/// of its server's retained handles.
+unsafe extern "C" fn local_batch_trampoline<F: Fn(LocalBatch<'_>) + Sync>(
+    _server: ucall_server_t,
+    requests: *const ucall_received_http_request_t,
+    count: usize,
+    context: *mut c_void,
+) {
+    let route = unsafe { &*context.cast::<Route>() };
+    let handler = unsafe { &*route.handler.cast::<F>() };
+    let requests = unsafe { core::slice::from_raw_parts(requests, count) }.iter();
+    // A panic cannot unwind through this C frame, so it aborts the process.
+    handler(LocalBatch { server: &route.server, requests });
+}
+
 /// What [`Server::take_call`] found of its event loop.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Polling {
@@ -652,7 +672,7 @@ pub enum Polling {
 ///
 /// Register every endpoint first, through `&mut self`, then share `&Server` with the threads
 /// that poll its event loops. Dropping it stops the server; the library frees it once the last
-/// [`BatchEndpoint`] and retained [`Request`] are dropped too.
+/// [`PooledBatchEndpoint`] and retained [`Request`] are dropped too.
 ///
 /// ```
 /// use ucall::*;
@@ -866,36 +886,76 @@ impl<'server> Server<'server> {
     ///
     /// Requests the handler neither replies to nor keeps answer 500 once it returns; a handler
     /// that panics aborts the process.
-    pub fn batch<F: Fn(Batch<'_>) + Sync>(
+    pub fn pooled_batch<F: Fn(PooledBatch<'_>) + Sync>(
         &mut self,
         path: &str,
         verb: Verb,
         batching: Batching,
         handler: &'server F,
-    ) -> Result<BatchEndpoint<'server>> {
-        let state = Box::into_raw(Box::new(BatchState {
+    ) -> Result<PooledBatchEndpoint<'server>> {
+        let state = Box::into_raw(Box::new(PooledBatchState {
             server: Arc::clone(&self.core),
             handler: ptr::from_ref(handler).cast(),
             requests: Vec::new(),
         }));
         let mut raw: ucall_http_batch_endpoint_t = ptr::null_mut();
         let mut outcome = ucall_outcome_t::default();
-        let mut arguments = ucall_server_add_http_batch_endpoint_t {
+        let mut arguments = ucall_server_add_http_pooled_batch_endpoint_t {
             server: self.core.raw,
             outcome: &mut outcome,
             uri_template: view(path.as_bytes()),
             verb: verb.to_raw(),
-            callback: Some(batch_trampoline::<F>),
+            callback: Some(pooled_batch_trampoline::<F>),
             context: state.cast(),
             min_batch_size: batching.min_size,
             max_batch_size: batching.max_size,
             max_latency_microseconds: microseconds(batching.max_latency),
             endpoint: &mut raw,
         };
-        unsafe { ucall_server_add_http_batch_endpoint(&mut arguments) };
-        let endpoint = BatchEndpoint { server: self.core.raw, raw, state, handlers: PhantomData };
+        unsafe { ucall_server_add_http_pooled_batch_endpoint(&mut arguments) };
+        let endpoint = PooledBatchEndpoint { server: self.core.raw, raw, state, handlers: PhantomData };
         check(outcome)?;
         Ok(endpoint)
+    }
+
+    /// Collects requests matching `path` and `verb` on each event loop apart, handing each loop's
+    /// batch to `handler` on that loop, inside [`Server::take_call`] or [`Server::take_calls`],
+    /// with no thread draining a shared queue; the caller keeps the handler until the server is
+    /// freed.
+    ///
+    /// The handler may reply on the loop as a route's does, and must not poll the server itself.
+    /// Requests it neither replies to nor keeps answer 500 once it returns; a handler that panics
+    /// aborts the process.
+    pub fn local_batch<F: Fn(LocalBatch<'_>) + Sync>(
+        &mut self,
+        path: &str,
+        verb: Verb,
+        batching: Batching,
+        handler: &'server F,
+    ) -> Result<LocalBatchEndpoint<'server>> {
+        let handler = ptr::from_ref(handler).cast();
+        let route = Box::into_raw(Box::new(Route { server: Arc::clone(&self.core), handler }));
+        let mut raw: ucall_http_batch_endpoint_t = ptr::null_mut();
+        let mut outcome = ucall_outcome_t::default();
+        let mut arguments = ucall_server_add_http_local_batch_endpoint_t {
+            server: self.core.raw,
+            outcome: &mut outcome,
+            uri_template: view(path.as_bytes()),
+            verb: verb.to_raw(),
+            callback: Some(local_batch_trampoline::<F>),
+            context: route.cast(),
+            min_batch_size: batching.min_size,
+            max_batch_size: batching.max_size,
+            max_latency_microseconds: microseconds(batching.max_latency),
+            endpoint: &mut raw,
+        };
+        unsafe { ucall_server_add_http_local_batch_endpoint(&mut arguments) };
+        let registered = check(outcome);
+        match registered {
+            Ok(()) => self.routes.push(route),
+            Err(_) => drop(unsafe { Box::from_raw(route) }),
+        }
+        registered.map(|()| LocalBatchEndpoint { server: self.core.raw, raw, handlers: PhantomData })
     }
 
     /// Advances one event loop, running the handlers of the requests it completes on this thread,
@@ -1077,8 +1137,9 @@ pub struct BatchEndpointStatistics {
     pub expired_batches: u64,
 }
 
-/// A batch endpoint's handler, the server its requests retain, and the slots it passes them in.
-struct BatchState {
+/// A pooled batch endpoint's handler, the server its requests retain, and the slots it passes them
+/// in.
+struct PooledBatchState {
     server: Arc<ServerCore>,
     handler: *const c_void,
     // Grows to the largest batch once, then reuses it for every later batch without allocating.
@@ -1086,28 +1147,28 @@ struct BatchState {
 }
 
 /// # Safety
-/// `context` must address the [`BatchState`] of the endpoint being polled, whose handler is an `F`
-/// and which the library's one polling owner holds exclusively, and `requests` a counted array of
-/// its server's retained handles.
-unsafe extern "C" fn batch_trampoline<F: Fn(Batch<'_>) + Sync>(
+/// `context` must address the [`PooledBatchState`] of the endpoint being polled, whose handler is
+/// an `F` and which the library's one polling owner holds exclusively, and `requests` a counted
+/// array of its server's retained handles.
+unsafe extern "C" fn pooled_batch_trampoline<F: Fn(PooledBatch<'_>) + Sync>(
     _server: ucall_server_t,
     requests: *const ucall_received_http_request_t,
     count: usize,
     context: *mut c_void,
 ) {
     let (state, handles) =
-        unsafe { (&mut *context.cast::<BatchState>(), core::slice::from_raw_parts(requests, count)) };
+        unsafe { (&mut *context.cast::<PooledBatchState>(), core::slice::from_raw_parts(requests, count)) };
     let server = &state.server;
     state.requests.extend(handles.iter().map(|&raw| Some(Request { server: Arc::clone(server), raw })));
     let handler = unsafe { &*state.handler.cast::<F>() };
     let requests = &mut state.requests;
     // A panic cannot unwind through this C frame, so it aborts the process.
-    handler(Batch { requests });
+    handler(PooledBatch { requests });
     // Whatever the handler left behind answers 500 as it drops.
     state.requests.clear();
 }
 
-/// One batch endpoint, polled by one thread at a time and observable from any.
+/// One pooled batch endpoint, polled by one thread at a time and observable from any.
 ///
 /// Requests from every event loop share its queue, so one thread drains what all of them
 /// received. Dropping it leaves its queued requests unanswered until the server is freed, and the
@@ -1117,7 +1178,7 @@ unsafe extern "C" fn batch_trampoline<F: Fn(Batch<'_>) + Sync>(
 /// use std::time::Duration;
 /// use ucall::*;
 ///
-/// let score = |batch: Batch| {
+/// let score = |batch: PooledBatch| {
 ///     for request in batch {
 ///         let score = request.body().len().to_string();
 ///         let _ = request.reply(HTTPStatus::OK, &[], score.as_bytes());
@@ -1125,7 +1186,7 @@ unsafe extern "C" fn batch_trampoline<F: Fn(Batch<'_>) + Sync>(
 /// };
 /// let mut server = Server::new(&[Interface::new("127.0.0.1:0")])?;
 /// let batching = Batching { min_size: 2, max_size: 2, max_latency: Duration::from_secs(1) };
-/// let scores = server.batch("/score", Verb::Post, batching, &score)?;
+/// let scores = server.pooled_batch("/score", Verb::Post, batching, &score)?;
 /// let address = server.address(0).unwrap().to_owned();
 ///
 /// let mut client = Client::new(ClientOptions { connections: 2, ..Default::default() })?;
@@ -1148,32 +1209,32 @@ unsafe extern "C" fn batch_trampoline<F: Fn(Batch<'_>) + Sync>(
 /// assert_eq!((statistics.batches, statistics.requests, statistics.filled_batches), (1, 2, 1));
 /// # Ok::<(), ucall::Error>(())
 /// ```
-pub struct BatchEndpoint<'server> {
+pub struct PooledBatchEndpoint<'server> {
     // The state's reference keeps this server alive.
     server: ucall_server_t,
     raw: ucall_http_batch_endpoint_t,
-    state: *mut BatchState,
+    state: *mut PooledBatchState,
     handlers: PhantomData<&'server ()>,
 }
 
 // The handler is `Sync`, and the library keeps the state to its one polling owner at a time.
-unsafe impl Send for BatchEndpoint<'_> {}
-unsafe impl Sync for BatchEndpoint<'_> {}
+unsafe impl Send for PooledBatchEndpoint<'_> {}
+unsafe impl Sync for PooledBatchEndpoint<'_> {}
 
-impl BatchEndpoint<'_> {
+impl PooledBatchEndpoint<'_> {
     /// Runs the handler on this thread if a batch is due, waiting up to `timeout` for one; zero
     /// performs one nonblocking round.
     ///
     /// Fails with [`Status::Contended`] while another thread drains the same endpoint.
     pub fn take_batch(&self, timeout: Duration) -> Result<()> {
         let mut outcome = ucall_outcome_t::default();
-        let mut arguments = ucall_server_take_batch_t {
+        let mut arguments = ucall_server_take_pooled_batch_t {
             server: self.server,
             outcome: &mut outcome,
             endpoint: self.raw,
             timeout_microseconds: microseconds(timeout),
         };
-        unsafe { ucall_server_take_batch(&mut arguments) };
+        unsafe { ucall_server_take_pooled_batch(&mut arguments) };
         check(outcome)
     }
 
@@ -1184,8 +1245,8 @@ impl BatchEndpoint<'_> {
     pub fn take_batches(&self) -> Result<()> {
         let mut outcome = ucall_outcome_t::default();
         let mut arguments =
-            ucall_server_take_batches_t { server: self.server, outcome: &mut outcome, endpoint: self.raw };
-        unsafe { ucall_server_take_batches(&mut arguments) };
+            ucall_server_take_pooled_batches_t { server: self.server, outcome: &mut outcome, endpoint: self.raw };
+        unsafe { ucall_server_take_pooled_batches(&mut arguments) };
         check(outcome)
     }
 
@@ -1204,10 +1265,79 @@ impl BatchEndpoint<'_> {
     }
 }
 
-impl Drop for BatchEndpoint<'_> {
+impl Drop for PooledBatchEndpoint<'_> {
     fn drop(&mut self) {
         // Only this endpoint's polling calls run its handler, and none can be in progress.
         drop(unsafe { Box::from_raw(self.state) });
+    }
+}
+
+/// One local batch endpoint, fired by each event loop on its own requests and observable from
+/// any thread.
+pub struct LocalBatchEndpoint<'server> {
+    // The route's reference keeps this server alive.
+    server: ucall_server_t,
+    raw: ucall_http_batch_endpoint_t,
+    handlers: PhantomData<&'server ()>,
+}
+
+// Statistics are readable from any thread, and nothing else crosses through this handle.
+unsafe impl Send for LocalBatchEndpoint<'_> {}
+unsafe impl Sync for LocalBatchEndpoint<'_> {}
+
+impl LocalBatchEndpoint<'_> {
+    /// A snapshot of the endpoint's counters across every event loop, readable from any thread
+    /// while the loops are polled.
+    pub fn statistics(&self) -> Result<BatchEndpointStatistics> {
+        let mut statistics = BatchEndpointStatistics::default();
+        let mut outcome = ucall_outcome_t::default();
+        let mut arguments = ucall_server_batch_endpoint_statistics_t {
+            server: self.server,
+            outcome: &mut outcome,
+            endpoint: self.raw,
+            statistics: &mut statistics,
+        };
+        unsafe { ucall_server_batch_endpoint_statistics(&mut arguments) };
+        check(outcome).map(|()| statistics)
+    }
+}
+
+/// The requests one event loop collected for a local batch endpoint, taken in arrival order,
+/// or reversed from the newest, by iterating.
+///
+/// Holds no copy of the loop's handles, so it hands out each request as it is taken; whatever the
+/// handler leaves answers 500 once it returns.
+pub struct LocalBatch<'batch> {
+    server: &'batch Arc<ServerCore>,
+    requests: core::slice::Iter<'batch, ucall_received_http_request_t>,
+}
+
+impl Iterator for LocalBatch<'_> {
+    type Item = Request;
+
+    fn next(&mut self) -> Option<Request> {
+        let raw = *self.requests.next()?;
+        Some(Request { server: Arc::clone(self.server), raw })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.requests.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for LocalBatch<'_> {
+    fn next_back(&mut self) -> Option<Request> {
+        let raw = *self.requests.next_back()?;
+        Some(Request { server: Arc::clone(self.server), raw })
+    }
+}
+
+impl ExactSizeIterator for LocalBatch<'_> {}
+
+impl Drop for LocalBatch<'_> {
+    fn drop(&mut self) {
+        // Each request not yet taken answers 500 as it drops.
+        self.for_each(drop);
     }
 }
 
@@ -1215,11 +1345,11 @@ impl Drop for BatchEndpoint<'_> {
 ///
 /// Each request is taken out at most once, by index or by iterating; whatever the handler leaves
 /// answers 500 once it returns.
-pub struct Batch<'batch> {
+pub struct PooledBatch<'batch> {
     requests: &'batch mut Vec<Option<Request>>,
 }
 
-impl<'batch> Batch<'batch> {
+impl<'batch> PooledBatch<'batch> {
     /// Requests in the batch, taken or not.
     pub fn len(&self) -> usize {
         self.requests.len()
@@ -1246,7 +1376,7 @@ impl<'batch> Batch<'batch> {
     }
 }
 
-impl<'batch> IntoIterator for Batch<'batch> {
+impl<'batch> IntoIterator for PooledBatch<'batch> {
     type Item = Request;
     type IntoIter = core::iter::Flatten<std::vec::Drain<'batch, Option<Request>>>;
 
@@ -2135,9 +2265,9 @@ mod tests {
     }
 
     #[test]
-    fn batches_reply_in_reverse_while_responses_stay_ordered() {
+    fn pooled_batches_reply_in_reverse_while_responses_stay_ordered() {
         let (observed, sizes) = std::sync::mpsc::channel();
-        let score = move |batch: Batch| {
+        let score = move |batch: PooledBatch| {
             observed.send(batch.len()).unwrap();
             for request in batch.into_iter().rev() {
                 let body = request.body().to_vec();
@@ -2146,7 +2276,7 @@ mod tests {
         };
         let mut server = Server::new(&[loopback(1).pipelined_requests(4)]).unwrap();
         let batching = Batching { min_size: 4, max_size: 4, max_latency: Duration::from_secs(5) };
-        let endpoint = server.batch("/score", Verb::Put, batching, &score).unwrap();
+        let endpoint = server.pooled_batch("/score", Verb::Put, batching, &score).unwrap();
         let address = server.address(0).unwrap().to_owned();
         std::thread::scope(|scope| {
             let polling = scope.spawn(|| endpoint.take_batches());
@@ -2188,6 +2318,48 @@ mod tests {
             expired_batches: 0,
         };
         assert_eq!(statistics, expected);
+    }
+
+    #[test]
+    fn local_batches_fire_inside_take_calls() {
+        let (observed, sizes) = std::sync::mpsc::channel();
+        let echo = move |batch: LocalBatch| {
+            observed.send(batch.len()).unwrap();
+            for request in batch {
+                let body = request.body().to_vec();
+                let _ = request.reply(HTTPStatus::OK, &[], &body);
+            }
+        };
+        let mut server = Server::new(&[loopback(2)]).unwrap();
+        let batching = Batching { min_size: 2, max_size: 2, max_latency: Duration::from_secs(5) };
+        let endpoint = server.local_batch("/echo", Verb::Post, batching, &echo).unwrap();
+        let address = server.address(0).unwrap().to_owned();
+        // Only the loop's own thread polls, so the loop itself fired the batch.
+        serving(&server, || {
+            let mut client = client(2);
+            for context in 0..2u64 {
+                let call = ClientCall::post(format!("http://{address}/echo"), vec![b'0' + context as u8]);
+                client.submit(call, context).unwrap();
+            }
+            let mut completed: [Completed; 2] = Default::default();
+            let mut answered = 0;
+            while answered != 2 {
+                for done in client.take_completed(&mut completed, Duration::from_secs(5)).unwrap() {
+                    let response = done.response.as_ref().unwrap();
+                    assert_eq!(response.body().unwrap(), [b'0' + done.context as u8]);
+                    answered += 1;
+                }
+            }
+        });
+        assert_eq!(sizes.try_iter().collect::<Vec<_>>(), [2]);
+        let expected = BatchEndpointStatistics {
+            batches: 1,
+            requests: 2,
+            filled_batches: 1,
+            ready_batches: 0,
+            expired_batches: 0,
+        };
+        assert_eq!(endpoint.statistics().unwrap(), expected);
     }
 
     #[cfg(unix)]

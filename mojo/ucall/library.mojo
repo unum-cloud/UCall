@@ -49,8 +49,8 @@ from ucall.server import (
     ServerRequestPathSegment,
     ServerRequestPeer,
     ServerRequestView,
-    ServerTakeBatch,
-    ServerTakeBatches,
+    ServerTakePooledBatch,
+    ServerTakePooledBatches,
     ServerTakeCall,
     ServerTakeCalls,
 )
@@ -168,16 +168,18 @@ struct Symbols:
     """`ucall_server_take_calls`."""
     var server_event_loop_statistics: ServerEventLoopStatistics
     """`ucall_server_event_loop_statistics`."""
-    var server_take_batch: ServerTakeBatch
-    """`ucall_server_take_batch`."""
-    var server_take_batches: ServerTakeBatches
-    """`ucall_server_take_batches`."""
+    var server_take_pooled_batch: ServerTakePooledBatch
+    """`ucall_server_take_pooled_batch`."""
+    var server_take_pooled_batches: ServerTakePooledBatches
+    """`ucall_server_take_pooled_batches`."""
     var server_batch_endpoint_statistics: ServerBatchEndpointStatistics
     """`ucall_server_batch_endpoint_statistics`."""
     var server_add_http_endpoint: ServerAddHttpEndpoint
     """`ucall_server_add_http_endpoint`."""
-    var server_add_http_batch_endpoint: ServerAddHttpBatchEndpoint
-    """`ucall_server_add_http_batch_endpoint`."""
+    var server_add_http_pooled_batch_endpoint: ServerAddHttpBatchEndpoint
+    """`ucall_server_add_http_pooled_batch_endpoint`."""
+    var server_add_http_local_batch_endpoint: ServerAddHttpBatchEndpoint
+    """`ucall_server_add_http_local_batch_endpoint`."""
 
     var server_request_verb: RequestVerb
     """`ucall_server_request_verb`."""
@@ -277,14 +279,17 @@ struct Symbols:
         self.server_event_loop_statistics = _resolve[ServerEventLoopStatistics](
             handle, "ucall_server_event_loop_statistics"
         )
-        self.server_take_batch = _resolve[ServerTakeBatch](handle, "ucall_server_take_batch")
-        self.server_take_batches = _resolve[ServerTakeBatches](handle, "ucall_server_take_batches")
+        self.server_take_pooled_batch = _resolve[ServerTakePooledBatch](handle, "ucall_server_take_pooled_batch")
+        self.server_take_pooled_batches = _resolve[ServerTakePooledBatches](handle, "ucall_server_take_pooled_batches")
         self.server_batch_endpoint_statistics = _resolve[ServerBatchEndpointStatistics](
             handle, "ucall_server_batch_endpoint_statistics"
         )
         self.server_add_http_endpoint = _resolve[ServerAddHttpEndpoint](handle, "ucall_server_add_http_endpoint")
-        self.server_add_http_batch_endpoint = _resolve[ServerAddHttpBatchEndpoint](
-            handle, "ucall_server_add_http_batch_endpoint"
+        self.server_add_http_pooled_batch_endpoint = _resolve[ServerAddHttpBatchEndpoint](
+            handle, "ucall_server_add_http_pooled_batch_endpoint"
+        )
+        self.server_add_http_local_batch_endpoint = _resolve[ServerAddHttpBatchEndpoint](
+            handle, "ucall_server_add_http_local_batch_endpoint"
         )
 
         self.server_request_verb = _resolve[RequestVerb](handle, "ucall_server_request_verb")

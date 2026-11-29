@@ -115,12 +115,12 @@ def loopback() -> Callable[..., ucall.Interface]:
 
 @pytest.fixture
 def serving() -> Callable[[ucall.Server], contextlib.AbstractContextManager[str]]:
-    """Polls every event loop and drains every batch endpoint on threads of the test's own, yielding the base URL."""
+    """Polls every event loop and drains every pooled batch endpoint on threads of the test's own, yielding the base URL."""
 
     @contextlib.contextmanager
     def serve(server: ucall.Server) -> Iterator[str]:
         threads = [threading.Thread(target=server.take_calls, args=(loop,)) for loop in range(server.event_loops)]
-        threads += [threading.Thread(target=endpoint.take_batches) for endpoint in server.batch_endpoints]
+        threads += [threading.Thread(target=endpoint.take_batches) for endpoint in server.pooled_batch_endpoints]
         for thread in threads:
             thread.start()
         try:

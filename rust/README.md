@@ -214,13 +214,13 @@ async fn count(detached: &mut DetachedRequest) -> Result<usize> {
 
 ## Batches
 
-A batch endpoint gathers matching requests from every event loop into one queue and hands them to its handler in batches, which suits work that is cheaper per request in bulk, like GPU inference.
+A pooled batch endpoint gathers matching requests from every event loop into one queue and hands them to its handler in batches, which suits work that is cheaper per request in bulk, like GPU inference.
 
 ```rust
 use std::time::Duration;
 use ucall::*;
 
-let score = |batch: Batch| {
+let score = |batch: PooledBatch| {
     let inputs: Vec<&[u8]> = batch.iter().map(Request::body).collect();
     let scores: Vec<String> = inputs.iter().map(|input| input.len().to_string()).collect();
     for (request, score) in batch.into_iter().zip(scores) {
@@ -229,7 +229,7 @@ let score = |batch: Batch| {
 };
 let mut server = Server::new(&[Interface::new("127.0.0.1:0").pipelined_requests(8)])?;
 let batching = Batching { min_size: 16, max_size: 64, max_latency: Duration::from_millis(2) };
-let infer = server.batch("/infer", Verb::Post, batching, &score)?;
+let infer = server.pooled_batch("/infer", Verb::Post, batching, &score)?;
 
 std::thread::scope(|scope| {
     scope.spawn(|| server.take_calls(0));
@@ -244,13 +244,15 @@ std::thread::scope(|scope| {
 
 `Batching` dispatches as soon as `min_size` requests wait, never more than `max_size` at once, and a smaller batch once its oldest request waited `max_latency`; zero fields mean 1, 32 and 10 milliseconds.
 The handler runs on the thread polling the endpoint through `take_batch` or `take_batches`, never on an event loop, so a slow batch never stalls the network.
-A `Batch` holds its requests in arrival order: `get` and `iter` hand out references valid while the batch lives, `take` moves one out, and iterating it by value takes them all, forwards or reversed.
+A `PooledBatch` holds its requests in arrival order: `get` and `iter` hand out references valid while the batch lives, `take` moves one out, and iterating it by value takes them all, forwards or reversed.
 Requests the handler neither replies to nor keeps answer 500 once it returns, and a handler that panics aborts the process.
 Taken requests may be replied to later, from any thread, while their responses still leave each connection in request order.
+`Server::local_batch` takes the same arguments, but each event loop batches its own requests and runs the handler inside `take_call` or `take_calls`, with no thread polling the endpoint.
+Its handler takes a `LocalBatch`, iterated by value in arrival order or reversed, and must not poll the server; the `LocalBatchEndpoint` it returns only counts, through `statistics`.
 
 The queue holds as many requests as the interfaces admit at once, connections times pipelined requests, and refuses more with 503.
-`Server::stop` releases the requests still queued without a reply, and a dropped `BatchEndpoint` leaves its queue unanswered until the server is freed.
-`BatchEndpoint::statistics` counts batches and requests, and whether each batch was dispatched on reaching `max_size`, on reaching `min_size`, or once `max_latency` passed, from any thread while the endpoint is polled.
+`Server::stop` releases the requests still queued without a reply, and a dropped `PooledBatchEndpoint` leaves its queue unanswered until the server is freed.
+`PooledBatchEndpoint::statistics` counts batches and requests, and whether each batch was dispatched on reaching `max_size`, on reaching `min_size`, or once `max_latency` passed, from any thread while the endpoint is polled.
 
 ## Calling
 
@@ -379,10 +381,10 @@ A request lookup that finds nothing answers `None`, and HTTP error statuses are 
 The crate starts no threads and needs no async runtime: every callback runs on a thread the application runs a polling call on.
 
 - A route handler runs on the thread inside `take_call` or `take_calls` for the event loop that received the request.
-- A batch handler runs on the thread inside `take_batch` or `take_batches` for its endpoint, never on an event loop.
+- A pooled batch handler runs on the thread inside `take_batch` or `take_batches` for its endpoint, never on an event loop.
 - A server's peer authorizer runs on the polling thread completing the handshake, and a client's on the client's own thread inside `take_completed`, `call`, `get` or `post`.
 
-Each event loop and each batch endpoint has one polling owner at a time, and the library answers a second call polling it concurrently with `Status::Contended`.
+Each event loop and each pooled batch endpoint has one polling owner at a time, and the library answers a second call polling it concurrently with `Status::Contended`.
 `take_calls` and `take_batches` run until `Server::stop`, while `take_call` and `take_batch` return after one round, waiting up to their timeout, so a loop of them interleaves polling with other work on the same thread.
 `Server::stop` works from any thread, handlers included, wakes every polling thread, and dropping the `Server` stops it too.
 The first stop drains, answering every request already held before its connection closes, and a second one cuts the replies still in flight.

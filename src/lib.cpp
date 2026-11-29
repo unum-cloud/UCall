@@ -166,12 +166,12 @@ void ucall_server_event_loop_statistics(ucall_server_event_loop_statistics_t* ar
     forward_to_api<&ucall_server_handle_t::api_t::event_loop_statistics>(arguments);
 }
 
-void ucall_server_take_batch(ucall_server_take_batch_t* arguments) {
-    forward_to_api<&ucall_server_handle_t::api_t::take_batch>(arguments);
+void ucall_server_take_pooled_batch(ucall_server_take_pooled_batch_t* arguments) {
+    forward_to_api<&ucall_server_handle_t::api_t::take_pooled_batch>(arguments);
 }
 
-void ucall_server_take_batches(ucall_server_take_batches_t* arguments) {
-    forward_to_api<&ucall_server_handle_t::api_t::take_batches>(arguments);
+void ucall_server_take_pooled_batches(ucall_server_take_pooled_batches_t* arguments) {
+    forward_to_api<&ucall_server_handle_t::api_t::take_pooled_batches>(arguments);
 }
 
 void ucall_server_batch_endpoint_statistics(ucall_server_batch_endpoint_statistics_t* arguments) {
@@ -329,8 +329,12 @@ void ucall_client_response_free(ucall_received_http_response_t response) {
     received->destroy(received);
 }
 
-void ucall_server_add_http_batch_endpoint(ucall_server_add_http_batch_endpoint_t* arguments) {
-    forward_to_api<&ucall_server_handle_t::api_t::add_http_batch_endpoint>(arguments);
+void ucall_server_add_http_pooled_batch_endpoint(ucall_server_add_http_pooled_batch_endpoint_t* arguments) {
+    forward_to_api<&ucall_server_handle_t::api_t::add_http_pooled_batch_endpoint>(arguments);
+}
+
+void ucall_server_add_http_local_batch_endpoint(ucall_server_add_http_local_batch_endpoint_t* arguments) {
+    forward_to_api<&ucall_server_handle_t::api_t::add_http_local_batch_endpoint>(arguments);
 }
 
 void ucall_server_request_body_chunk(ucall_server_request_body_chunk_t* arguments) {

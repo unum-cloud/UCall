@@ -235,18 +235,18 @@ def test_raw_requests_echo_their_verb_path_query_and_headers(backend, loopback, 
     assert refusals[1] == ucall.Status.ALREADY_EXISTS
 
 
-def test_batches_reply_in_reverse_while_responses_stay_ordered(backend, loopback, serving):
-    """A batch answered in reverse reaches a pipelining client in submission order, and its statistics count it."""
+def test_pooled_batches_reply_in_reverse_while_responses_stay_ordered(backend, loopback, serving):
+    """A pooled batch answered in reverse reaches a pipelining client in submission order, and its statistics count it."""
     server = ucall.Server(loopback(connections=1, pipelined_requests=4), backend=backend)
     batches = []
 
-    @server.batch("/batch", "PUT", min_size=4, max_size=4, max_latency_microseconds=5_000_000)
+    @server.pooled_batch("/batch", "PUT", min_size=4, max_size=4, max_latency_microseconds=5_000_000)
     def reverse(requests: list[ucall.Request]):
         batches.append(len(requests))
         for request in reversed(requests):
             request.reply(request.body)
 
-    assert server.batch_endpoints == (reverse,)
+    assert server.pooled_batch_endpoints == (reverse,)
     assert reverse.statistics() == dict.fromkeys(
         ("batches", "requests", "filled_batches", "ready_batches", "expired_batches"), 0
     )
@@ -264,6 +264,42 @@ def test_batches_reply_in_reverse_while_responses_stay_ordered(backend, loopback
     assert reverse.statistics() == {
         "batches": 1,
         "requests": 4,
+        "filled_batches": 1,
+        "ready_batches": 0,
+        "expired_batches": 0,
+    }
+
+
+def test_local_batches_fire_inside_run(backend, loopback):
+    """A local batch fires on the thread running its event loop, and its endpoint only counts."""
+    server = ucall.Server(loopback(connections=2), backend=backend)
+    batches = []
+
+    @server.local_batch("/batch", min_size=2, max_size=2, max_latency_microseconds=5_000_000)
+    def echo(requests: list[ucall.Request]):
+        batches.append((len(requests), threading.get_ident()))
+        for request in requests:
+            request.reply(request.body)
+
+    assert type(echo) is ucall.LocalBatchEndpoint
+    assert server.pooled_batch_endpoints == ()
+    runner = threading.Thread(target=server.run)
+    runner.start()
+    try:
+        client = ucall.Client(connections=2, backend=backend)
+        for index in range(2):
+            client.submit("POST", f"http://{server.addresses[0]}/batch", str(index).encode(), context=index)
+        finished = []
+        while len(finished) != 2:
+            finished += client.take_completed(timeout_microseconds=1_000_000)
+    finally:
+        server.stop()
+        runner.join()
+    assert batches == [(2, runner.ident)]
+    assert sorted(bytes(completed.response.body) for completed in finished) == [b"0", b"1"]
+    assert echo.statistics() == {
+        "batches": 1,
+        "requests": 2,
         "filled_batches": 1,
         "ready_batches": 0,
         "expired_batches": 0,
@@ -337,15 +373,15 @@ def test_handler_failures_answer_500(backend, loopback, serving, unraisable):
     assert [type(report.exc_value) for report in unraisable] == [ValueError, TypeError]
 
 
-def test_run_refuses_more_than_one_loop_or_any_batch(loopback):
-    """`Server.run` refuses more than one event loop or any batch endpoint."""
+def test_run_refuses_more_than_one_loop_or_any_pooled_batch(loopback):
+    """`Server.run` refuses more than one event loop or any pooled batch endpoint."""
     several = ucall.Server(loopback(event_loops=2))
     assert several.event_loops == 2
     with pytest.raises(RuntimeError):
         several.run()
 
     batched = ucall.Server(loopback())
-    batched.batch("/batch")(lambda requests: None)
+    batched.pooled_batch("/batch")(lambda requests: None)
     with pytest.raises(RuntimeError):
         batched.run()
 

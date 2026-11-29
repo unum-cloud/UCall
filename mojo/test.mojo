@@ -236,7 +236,7 @@ def test_server_answers_a_bound_client() raises:
     server.get["/unreplied", unreplied]()
     server.get["/parts", parts]()
     server.post["/chunks", chunks]()
-    var scores = server.batch["/score", score](Verb.POST)
+    var scores = server.pooled_batch["/score", score](Verb.POST)
     var origin = String("http://", server.address(0).value())
     assert_equal(Int(server.memory_domain(0).value()), -1)
 

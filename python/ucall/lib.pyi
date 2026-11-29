@@ -2,9 +2,9 @@
 
 A `Server` answers on one or more `Interface`s, and a `Client` calls other servers. Neither
 starts a thread: the application polls each event loop with `Server.take_calls`, drains each
-`BatchEndpoint` with `take_batches`, and drives each `Client` from the thread that made it.
-Handlers registered with `Server.get` and its siblings bind typed parameters from the path,
-the query and a JSON body, and what they return becomes the reply.
+`PooledBatchEndpoint` with `take_batches`, and drives each `Client` from the thread that made
+it. Handlers registered with `Server.get` and its siblings bind typed parameters from the
+path, the query and a JSON body, and what they return becomes the reply.
 
 Example:
   >>> import threading, ucall
@@ -987,19 +987,19 @@ class BodyChunks(Iterator[memoryview], AsyncIterator[memoryview]):
     def __aiter__(self) -> BodyChunks: ...
     def __anext__(self) -> Awaitable[memoryview]: ...
 
-class BatchEndpoint:
-    """One batching route of a server, polled by one application thread.
+class PooledBatchEndpoint:
+    """One pooled batching route of a server, polled by one application thread.
 
     Requests matching it from every event loop share one queue, which `take_batch` and `take_batches`
     hand to the handler as a list once enough arrived or the oldest waited long enough. The handler
     runs on its polling owner's thread and replies to each request, in any order.
 
     Example:
-      >>> @server.batch("/infer", min_size=8, max_size=64, max_latency_microseconds=500)
+      >>> @server.pooled_batch("/infer", min_size=8, max_size=64, max_latency_microseconds=500)
       ... def infer(requests: list[ucall.Request]):
       ...     for request in requests:
       ...         request.reply(bytes(request.body))
-      >>> infer in server.batch_endpoints
+      >>> infer in server.pooled_batch_endpoints
       True
     """
     @property
@@ -1008,7 +1008,7 @@ class BatchEndpoint:
     def take_batch(self, timeout_microseconds: int = 0) -> None:
         """Runs the handler on this thread if a batch is due, waiting for one at most `timeout_microseconds`.
 
-        Each batch endpoint has one polling owner, and the wait polls no event loop.
+        Each pooled batch endpoint has one polling owner, and the wait polls no event loop.
 
         Args:
           timeout_microseconds (int, optional): The longest wait in microseconds; 0 checks once.
@@ -1048,12 +1048,46 @@ class BatchEndpoint:
           0.0
         """
 
+class LocalBatchEndpoint:
+    """One local batching route of a server, which each event loop fires on its own requests.
+
+    The handler runs inside `take_call` or `take_calls` on the loop that collected the batch, so no
+    thread polls the endpoint and its batches mix no two loops; the handler must not take calls.
+
+    Example:
+      >>> @server.local_batch("/infer", min_size=8, max_size=64)
+      ... def infer(requests: list[ucall.Request]):
+      ...     for request in requests:
+      ...         request.reply(bytes(request.body))
+      >>> infer in server.pooled_batch_endpoints
+      False
+    """
+    @property
+    def handler(self) -> Callable[[list[Request]], object]:
+        """The function handed each batch."""
+    def statistics(self) -> dict[str, int]:
+        """Counts the batches the endpoint handed out since registration, and why each fired.
+
+        Each counter is read on its own, so a snapshot of an endpoint being polled is not one
+        instant, and batches a stop released count nowhere.
+
+        Returns:
+          dict[str, int]: `batches` handed to the handler and the `requests` in them, then the
+            `filled_batches` that reached `max_size`, the `ready_batches` that reached `min_size`,
+            and the `expired_batches` that waited out `max_latency_microseconds`.
+
+        Example:
+          >>> counters = endpoint.statistics()
+          >>> counters["requests"] / max(counters["batches"], 1)
+          0.0
+        """
+
 class Server:
     """An HTTP server over one or more interfaces, polled by threads the application starts.
 
-    It starts no threads: each event loop needs one owner calling `take_calls`, and each batch
-    endpoint one calling `BatchEndpoint.take_batches`, while `run` serves the simplest server on
-    the calling thread. Register every endpoint before the first poll.
+    It starts no threads: each event loop needs one owner calling `take_calls`, and each pooled
+    batch endpoint one calling `PooledBatchEndpoint.take_batches`, while `run` serves the simplest
+    server on the calling thread. Register every endpoint before the first poll.
 
     Args:
       *interfaces (Interface): Where to answer; none answers on `DEFAULT_ADDRESS`.
@@ -1101,8 +1135,8 @@ class Server:
     def memory_domains(self) -> tuple[int, ...]:
         """The NUMA node each interface's device is tied to, or -1; init and poll from threads there."""
     @property
-    def batch_endpoints(self) -> tuple[BatchEndpoint, ...]:
-        """Batch endpoints, each needing a polling owner."""
+    def pooled_batch_endpoints(self) -> tuple[PooledBatchEndpoint, ...]:
+        """Pooled batch endpoints, each needing a polling owner."""
     def add_endpoint(
         self,
         path: str | bytes,
@@ -1140,7 +1174,7 @@ class Server:
           >>> server.add_endpoint("/scale/{value}", ucall.Verb.GET, scale) is scale
           True
         """
-    def add_batch_endpoint(
+    def add_pooled_batch_endpoint(
         self,
         path: str | bytes,
         verb: Verb | str,
@@ -1149,7 +1183,7 @@ class Server:
         min_size: int = 0,
         max_size: int = 0,
         max_latency_microseconds: int = 0,
-    ) -> BatchEndpoint:
+    ) -> PooledBatchEndpoint:
         """Queues matching requests from every event loop for `handler(requests)`, called in batches.
 
         A batch is due once `min_size` requests arrived, `max_size` are queued, or the oldest waited
@@ -1166,15 +1200,51 @@ class Server:
             fill, in microseconds; 0 means 10 ms.
 
         Returns:
-          BatchEndpoint: The endpoint to drain.
+          PooledBatchEndpoint: The endpoint to drain with `take_batch` or `take_batches`.
 
         Raises:
           Error: A duplicate route or an invalid template.
 
         Example:
-          >>> endpoint = server.add_batch_endpoint("/sizes", "POST", lambda requests: None, 4)
-          >>> endpoint in server.batch_endpoints
+          >>> endpoint = server.add_pooled_batch_endpoint("/sizes", "POST", lambda requests: None, 4)
+          >>> endpoint in server.pooled_batch_endpoints
           True
+        """
+    def add_local_batch_endpoint(
+        self,
+        path: str | bytes,
+        verb: Verb | str,
+        handler: Callable[[list[Request]], object],
+        /,
+        min_size: int = 0,
+        max_size: int = 0,
+        max_latency_microseconds: int = 0,
+    ) -> LocalBatchEndpoint:
+        """Batches matching requests on each event loop apart for `handler(requests)`.
+
+        Takes the bounds of `add_pooled_batch_endpoint`, but each event loop runs the handler on its own
+        requests inside `take_call` or `take_calls`, so nothing polls the endpoint, its batches mix no
+        two loops, and the handler must not take calls.
+
+        Args:
+          path (str): A URI template such as "/infer".
+          verb (Verb): The method to answer; `Verb.ANY` answers every one.
+          handler (Callable[[list[Request]], object]): The function handed each batch.
+          min_size (int, optional): Requests that make a batch due at once; 0 means 1.
+          max_size (int, optional): Requests one batch holds at most; 0 means 32.
+          max_latency_microseconds (int, optional): The longest the oldest request waits for a batch to
+            fill, in microseconds; 0 means 10 ms.
+
+        Returns:
+          LocalBatchEndpoint: The endpoint to count with `statistics`.
+
+        Raises:
+          Error: A duplicate route or an invalid template.
+
+        Example:
+          >>> endpoint = server.add_local_batch_endpoint("/sizes", "POST", lambda requests: None, 4)
+          >>> endpoint in server.pooled_batch_endpoints
+          False
         """
     def route(
         self,
@@ -1273,7 +1343,7 @@ class Server:
           ... def rename(name: str, alias: str):
           ...     return f"{name} is {alias}"
         """
-    def batch(
+    def pooled_batch(
         self,
         path: str | bytes,
         verb: Verb | str = Verb.POST,
@@ -1281,8 +1351,8 @@ class Server:
         min_size: int = 0,
         max_size: int = 0,
         max_latency_microseconds: int = 0,
-    ) -> Callable[[Callable[[list[Request]], object]], BatchEndpoint]:
-        """Registers the decorated `handler(requests)` as a batch endpoint, replacing it with that.
+    ) -> Callable[[Callable[[list[Request]], object]], PooledBatchEndpoint]:
+        """Registers the decorated `handler(requests)` as a pooled batch endpoint, replacing it with that.
 
         Args:
           path (str): A URI template such as "/infer".
@@ -1293,15 +1363,45 @@ class Server:
             0 means 10 ms.
 
         Returns:
-          Callable: A decorator calling `add_batch_endpoint` and returning its `BatchEndpoint`.
+          Callable: A decorator calling `add_pooled_batch_endpoint` and returning the endpoint it made.
 
         Example:
-          >>> @server.batch("/reverse", min_size=4, max_size=4)
+          >>> @server.pooled_batch("/reverse", min_size=4, max_size=4)
           ... def reverse(requests: list[ucall.Request]):
           ...     for request in reversed(requests):
           ...         request.reply(request.body)
           >>> type(reverse).__name__
-          'BatchEndpoint'
+          'PooledBatchEndpoint'
+        """
+    def local_batch(
+        self,
+        path: str | bytes,
+        verb: Verb | str = Verb.POST,
+        *,
+        min_size: int = 0,
+        max_size: int = 0,
+        max_latency_microseconds: int = 0,
+    ) -> Callable[[Callable[[list[Request]], object]], LocalBatchEndpoint]:
+        """Registers the decorated `handler(requests)` as a local batch endpoint, replacing it with that.
+
+        Args:
+          path (str): A URI template such as "/infer".
+          verb (Verb, optional): The method to answer. Defaults to `Verb.POST`.
+          min_size (int, optional): Requests that make a batch due at once; 0 means 1.
+          max_size (int, optional): Requests one batch holds at most; 0 means 32.
+          max_latency_microseconds (int, optional): The longest the oldest request waits, in microseconds;
+            0 means 10 ms.
+
+        Returns:
+          Callable: A decorator calling `add_local_batch_endpoint` and returning the endpoint it made.
+
+        Example:
+          >>> @server.local_batch("/reverse", min_size=4, max_size=4)
+          ... def reverse(requests: list[ucall.Request]):
+          ...     for request in reversed(requests):
+          ...         request.reply(request.body)
+          >>> type(reverse).__name__
+          'LocalBatchEndpoint'
         """
     def take_call(self, event_loop: int = 0, timeout_microseconds: int = 0) -> bool:
         """Advances one event loop and runs its ready handlers on this thread.
@@ -1340,14 +1440,14 @@ class Server:
           ...            for loop in range(server.event_loops)]
         """
     def run(self) -> None:
-        """Serves a server of one event loop and no batch endpoints on the calling thread.
+        """Serves a server of one event loop and no pooled batch endpoints on the calling thread.
 
         It returns after `stop()` or `KeyboardInterrupt`, polling in slices of 100 ms and checking
         for signals between them, and once stopped it lets the loop finish the requests in flight;
         a second `KeyboardInterrupt` cuts them.
 
         Raises:
-          RuntimeError: The server has more than one event loop or any batch endpoint.
+          RuntimeError: The server has more than one event loop or any pooled batch endpoint.
           KeyboardInterrupt: Ctrl+C arrived while serving.
           Error: An I/O failure.
 

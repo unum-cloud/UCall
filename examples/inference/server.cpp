@@ -345,12 +345,12 @@ int main(int argc, char** argv) {
     std::printf("Serving a model of %zu rows of %zu i8 dimensions, seed %zu, in %zu packed slices on %zu threads\n",
                 service.rows, service.dimensions, service.seed, service.slices.size(), service.pool_scratch.size());
     uc::server_t& server = application.server;
-    auto [infer, infer_status] = server.batch<&service_t::infer_batch>("/infer/batch", ucall_verb_post_k,
-                                                                       application.batching, service);
-    auto [slow, slow_status] = server.batch<&service_t::slow_batch>("/slow/batch", ucall_verb_post_k,
-                                                                    application.batching, service);
+    auto [infer, infer_status] = server.pooled_batch<&service_t::infer_batch>("/infer/batch", ucall_verb_post_k,
+                                                                              application.batching, service);
+    auto [slow, slow_status] = server.pooled_batch<&service_t::slow_batch>("/slow/batch", ucall_verb_post_k,
+                                                                           application.batching, service);
     if (server.post<&service_t::infer>("/infer", service).failed() || infer_status.failed() || slow_status.failed())
         return 1;
-    uc::batch_endpoint_t const batches[] {infer, slow};
+    uc::pooled_batch_endpoint_t const batches[] {infer, slow};
     return application.run(batches);
 }

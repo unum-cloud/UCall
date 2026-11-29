@@ -60,11 +60,12 @@ import (
 // with no callback field of its own, so each claims only noescape.
 #cgo noescape ucall_server_init
 #cgo noescape ucall_server_add_http_endpoint
-#cgo noescape ucall_server_add_http_batch_endpoint
+#cgo noescape ucall_server_add_http_pooled_batch_endpoint
+#cgo noescape ucall_server_add_http_local_batch_endpoint
 #cgo noescape ucall_server_take_call
 #cgo noescape ucall_server_take_calls
-#cgo noescape ucall_server_take_batch
-#cgo noescape ucall_server_take_batches
+#cgo noescape ucall_server_take_pooled_batch
+#cgo noescape ucall_server_take_pooled_batches
 
 #include "shim.h"
 */
@@ -924,15 +925,16 @@ func ucallBatches(server C.ucall_server_t, requests *C.ucall_received_http_reque
 	handled[func(batch Batch)](context)(Batch{server: server, requests: unsafe.Slice(requests, int(count))})
 }
 
-// BatchEndpoint is one batch endpoint, drained by one goroutine at a time until its server closes.
-type BatchEndpoint struct {
+// PooledBatchEndpoint is one pooled batch endpoint, drained by one goroutine at a time until its
+// server closes.
+type PooledBatchEndpoint struct {
 	server C.ucall_server_t
 	handle C.ucall_http_batch_endpoint_t
 }
 
-// Batch collects requests matching path and verb from every event loop into one queue, which the
-// returned endpoint drains into handler on whichever goroutine polls it.
-func (server *Server) Batch(path string, verb Verb, options Batching, handler func(batch Batch)) (*BatchEndpoint, error) {
+// PooledBatch collects requests matching path and verb from every event loop into one queue, which
+// the returned endpoint drains into handler on whichever goroutine polls it.
+func (server *Server) PooledBatch(path string, verb Verb, options Batching, handler func(batch Batch)) (*PooledBatchEndpoint, error) {
 	handle := cgo.NewHandle(handler)
 	// A missing handler crosses as a missing callback, which C refuses after a closed server.
 	callback := C.ucall_go_batches()
@@ -940,8 +942,8 @@ func (server *Server) Batch(path string, verb Verb, options Batching, handler fu
 		callback = nil
 	}
 	var call callWithResult[C.ucall_http_batch_endpoint_t]
-	arguments := open[C.ucall_server_add_http_batch_endpoint_t](&call)
-	*arguments = C.ucall_server_add_http_batch_endpoint_t{
+	arguments := open[C.ucall_server_add_http_pooled_batch_endpoint_t](&call)
+	*arguments = C.ucall_server_add_http_pooled_batch_endpoint_t{
 		server:                   server.handle,
 		outcome:                  call.outcome(),
 		uri_template:             call.text(path),
@@ -953,36 +955,36 @@ func (server *Server) Batch(path string, verb Verb, options Batching, handler fu
 		max_latency_microseconds: microseconds(options.MaxLatency),
 		endpoint:                 call.result,
 	}
-	C.ucall_server_add_http_batch_endpoint(arguments)
+	C.ucall_server_add_http_pooled_batch_endpoint(arguments)
 	endpoint, err := block(&call, nil)
 	if err != nil {
 		handle.Delete()
 		return nil, err
 	}
 	server.handles = append(server.handles, handle)
-	return &BatchEndpoint{server: server.handle, handle: endpoint}, nil
+	return &PooledBatchEndpoint{server: server.handle, handle: endpoint}, nil
 }
 
 // TakeBatch runs the handler on this goroutine if a batch is due, waiting up to timeout for one;
 // zero performs one nonblocking round.
-func (endpoint *BatchEndpoint) TakeBatch(timeout time.Duration) error {
+func (endpoint *PooledBatchEndpoint) TakeBatch(timeout time.Duration) error {
 	var call callWithResult[struct{}]
-	arguments := open[C.ucall_server_take_batch_t](&call)
-	*arguments = C.ucall_server_take_batch_t{
+	arguments := open[C.ucall_server_take_pooled_batch_t](&call)
+	*arguments = C.ucall_server_take_pooled_batch_t{
 		server: endpoint.server, outcome: call.outcome(), endpoint: endpoint.handle,
 		timeout_microseconds: microseconds(timeout)}
-	C.ucall_server_take_batch(arguments)
+	C.ucall_server_take_pooled_batch(arguments)
 	_, err := block(&call, nil)
 	return err
 }
 
 // TakeBatches runs the handler on this goroutine for every due batch until the server stops.
-func (endpoint *BatchEndpoint) TakeBatches() error {
+func (endpoint *PooledBatchEndpoint) TakeBatches() error {
 	var call callWithResult[struct{}]
-	arguments := open[C.ucall_server_take_batches_t](&call)
-	*arguments = C.ucall_server_take_batches_t{
+	arguments := open[C.ucall_server_take_pooled_batches_t](&call)
+	*arguments = C.ucall_server_take_pooled_batches_t{
 		server: endpoint.server, outcome: call.outcome(), endpoint: endpoint.handle}
-	C.ucall_server_take_batches(arguments)
+	C.ucall_server_take_pooled_batches(arguments)
 	_, err := block(&call, nil)
 	return err
 }
@@ -998,7 +1000,59 @@ type BatchEndpointStatistics struct {
 }
 
 // Statistics copies the endpoint's counters, from any goroutine while it is polled.
-func (endpoint *BatchEndpoint) Statistics() (BatchEndpointStatistics, error) {
+func (endpoint *PooledBatchEndpoint) Statistics() (BatchEndpointStatistics, error) {
+	var call callWithResult[BatchEndpointStatistics]
+	arguments := open[C.ucall_server_batch_endpoint_statistics_t](&call)
+	*arguments = C.ucall_server_batch_endpoint_statistics_t{
+		server: endpoint.server, outcome: call.outcome(), endpoint: endpoint.handle,
+		statistics: (*C.ucall_batch_endpoint_statistics_t)(unsafe.Pointer(call.result))}
+	C.ucall_server_batch_endpoint_statistics(arguments)
+	return block(&call, nil)
+}
+
+// LocalBatchEndpoint is one local batch endpoint whose event loops each fire their own batches, so
+// nothing drains it; it answers statistics until its server closes.
+type LocalBatchEndpoint struct {
+	server C.ucall_server_t
+	handle C.ucall_http_batch_endpoint_t
+}
+
+// LocalBatch batches requests matching path and verb per event loop into handler, which each loop
+// runs on its own requests inside TakeCall or TakeCalls, where it may reply; it must not take calls
+// itself. Every polling loop may run it at once.
+func (server *Server) LocalBatch(path string, verb Verb, options Batching, handler func(batch Batch)) (*LocalBatchEndpoint, error) {
+	handle := cgo.NewHandle(handler)
+	// A missing handler crosses as a missing callback, which C refuses after a closed server.
+	callback := C.ucall_go_batches()
+	if handler == nil {
+		callback = nil
+	}
+	var call callWithResult[C.ucall_http_batch_endpoint_t]
+	arguments := open[C.ucall_server_add_http_local_batch_endpoint_t](&call)
+	*arguments = C.ucall_server_add_http_local_batch_endpoint_t{
+		server:                   server.handle,
+		outcome:                  call.outcome(),
+		uri_template:             call.text(path),
+		verb:                     C.ucall_verb_t(verb),
+		callback:                 callback,
+		context:                  contextOf(handle),
+		min_batch_size:           C.size_t(options.MinSize),
+		max_batch_size:           C.size_t(options.MaxSize),
+		max_latency_microseconds: microseconds(options.MaxLatency),
+		endpoint:                 call.result,
+	}
+	C.ucall_server_add_http_local_batch_endpoint(arguments)
+	endpoint, err := block(&call, nil)
+	if err != nil {
+		handle.Delete()
+		return nil, err
+	}
+	server.handles = append(server.handles, handle)
+	return &LocalBatchEndpoint{server: server.handle, handle: endpoint}, nil
+}
+
+// Statistics copies the endpoint's counters, from any goroutine while its loops run.
+func (endpoint *LocalBatchEndpoint) Statistics() (BatchEndpointStatistics, error) {
 	var call callWithResult[BatchEndpointStatistics]
 	arguments := open[C.ucall_server_batch_endpoint_statistics_t](&call)
 	*arguments = C.ucall_server_batch_endpoint_statistics_t{

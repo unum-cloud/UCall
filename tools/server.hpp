@@ -27,7 +27,7 @@
 #include <forkunion/types.hpp>         // `fu::min_of`
 #include <smashtable/basic_vector.hpp> // `st::vector`, `st::failed`
 
-#include "ucall/ucall.hpp" // `server_t`, `request_t`, `batch_endpoint_t`, `status_t`, `bytes_view`
+#include "ucall/ucall.hpp" // `server_t`, `request_t`, `pooled_batch_endpoint_t`, `status_t`, `bytes_view`
 
 #include "arguments.hpp" // `parse_count`, `parse_key`, `process_clocks_t`
 
@@ -71,7 +71,7 @@ struct server_t {
     batching_t batching {};
 
     /** Each gets its own polling thread, named once @c run starts. */
-    std::span<batch_endpoint_t const> batch_endpoints {};
+    std::span<pooled_batch_endpoint_t const> batch_endpoints {};
     statistics_format_t statistics_format {statistics_format_t::human_k};
 
     /** Read when the loops start, so the report spans the server's life. */
@@ -218,7 +218,7 @@ struct server_t {
 
     /** Polls every event loop and each of @p batches on a thread of its own until a signal, then
      *  reports the counters. */
-    int run(std::span<batch_endpoint_t const> batches = {}) {
+    int run(std::span<pooled_batch_endpoint_t const> batches = {}) {
         batch_endpoints = batches;
         serving = process_clocks_t::now();
         std::size_t const threads = event_loops + batch_endpoints.size();

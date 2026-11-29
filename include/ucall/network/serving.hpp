@@ -284,6 +284,7 @@ struct serving {
     using acceptor_stage_t = typename interface_acceptor_t::stage_t;
     using event_loop_t = typename network_t::event_loop_t;
     using server_t = typename network_t::server_t;
+    using batch_endpoint_t = typename network_t::batch_endpoint_t;
     using formatting_t = typename network_t::formatting_t;
     using replies_t = typename network_t::replies_t;
     using metrics_t = typename network_t::metrics_t;
@@ -597,6 +598,7 @@ struct serving {
             return refuse(connection, *exchange, 503, "Too many abandoned requests", {});
         if (endpoint->callback) return endpoint->callback(&server, exchange, endpoint->context);
         auto& batch = *endpoint->batch;
+        if (!batch.local_rows.empty()) return deposit_local(server, event_loop, batch, exchange);
         auto tail = atomic_ref<std::uint64_t> {batch.tail};
         // Exchanges of closed connections outlive their admission, so this check alone bounds it.
         // The head goes first: its owner moves it only past deposits it saw, so the tail read after
@@ -614,6 +616,68 @@ struct serving {
             index + 1 >= atomic_ref<std::uint64_t> {batch.wake_tail}.load(std::memory_order_relaxed) &&
             wake_state.exchange(wake_state_t::awake_k, std::memory_order_seq_cst) == wake_state_t::sleeping_k)
             batch.wake.notify();
+    }
+
+    /** Adds @p exchange to its loop's row of @p batch, firing the row once it holds the most. */
+    static void deposit_local(server_t& server, event_loop_t& event_loop, batch_endpoint_t& batch,
+                              server_exchange_t* exchange) noexcept {
+        auto& waiting = batch.local_rows[event_loop.index].count;
+        batch.local_slots[event_loop.index * batch.max_batch_size + waiting++] = exchange;
+        if (waiting == batch.max_batch_size)
+            fire_local_batch(server, event_loop, batch, batch.statistics.filled_batches);
+    }
+
+    /** Hands @p event_loop's row of @p batch to its callback, counted under @p trigger. The row
+     *  empties only once the callback returns, so nothing it does lands on a request it holds. */
+    static void fire_local_batch(server_t& server, event_loop_t& event_loop, batch_endpoint_t& batch,
+                                 std::uint64_t& trigger) noexcept {
+        auto& waiting = batch.local_rows[event_loop.index].count;
+        tally<atomic_ref>(batch.statistics.batches);
+        tally<atomic_ref>(batch.statistics.requests, waiting);
+        tally<atomic_ref>(trigger);
+        batch.callback(&server, batch.local_slots.data() + event_loop.index * batch.max_batch_size, waiting,
+                       batch.context);
+        waiting = 0;
+    }
+
+    /** When a batch whose oldest request arrived at @p arrived falls due, saturating. */
+    static std::uint64_t batch_due_after(std::uint64_t arrived, std::size_t max_latency_microseconds) noexcept {
+        auto const maximum = (std::numeric_limits<std::uint64_t>::max)();
+        return max_latency_microseconds > (maximum - arrived) / 1000 ? maximum
+                                                                     : arrived + max_latency_microseconds * 1000;
+    }
+
+    /** Settles @p event_loop's row of every local endpoint: drops requests whose peer left, then
+     *  serving fires on the minimum or the deadline, draining fires what waits, a cut abandons it.
+     *  Leaves the earliest pending deadline in @c batch_due, for the next kernel wait. */
+    static void settle_local_batches(server_t& server, event_loop_t& event_loop) noexcept {
+        auto const stage = server_stage(server);
+        event_loop.batch_due = 0;
+        for (batch_endpoint_t* batch : server.batch_endpoints) {
+            if (batch->local_rows.empty()) continue;
+            auto& waiting = batch->local_rows[event_loop.index].count;
+            auto* const row = batch->local_slots.data() + event_loop.index * batch->max_batch_size;
+            std::size_t kept = 0;
+            for (std::size_t index = 0; index != waiting; ++index)
+                if (!server_t::abandoned(*static_cast<server_exchange_t*>(row[index]))) row[kept++] = row[index];
+            waiting = kept;
+            if (!kept) continue;
+            if (stage == server_stage_t::cutting_k) {
+                for (std::size_t index = 0; index != kept; ++index)
+                    server_t::abandon(*static_cast<server_exchange_t*>(row[index]));
+                waiting = 0;
+                continue;
+            }
+            std::uint64_t const due = batch_due_after(static_cast<server_exchange_t*>(row[0])->arrived,
+                                                      batch->max_latency_microseconds);
+            bool const ready = kept >= batch->min_batch_size;
+            if (stage == server_stage_t::serving_k && !ready && monotonic_ns() < due) {
+                event_loop.batch_due = event_loop.batch_due ? fu::min_of(event_loop.batch_due, due) : due;
+                continue;
+            }
+            fire_local_batch(server, event_loop, *batch,
+                             ready ? batch->statistics.ready_batches : batch->statistics.expired_batches);
+        }
     }
 
     /** The endpoint the request whose head parsed at the front of @p unparsed goes to, or null. */
@@ -1328,6 +1392,7 @@ struct serving {
                 current.transport.readiness = listing_t::unlisted_k;
                 advance_connection(server, event_loop, current, stage);
             }
+            settle_local_batches(server, event_loop);
         } while (collect_replies(event_loop) == ucall_status_success_k);
         // One handshake step a pass; a stop, or a connection that left its handshake, costs none.
         for (bool stepped = false; event_loop.oldest_handshake && !stepped;) {

@@ -1,8 +1,9 @@
 //! UCall - HTTP and Noise clients and servers with capability-specialized I/O backends.
 //!
 //! The crate starts no threads: application threads drive every event loop with
-//! [`Server::take_calls`], every batch endpoint with [`BatchEndpoint::take_batches`], and each
-//! client on its own thread with [`Client::take_completed`].
+//! [`Server::take_calls`], every pooled batch endpoint with
+//! [`PooledBatchEndpoint::take_batches`], and each client on its own thread with
+//! [`Client::take_completed`].
 //!
 //! ```
 //! use ucall::*;
@@ -44,9 +45,9 @@ mod testing;
 
 pub use client::{Client, ClientCall, ClientCallOptions, ClientOptions, Completed, Response, ResponseBodyChunk};
 pub use server::{
-    Batch, BatchEndpoint, BatchEndpointStatistics, Batching, BodyChunk, DetachedRequest, EventLoopStatistics,
-    FileRange, Interface, Metrics, PathRange, Peer, PeerAddress, Polling, ReplyPart, ReplyStream, Request, RequestPart,
-    SendPolicy, Server, ServerOptions,
+    BatchEndpointStatistics, Batching, BodyChunk, DetachedRequest, EventLoopStatistics, FileRange, Interface,
+    LocalBatch, LocalBatchEndpoint, Metrics, PathRange, Peer, PeerAddress, Polling, PooledBatch, PooledBatchEndpoint,
+    ReplyPart, ReplyStream, Request, RequestPart, SendPolicy, Server, ServerOptions,
 };
 #[cfg(windows)]
 pub use types::CrtDescriptor;

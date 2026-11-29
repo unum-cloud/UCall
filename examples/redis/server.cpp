@@ -132,10 +132,10 @@ int main(int argc, char** argv) {
     uc::tools::server_t application {};
     if (int const result = application.init(argc, argv)) return result < 0 ? 1 : 0;
     uc::server_t& server = application.server;
-    auto [batch, batch_status] = server.batch<&service_t::key_value_batch>("/batch/kv/{*key}", ucall_verb_any_k,
-                                                                           application.batching, service);
+    auto [batch, batch_status] = server.pooled_batch<&service_t::key_value_batch>("/batch/kv/{*key}", ucall_verb_any_k,
+                                                                                  application.batching, service);
     if (server.route<&service_t::key_value>("/kv/{*key}", ucall_verb_any_k, service).failed() || batch_status.failed())
         return 1;
-    uc::batch_endpoint_t const batches[] {batch};
+    uc::pooled_batch_endpoint_t const batches[] {batch};
     return application.run(batches);
 }

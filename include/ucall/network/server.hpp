@@ -758,7 +758,7 @@ struct server : ucall_server_handle_t {
         // theirs, reserves the residue held closed reopen at theirs, and bound clients step at
         // theirs, with nothing to poll.
         for (std::uint64_t const due : {serving_t::release_deadline(event_loop), event_loop.metrics.due,
-                                        event_loop.accept_deadline, bound_progress(event_loop)})
+                                        event_loop.accept_deadline, event_loop.batch_due, bound_progress(event_loop)})
             if (due && (!deadline || due < deadline)) deadline = due;
         // Handshakes waiting their turn, and connections their step readied, take the next pass.
         if (event_loop.oldest_handshake || event_loop.ready) wait = io_wait_t::nonblocking_k;
@@ -776,6 +776,7 @@ struct server : ucall_server_handle_t {
         if (count < 0) {
             atomic_ref<ucall_status_t> {server.failure}.store(ucall_status_io_k, std::memory_order_release);
             server_cut(server);
+            serving_t::settle_local_batches(server, event_loop);
             serving_t::retire_event_loop(server, event_loop);
             return ucall_status_io_k;
         }
@@ -993,11 +994,8 @@ struct server : ucall_server_handle_t {
         atomic_ref<std::uint64_t> {endpoint.head}.store(head, std::memory_order_release);
         expiry = 0;
         if (endpoint.collected.empty()) return flushed;
-        auto arrived = static_cast<server_exchange_t*>(endpoint.collected.front())->arrived;
-        auto maximum = (std::numeric_limits<std::uint64_t>::max)();
-        auto due = endpoint.max_latency_microseconds > (maximum - arrived) / 1000
-                       ? maximum
-                       : arrived + endpoint.max_latency_microseconds * 1000;
+        auto due = serving_t::batch_due_after(static_cast<server_exchange_t*>(endpoint.collected.front())->arrived,
+                                              endpoint.max_latency_microseconds);
         auto ready = endpoint.collected.size() >= endpoint.min_batch_size;
         if (stage != server_stage_t::serving_k || ready || monotonic_ns() >= due) {
             auto& trigger = ready ? endpoint.statistics.ready_batches : endpoint.statistics.expired_batches;
@@ -1034,13 +1032,18 @@ struct server : ucall_server_handle_t {
             endpoint.wake.wait(deadline);
         wake_state.store(wake_state_t::awake_k, std::memory_order_seq_cst);
     }
-    static void server_take_batch(ucall_server_take_batch_t* arguments) noexcept {
+    static void server_take_pooled_batch(ucall_server_take_pooled_batch_t* arguments) noexcept {
         if (!arguments->endpoint) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
         auto& server = *static_cast<server_t*>(arguments->server);
         auto& endpoint = *static_cast<batch_endpoint_t*>(arguments->endpoint);
+        // A local endpoint fires on its loops, so no thread polls it.
+        if (!endpoint.local_rows.empty()) {
+            publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
+            return;
+        }
         if (!claim_polling(endpoint.polling_thread)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_contended_k);
             return;
@@ -1058,13 +1061,18 @@ struct server : ucall_server_handle_t {
         publish<atomic_ref>(arguments->outcome,
                             atomic_ref<ucall_status_t> {server.failure}.load(std::memory_order_acquire));
     }
-    static void server_take_batches(ucall_server_take_batches_t* arguments) noexcept {
+    static void server_take_pooled_batches(ucall_server_take_pooled_batches_t* arguments) noexcept {
         if (!arguments->endpoint) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
         auto& server = *static_cast<server_t*>(arguments->server);
         auto& endpoint = *static_cast<batch_endpoint_t*>(arguments->endpoint);
+        // A local endpoint fires on its loops, so no thread polls it.
+        if (!endpoint.local_rows.empty()) {
+            publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
+            return;
+        }
         if (!claim_polling(endpoint.polling_thread)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_contended_k);
             return;
@@ -1120,8 +1128,8 @@ struct server : ucall_server_handle_t {
         }
         allocator_delete<server_t, allocator_t> {server.allocator}(&server);
     }
-    template <typename arguments_type_>
-    static void add_endpoint(arguments_type_* arguments) noexcept {
+    template <typename arguments_type_, typename... layout_types_>
+    static void add_endpoint(arguments_type_* arguments, layout_types_... layout) noexcept {
         if (!arguments->callback || !http_t::valid_view(arguments->uri_template) ||
             (!http_t::http_verb_name(arguments->verb) && arguments->verb != ucall_verb_any_k)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
@@ -1154,7 +1162,7 @@ struct server : ucall_server_handle_t {
         }
         endpoint->path = {endpoint->storage.data(), path.size()};
         endpoint->verb = arguments->verb;
-        if (ucall_status_t const prepared = prepare_endpoint(server, *endpoint, *arguments);
+        if (ucall_status_t const prepared = prepare_endpoint(server, *endpoint, *arguments, layout...);
             prepared != ucall_status_success_k) {
             allocator_delete<endpoint_t, allocator_t> {server.allocator}(endpoint);
             publish<atomic_ref>(arguments->outcome, prepared);
@@ -1182,14 +1190,19 @@ struct server : ucall_server_handle_t {
     /** Reserves a batch endpoint's queue, slots and wake before it is routed, so routing it
      *  allocates nothing further. */
     static ucall_status_t prepare_endpoint(server_t& server, endpoint_t& endpoint,
-                                           ucall_server_add_http_batch_endpoint_t const& arguments) noexcept {
+                                           ucall_server_add_http_pooled_batch_endpoint_t const& arguments,
+                                           batch_queues_t queues) noexcept {
         endpoint.batch = allocate_unique<batch_endpoint_t>(server.allocator, server.allocator);
         auto* batch = endpoint.batch.get();
         auto slots = server.requests_budget + server.event_loops.size();
         auto max_batch_size = arguments.max_batch_size ? arguments.max_batch_size : batch_size_max_default_k;
-        if (!batch || st::failed(batch->collected.reserve(max_batch_size)) ||
-            st::failed(batch->slots.resize(std::bit_ceil(slots))) ||
-            st::failed(server.batch_endpoints.reserve(server.batch_endpoints.size() + 1)))
+        if (!batch || st::failed(server.batch_endpoints.reserve(server.batch_endpoints.size() + 1)))
+            return ucall_status_out_of_memory_k;
+        if (queues == batch_queues_t::pooled_k
+                ? st::failed(batch->collected.reserve(max_batch_size)) ||
+                      st::failed(batch->slots.resize(std::bit_ceil(slots)))
+                : st::failed(batch->local_rows.resize(server.event_loops.size())) ||
+                      st::failed(batch->local_slots.resize(server.event_loops.size() * max_batch_size)))
             return ucall_status_out_of_memory_k;
         if (ucall_status_t const opened = batch->wake.open(); opened != ucall_status_success_k) return opened;
         batch->min_batch_size = arguments.min_batch_size ? arguments.min_batch_size : batch_size_min_default_k;
@@ -1210,7 +1223,7 @@ struct server : ucall_server_handle_t {
 
     /** Hands a routed batch endpoint its callback, lists it for statistics, and returns it. */
     static void attach_endpoint(server_t& server, endpoint_t& endpoint,
-                                ucall_server_add_http_batch_endpoint_t const& arguments) noexcept {
+                                ucall_server_add_http_pooled_batch_endpoint_t const& arguments) noexcept {
         auto& batch = *endpoint.batch;
         batch.callback = arguments.callback;
         [[maybe_unused]] st::status_t const listed = server.batch_endpoints.emplace_back(st::assume_reserved, &batch);
@@ -1219,14 +1232,22 @@ struct server : ucall_server_handle_t {
     static void server_add_http_endpoint(ucall_server_add_http_endpoint_t* arguments) noexcept {
         add_endpoint(arguments);
     }
-    static void server_add_http_batch_endpoint(ucall_server_add_http_batch_endpoint_t* arguments) noexcept {
+    static void add_batch_endpoint(ucall_server_add_http_pooled_batch_endpoint_t* arguments,
+                                   batch_queues_t queues) noexcept {
         auto minimum = arguments->min_batch_size ? arguments->min_batch_size : batch_size_min_default_k;
         auto maximum = arguments->max_batch_size ? arguments->max_batch_size : batch_size_max_default_k;
         if (!arguments->endpoint || minimum > maximum) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
-        add_endpoint(arguments);
+        add_endpoint(arguments, queues);
+    }
+    static void server_add_http_pooled_batch_endpoint(
+        ucall_server_add_http_pooled_batch_endpoint_t* arguments) noexcept {
+        add_batch_endpoint(arguments, batch_queues_t::pooled_k);
+    }
+    static void server_add_http_local_batch_endpoint(ucall_server_add_http_local_batch_endpoint_t* arguments) noexcept {
+        add_batch_endpoint(arguments, batch_queues_t::local_k);
     }
     static ucall_verb_t server_request_verb(ucall_server_t, ucall_received_http_request_t request) noexcept {
         return request ? static_cast<server_exchange_t*>(request)->message.verb : ucall_verb_unknown_k;
@@ -1580,13 +1601,16 @@ struct server : ucall_server_handle_t {
     /** The C entry points every server handle dispatches through. */
     inline static server_api_t const server_api_k {&server_free,
                                                    &server_stop,
+                                                   &bind_client,
                                                    &server_take_call,
                                                    &server_take_calls,
                                                    &server_event_loop_statistics,
-                                                   &server_take_batch,
-                                                   &server_take_batches,
-                                                   &server_batch_endpoint_statistics,
                                                    &server_add_http_endpoint,
+                                                   &server_add_http_pooled_batch_endpoint,
+                                                   &server_add_http_local_batch_endpoint,
+                                                   &server_take_pooled_batch,
+                                                   &server_take_pooled_batches,
+                                                   &server_batch_endpoint_statistics,
                                                    &server_request_verb,
                                                    &server_request_path,
                                                    &server_request_path_segments_count,
@@ -1599,17 +1623,15 @@ struct server : ucall_server_handle_t {
                                                    &server_request_query,
                                                    &server_request_peer,
                                                    &server_request_body,
-                                                   &server_reply_content,
-                                                   &server_reply_error,
-                                                   &server_add_http_batch_endpoint,
-                                                   &server_reply_vectored,
-                                                   &server_reply_begin,
-                                                   &server_reply_append,
-                                                   &server_reply_end,
                                                    &server_request_body_chunk,
                                                    &server_request_parts_count,
                                                    &server_request_part,
-                                                   &bind_client};
+                                                   &server_reply_content,
+                                                   &server_reply_error,
+                                                   &server_reply_vectored,
+                                                   &server_reply_begin,
+                                                   &server_reply_append,
+                                                   &server_reply_end};
 };
 
 } // namespace unum::ucall::network

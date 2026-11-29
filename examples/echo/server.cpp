@@ -128,11 +128,11 @@ int main(int argc, char** argv) {
     // Declared after the server, so the requests it still holds answer before the server is freed.
     service_t service;
     uc::server_t& server = application.server;
-    auto [batch, batch_status] = server.batch<&service_t::echo_batch>("/echo/batch", ucall_verb_post_k,
-                                                                      application.batching, service);
+    auto [batch, batch_status] = server.pooled_batch<&service_t::echo_batch>("/echo/batch", ucall_verb_post_k,
+                                                                             application.batching, service);
     if (server.post<&service_t::echo>("/echo", service).failed() ||
         server.post<&service_t::reordered>("/echo/reordered", service).failed() || batch_status.failed())
         return 1;
-    uc::batch_endpoint_t const batches[] {batch};
+    uc::pooled_batch_endpoint_t const batches[] {batch};
     return application.run(batches);
 }

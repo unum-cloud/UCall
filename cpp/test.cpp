@@ -250,6 +250,42 @@ static void test_awaited_file_reply(char const* directory) {
     std::printf("passed awaited file reply\n");
 }
 
+/** A local batch of two fires inside the loop's own poll, which then sends both replies. */
+static void test_local_batch() {
+    uc::interface_t const interfaces[] {{.address = "127.0.0.1:0"}};
+    auto [server, server_status] = uc::server_t::make(interfaces);
+    check(server_status, "starting the batching server");
+    uc::batching_t const batching {.min_batch_size = 2, .max_batch_size = 2};
+    auto [endpoint, endpoint_status] = server.local_batch<greet_batch>("/pair/{name}", ucall_verb_get_k, batching);
+    check(endpoint_status, "batching locally");
+    auto [address, address_status] = server.address(0);
+    check(address_status, "reading the address");
+
+    auto [client, client_status] = uc::client_t::make({.max_concurrent_connections = 2, .server = &server});
+    check(client_status, "binding the client");
+    std::array<char, 128> first_url {}, second_url {};
+    check(client.submit({.url = url_of(first_url, address, "/pair/first")}, nullptr), "submitting the first call");
+    check(client.submit({.url = url_of(second_url, address, "/pair/second")}, nullptr), "submitting the second call");
+
+    std::array<ucall_completed_call_t, 2> storage {};
+    std::size_t taken = 0;
+    while (taken != 2) {
+        check(server.take_call(0, std::chrono::milliseconds(1)), "polling the batching server");
+        auto [finished, finished_status] = client.take_completed(storage, std::chrono::microseconds(0));
+        check(finished_status, "taking the batched completions");
+        for (uc::completed_t completed : finished) {
+            auto [response, response_status] = std::move(completed.response);
+            check(response_status, "a batched call");
+            check(body_of(response).starts_with("Hello, "), "greeting from the batch");
+            ++taken;
+        }
+    }
+    auto [statistics, statistics_status] = endpoint.statistics();
+    check(statistics_status, "reading the batch statistics");
+    check(statistics.batches == 1 && statistics.requests == 2, "firing one batch of two");
+    std::printf("passed local batch\n");
+}
+
 /** A stand-in for the library that finishes one call after a few turns of the loop. */
 struct late_engine_t {
     ucall_outcome_t* outcome = nullptr;
@@ -324,7 +360,7 @@ static bool test_routes_and_network() {
     check(server.put("/echo", echo), "routing a callable");
     check(server.get<greet>("/hello/{name}") == uc::status_code_t::already_exists_k, "refusing a second route");
     uc::batching_t const batching {};
-    auto [batch, batch_status] = server.batch<greet_batch>("/batch/{name}", ucall_verb_get_k, batching);
+    auto [batch, batch_status] = server.pooled_batch<greet_batch>("/batch/{name}", ucall_verb_get_k, batching);
     check(batch_status, "batching a function");
     auto [client, client_status] = uc::client_t::make({.max_concurrent_connections = 1});
     check(client_status, "starting the probing client");
@@ -344,5 +380,6 @@ int main(int argc, char** argv) {
     }
     test_greeting_round_trip();
     test_awaited_file_reply(argc > 1 ? argv[1] : "cpp");
+    test_local_batch();
     return 0;
 }

@@ -15,7 +15,7 @@
  *  @section python_polling Polling Owners
  *
  *  UCall creates no threads, and neither does this module. Application threads call the polling
- *  verbs, @c Server.take_call, @c take_calls and @c run, @c BatchEndpoint.take_batch and
+ *  verbs, @c Server.take_call, @c take_calls and @c run, @c PooledBatchEndpoint.take_batch and
  *  @c take_batches, and @c Client.take_completed with the blocking calls built on it, each
  *  dropping the interpreter lock for the length of the C call. Endpoint callbacks, batch
  *  callbacks and peer authorizers take it back with @c PyGILState_Ensure on whichever thread is
@@ -345,8 +345,11 @@ extern PyTypeObject ReplyStreamType;
 /** @c ucall.Metrics, where a server sends StatsD datagrams. */
 extern PyTypeObject MetricsType;
 
-/** @c ucall.BatchEndpoint, one batching route and its polling verbs. */
-extern PyTypeObject BatchEndpointType;
+/** @c ucall.PooledBatchEndpoint, one pooled batching route and its polling verbs. */
+extern PyTypeObject PooledBatchEndpointType;
+
+/** @c ucall.LocalBatchEndpoint, one local batching route, which only counts. */
+extern PyTypeObject LocalBatchEndpointType;
 
 /** The context of one plain route: its handler and the parameter table resolved at registration. */
 extern PyTypeObject EndpointType;

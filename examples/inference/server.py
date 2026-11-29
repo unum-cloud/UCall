@@ -45,11 +45,11 @@ def build_server(arguments: argparse.Namespace) -> ucall.Server:
         (response,) = model.infer(matrix, query[np.newaxis, :])
         return response
 
-    @server.batch(
+    @server.pooled_batch(
         "/infer/batch",
         min_size=arguments.batch_min,
         max_size=arguments.batch_max,
-        max_latency_us=arguments.batch_latency_us,
+        max_latency_microseconds=arguments.batch_latency_us,
     )
     def infer_batch(requests: list[ucall.Request]) -> None:
         """Score every valid query of the batch in one pass and answer each request."""
@@ -96,7 +96,7 @@ def main() -> None:
     for signal_number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signal_number, lambda *_: stopping.set())
     threads = [threading.Thread(target=server.take_calls, args=(loop,)) for loop in range(server.event_loops)]
-    threads += [threading.Thread(target=endpoint.take_batches) for endpoint in server.batch_endpoints]
+    threads += [threading.Thread(target=endpoint.take_batches) for endpoint in server.pooled_batch_endpoints]
     for thread in threads:
         thread.start()
     print(

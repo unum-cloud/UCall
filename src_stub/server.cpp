@@ -326,13 +326,13 @@ void ucall_server_event_loop_statistics(ucall_server_event_loop_statistics_t* ar
     else publish(arguments->outcome, ucall_status_success_k);
 }
 
-void ucall_server_take_batch(ucall_server_take_batch_t* arguments) {
+void ucall_server_take_pooled_batch(ucall_server_take_pooled_batch_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
     if (!arguments->endpoint) publish(arguments->outcome, ucall_status_invalid_argument_k);
     else publish(arguments->outcome, ucall_status_unsupported_k, no_network_k);
 }
 
-void ucall_server_take_batches(ucall_server_take_batches_t* arguments) {
+void ucall_server_take_pooled_batches(ucall_server_take_pooled_batches_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
     if (!arguments->endpoint) publish(arguments->outcome, ucall_status_invalid_argument_k);
     else publish(arguments->outcome, ucall_status_unsupported_k, no_network_k);
@@ -351,7 +351,7 @@ void ucall_server_add_http_endpoint(ucall_server_add_http_endpoint_t* arguments)
     add_endpoint(arguments, nullptr);
 }
 
-void ucall_server_add_http_batch_endpoint(ucall_server_add_http_batch_endpoint_t* arguments) {
+void ucall_server_add_http_pooled_batch_endpoint(ucall_server_add_http_pooled_batch_endpoint_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
     std::size_t const minimum = arguments->min_batch_size ? arguments->min_batch_size : 1;
     std::size_t const maximum = arguments->max_batch_size ? arguments->max_batch_size : 32;
@@ -360,6 +360,10 @@ void ucall_server_add_http_batch_endpoint(ucall_server_add_http_batch_endpoint_t
         return;
     }
     add_endpoint(arguments, arguments->endpoint);
+}
+
+void ucall_server_add_http_local_batch_endpoint(ucall_server_add_http_local_batch_endpoint_t* arguments) {
+    ucall_server_add_http_pooled_batch_endpoint(arguments);
 }
 
 /*  No loop is polled, so no request exists: past their documented checks, the accessors and reply

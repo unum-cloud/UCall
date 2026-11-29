@@ -60,16 +60,16 @@ comptime ServerTakeCalls = Entry[ServerTakeCallsArguments]
 """`ucall_server_take_calls`."""
 comptime ServerEventLoopStatistics = Entry[ServerEventLoopStatisticsArguments]
 """`ucall_server_event_loop_statistics`."""
-comptime ServerTakeBatch = Entry[ServerTakeBatchArguments]
-"""`ucall_server_take_batch`."""
-comptime ServerTakeBatches = Entry[ServerTakeBatchesArguments]
-"""`ucall_server_take_batches`."""
+comptime ServerTakePooledBatch = Entry[ServerTakePooledBatchArguments]
+"""`ucall_server_take_pooled_batch`."""
+comptime ServerTakePooledBatches = Entry[ServerTakePooledBatchesArguments]
+"""`ucall_server_take_pooled_batches`."""
 comptime ServerBatchEndpointStatistics = Entry[ServerBatchEndpointStatisticsArguments]
 """`ucall_server_batch_endpoint_statistics`."""
 comptime ServerAddHttpEndpoint = Entry[ServerAddHttpEndpointArguments]
 """`ucall_server_add_http_endpoint`."""
 comptime ServerAddHttpBatchEndpoint = Entry[ServerAddHttpBatchEndpointArguments]
-"""`ucall_server_add_http_batch_endpoint`."""
+"""`ucall_server_add_http_pooled_batch_endpoint` and `_local_batch_endpoint`, which share one layout."""
 comptime ServerRequestView = Entry[ServerRequestViewArguments]
 """`ucall_server_request_path`, `_query`, `_body` and `_body_chunk`, which share one layout."""
 comptime ServerRequestPathSegment = Entry[ServerRequestPathSegmentArguments]
@@ -179,8 +179,8 @@ struct ServerEventLoopStatisticsArguments(ImplicitlyCopyable):
 
 
 @fieldwise_init
-struct ServerTakeBatchArguments(ImplicitlyCopyable):
-    """`ucall_server_take_batch_t`, laid out as the ABI declares it."""
+struct ServerTakePooledBatchArguments(ImplicitlyCopyable):
+    """`ucall_server_take_pooled_batch_t`, laid out as the ABI declares it."""
 
     var server: Address
     var outcome: Pointer[Outcome, MutUntrackedOrigin]
@@ -189,8 +189,8 @@ struct ServerTakeBatchArguments(ImplicitlyCopyable):
 
 
 @fieldwise_init
-struct ServerTakeBatchesArguments(ImplicitlyCopyable):
-    """`ucall_server_take_batches_t`, laid out as the ABI declares it."""
+struct ServerTakePooledBatchesArguments(ImplicitlyCopyable):
+    """`ucall_server_take_pooled_batches_t`, laid out as the ABI declares it."""
 
     var server: Address
     var outcome: Pointer[Outcome, MutUntrackedOrigin]
@@ -222,7 +222,7 @@ struct ServerAddHttpEndpointArguments(ImplicitlyCopyable):
 
 @fieldwise_init
 struct ServerAddHttpBatchEndpointArguments(ImplicitlyCopyable):
-    """`ucall_server_add_http_batch_endpoint_t`, laid out as the ABI declares it."""
+    """`ucall_server_add_http_pooled_batch_endpoint_t`, laid out as the ABI declares it."""
 
     var server: Address
     var outcome: Pointer[Outcome, MutUntrackedOrigin]
@@ -931,11 +931,11 @@ struct Server:
         """Routes PATCH requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
         self.route[path, handler](Verb.PATCH)
 
-    def batch[
+    def pooled_batch[
         path: StaticString, handler: def(Batch) thin -> None
-    ](mut self, verb: Verb, batching: Batching = Batching()) raises Error -> BatchEndpoint:
+    ](mut self, verb: Verb, batching: Batching = Batching()) raises Error -> PooledBatchEndpoint:
         """Collects requests matching `path` and `verb` from every event loop into one queue, which
-        the returned endpoint drains into `handler`. Calls `ucall_server_add_http_batch_endpoint`.
+        the returned endpoint drains into `handler`. Calls `ucall_server_add_http_pooled_batch_endpoint`.
 
         Requests the handler does not take answer 500 once it returns.
 
@@ -971,10 +971,56 @@ struct Server:
                 c_size_t(batching.max_latency_microseconds),
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
             ),
-            core.library.symbols().server_add_http_batch_endpoint,
+            core.library.symbols().server_add_http_pooled_batch_endpoint,
         )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_add_http_batch_endpoint")
-        return BatchEndpoint(state^, created[unsafe_offset=0])
+        core.library._check(outcome[unsafe_offset=0], "ucall_server_add_http_pooled_batch_endpoint")
+        return PooledBatchEndpoint(state^, created[unsafe_offset=0])
+
+    def local_batch[
+        path: StaticString, handler: def(Batch) thin -> None
+    ](mut self, verb: Verb, batching: Batching = Batching()) raises Error -> LocalBatchEndpoint:
+        """Batches requests matching `path` and `verb` per event loop into `handler`, which each loop
+        runs on its own requests inside `take_call` or `take_calls`, where it may reply; it must not
+        take calls itself. Calls `ucall_server_add_http_local_batch_endpoint`.
+
+        Requests the handler does not take answer 500 once it returns.
+
+        Parameters:
+            path: The URI template.
+            handler: Receives each due batch, valid for the call, on several loops at once.
+
+        Args:
+            verb: The HTTP method, or `Verb.ANY`.
+            batching: When a loop's batch is due.
+
+        Returns:
+            The endpoint, which only reports its counters.
+
+        Raises:
+            `Error` as `pooled_batch` does.
+        """
+        ref core = self.shared[]
+        var state = OwnedPointer(_BatchState(self.shared, List[Bool]()))
+        var created = stack_allocation[1, Address]().unsafe_origin_cast[MutAnyOrigin]()
+        created[unsafe_offset=0] = NULL_ADDRESS
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerAddHttpBatchEndpointArguments(
+                core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                BytesView.of(path).arguments(),
+                verb,
+                _address_of(_local_batch_trampoline[handler]),
+                Int(Pointer(to=state[])),
+                c_size_t(batching.min_size),
+                c_size_t(batching.max_size),
+                c_size_t(batching.max_latency_microseconds),
+                created.unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            core.library.symbols().server_add_http_local_batch_endpoint,
+        )
+        core.library._check(outcome[unsafe_offset=0], "ucall_server_add_http_local_batch_endpoint")
+        return LocalBatchEndpoint(state^, created[unsafe_offset=0])
 
     def take_call(self, event_loop: Int, timeout_microseconds: Int = 0) raises Error -> Polling:
         """Advances one event loop, running the handlers of the requests it completes on this thread,
@@ -1088,6 +1134,17 @@ def _batch_trampoline[
             )
 
 
+def _local_batch_trampoline[
+    handler: def(Batch) thin -> None
+](server: Address, requests: Pointer[Address, ImmUntrackedOrigin], count: c_size_t, context: Pointer[_BatchState, MutAnyOrigin]) abi("C"):
+    """The `ucall_received_http_batch_callback_t` of one local batch endpoint, instantiated per handler.
+
+    Several loops may fire at once, so each batch tracks its taken requests in a state of its own.
+    """
+    var batch = _BatchState(context[].shared, List[Bool]())
+    _batch_trampoline[handler](server, requests, count, Pointer(to=batch).unsafe_origin_cast[MutAnyOrigin]())
+
+
 struct Batch(Sized):
     """The requests of one due batch, from every event loop, valid in the handler in arrival order.
 
@@ -1131,8 +1188,8 @@ struct Batch(Sized):
         return DetachedRequest(state[].shared, self._requests[unsafe_offset=index])
 
 
-struct BatchEndpoint(Movable):
-    """One batch endpoint, polled by one thread at a time and observable from any.
+struct PooledBatchEndpoint(Movable):
+    """One pooled batch endpoint, polled by one thread at a time and observable from any.
 
     Requests from every event loop share its queue, so one thread drains what all of them received.
     """
@@ -1148,7 +1205,7 @@ struct BatchEndpoint(Movable):
 
     def take_batch(self, timeout_microseconds: Int = 0) raises Error:
         """Runs the handler on this thread if a batch is due, waiting up to `timeout_microseconds` for one.
-        Calls `ucall_server_take_batch`.
+        Calls `ucall_server_take_pooled_batch`.
 
         Args:
             timeout_microseconds: The longest wait; zero performs one nonblocking round.
@@ -1159,16 +1216,16 @@ struct BatchEndpoint(Movable):
         ref core = self._state[].shared[]
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
         _cross(
-            ServerTakeBatchArguments(
+            ServerTakePooledBatchArguments(
                 core.handle, outcome.unsafe_origin_cast[MutUntrackedOrigin](), self._handle, c_size_t(timeout_microseconds)
             ),
-            core.library.symbols().server_take_batch,
+            core.library.symbols().server_take_pooled_batch,
         )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_take_batch")
+        core.library._check(outcome[unsafe_offset=0], "ucall_server_take_pooled_batch")
 
     def take_batches(self) raises Error:
         """Runs the handler on this thread for every due batch until `Server.stop`.
-        Calls `ucall_server_take_batches`.
+        Calls `ucall_server_take_pooled_batches`.
 
         Raises:
             `Error` if the library refuses the polling.
@@ -1176,13 +1233,58 @@ struct BatchEndpoint(Movable):
         ref core = self._state[].shared[]
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
         _cross(
-            ServerTakeBatchesArguments(core.handle, outcome.unsafe_origin_cast[MutUntrackedOrigin](), self._handle),
-            core.library.symbols().server_take_batches,
+            ServerTakePooledBatchesArguments(
+                core.handle, outcome.unsafe_origin_cast[MutUntrackedOrigin](), self._handle
+            ),
+            core.library.symbols().server_take_pooled_batches,
         )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_take_batches")
+        core.library._check(outcome[unsafe_offset=0], "ucall_server_take_pooled_batches")
 
     def statistics(self) raises Error -> BatchEndpointStatistics:
         """A snapshot of the endpoint's counters, readable from any thread while it is polled.
+        Calls `ucall_server_batch_endpoint_statistics`.
+
+        Returns:
+            The counters since registration.
+
+        Raises:
+            `Error` if the library refuses the read.
+        """
+        ref core = self._state[].shared[]
+        var statistics = stack_allocation[1, BatchEndpointStatistics]().unsafe_origin_cast[MutAnyOrigin]()
+        statistics[unsafe_offset=0] = BatchEndpointStatistics()
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerBatchEndpointStatisticsArguments(
+                core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                self._handle,
+                statistics.unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            core.library.symbols().server_batch_endpoint_statistics,
+        )
+        core.library._check(outcome[unsafe_offset=0], "ucall_server_batch_endpoint_statistics")
+        return statistics[unsafe_offset=0]
+
+
+struct LocalBatchEndpoint(Movable):
+    """One local batch endpoint whose event loops each fire their own batches, observable from any thread.
+
+    Nothing drains it: each loop runs the handler on its own requests inside `Server.take_call` or
+    `Server.take_calls`, so no batch mixes two loops.
+    """
+
+    var _state: OwnedPointer[_BatchState]
+    """What the trampoline reads, at the heap address the library was handed."""
+    var _handle: Address
+    """The `ucall_http_batch_endpoint_t`, alive until the server is freed."""
+
+    def __init__(out self, var state: OwnedPointer[_BatchState], handle: Address):
+        self._state = state^
+        self._handle = handle
+
+    def statistics(self) raises Error -> BatchEndpointStatistics:
+        """A snapshot of the endpoint's counters, readable from any thread while its loops run.
         Calls `ucall_server_batch_endpoint_statistics`.
 
         Returns:

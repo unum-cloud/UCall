@@ -86,10 +86,10 @@ struct polling_fixture_t {
             if ((status = outcome.status) != ucall_status_success_k) return;
         }
         if (batch_callback) {
-            ucall_server_add_http_batch_endpoint_t add {
+            ucall_server_add_http_pooled_batch_endpoint_t add {
                 server, &outcome, bytes_view("/batch"), ucall_verb_post_k, batch_callback, batch_context, 2,
                 2,      100000,   &batch_endpoint};
-            ucall_server_add_http_batch_endpoint(&add);
+            ucall_server_add_http_pooled_batch_endpoint(&add);
             status = outcome.status;
         }
     }
@@ -328,8 +328,8 @@ struct batch_context_t {
 static std::thread poll_batches(ucall_server_t server, ucall_http_batch_endpoint_t endpoint) {
     return std::thread {[server, endpoint] {
         ucall_outcome_t outcome {};
-        ucall_server_take_batches_t take {server, &outcome, endpoint};
-        ucall_server_take_batches(&take);
+        ucall_server_take_pooled_batches_t take {server, &outcome, endpoint};
+        ucall_server_take_pooled_batches(&take);
         expect_true(outcome.status == ucall_status_success_k);
     }};
 }
@@ -341,17 +341,17 @@ static void test_application_batches(sweep_cell_t const& cell) {
     batches.fixture = &fixture;
     ucall_outcome_t outcome {};
     ucall_http_batch_endpoint_t prompt {};
-    ucall_server_add_http_batch_endpoint_t add {fixture.server,
-                                                &outcome,
-                                                bytes_view("/prompt"),
-                                                ucall_verb_post_k,
-                                                batch_context_t::receive,
-                                                &batches,
-                                                2,
-                                                2,
-                                                300,
-                                                &prompt};
-    ucall_server_add_http_batch_endpoint(&add);
+    ucall_server_add_http_pooled_batch_endpoint_t add {fixture.server,
+                                                       &outcome,
+                                                       bytes_view("/prompt"),
+                                                       ucall_verb_post_k,
+                                                       batch_context_t::receive,
+                                                       &batches,
+                                                       2,
+                                                       2,
+                                                       300,
+                                                       &prompt};
+    ucall_server_add_http_pooled_batch_endpoint(&add);
     if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return;
     auto batch_statistics = [&](ucall_http_batch_endpoint_t endpoint) {
         ucall_batch_endpoint_statistics_t counters {};
@@ -409,6 +409,69 @@ static void test_application_batches(sweep_cell_t const& cell) {
     prompt_poller.join();
 }
 
+/** A local endpoint fires on the loop that holds its requests, inside the caller's poll: once it
+ *  fills, and once a partial batch's deadline passes with nothing else to wake the loop. */
+static void test_local_batches(sweep_cell_t const& cell) {
+    batch_context_t batches;
+    polling_fixture_t fixture {cell};
+    if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
+    batches.fixture = &fixture;
+    ucall_outcome_t outcome {};
+    ucall_http_batch_endpoint_t filled {}, partial {};
+    ucall_server_add_http_local_batch_endpoint_t add_filled {
+        fixture.server, &outcome, bytes_view("/local"), ucall_verb_post_k, batch_context_t::receive, &batches, 2, 2,
+        10000000,       &filled};
+    ucall_server_add_http_local_batch_endpoint(&add_filled);
+    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return;
+    ucall_server_add_http_local_batch_endpoint_t add_partial {fixture.server,
+                                                              &outcome,
+                                                              bytes_view("/local_partial"),
+                                                              ucall_verb_post_k,
+                                                              batch_context_t::receive,
+                                                              &batches,
+                                                              2,
+                                                              2,
+                                                              300,
+                                                              &partial};
+    ucall_server_add_http_local_batch_endpoint(&add_partial);
+    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return;
+    ucall_server_take_pooled_batch_t refused {fixture.server, &outcome, filled, 0};
+    ucall_server_take_pooled_batch(&refused);
+    expect_true(outcome.status == ucall_status_invalid_argument_k, "taking a local batch answered {}",
+                ucall_status_name(outcome.status));
+    auto counted = [&](ucall_http_batch_endpoint_t endpoint) {
+        ucall_batch_endpoint_statistics_t counters {};
+        ucall_server_batch_endpoint_statistics_t query {fixture.server, &outcome, endpoint, &counters};
+        ucall_server_batch_endpoint_statistics(&query);
+        return counters;
+    };
+    call_t first, second, alone;
+    first.submit(fixture, 0, "/local");
+    second.submit(fixture, 1, "/local");
+    if (!expect_true(batches.wait(1), "the filled local batch never fired")) return;
+    expect_true(batches.sizes[0] == 2 && counted(filled).filled_batches == 1);
+    fixture.reply(batches.requests[0]);
+    fixture.reply(batches.requests[1]);
+    first.success(fixture.wait(0));
+    second.success(fixture.wait(1));
+    // Polls that may block a second each: only the partial batch's deadline ends the wait early.
+    alone.submit(fixture, 0, "/local_partial");
+    steady_clock::time_point const started = steady_clock::now();
+    while (batches.completed.load(std::memory_order_acquire) != 2 && steady_clock::now() <= started + wait_limit_k) {
+        fixture.take(0);
+        fixture.serve(1000000);
+    }
+    if (!expect_true(batches.completed.load(std::memory_order_acquire) == 2, "the partial local batch never fired"))
+        return;
+    expect_true(steady_clock::now() - started < std::chrono::milliseconds(900),
+                "a blocking poll slept past the partial local batch's deadline");
+    auto const expired = counted(partial);
+    expect_true(batches.sizes[1] == 1 && expired.expired_batches == 1 && expired.ready_batches == 0,
+                "a partial local batch counted {} expired, {} ready", expired.expired_batches, expired.ready_batches);
+    fixture.reply(batches.requests[0]);
+    alone.success(fixture.wait(0));
+}
+
 static case_result_t test_batches_across_loops(sweep_cell_t const& cell) {
     if (UCALL_OS_WINDOWS_) return case_result_t::skipped(loops_refused_k);
     ucall_server_t server {};
@@ -430,10 +493,10 @@ static case_result_t test_batches_across_loops(sweep_cell_t const& cell) {
         return {};
     batch_context_t batches;
     ucall_http_batch_endpoint_t endpoint {};
-    ucall_server_add_http_batch_endpoint_t add {
+    ucall_server_add_http_pooled_batch_endpoint_t add {
         server,   &outcome, bytes_view("/batch"), ucall_verb_post_k, batch_context_t::receive, &batches, 4, 4,
         10000000, &endpoint};
-    ucall_server_add_http_batch_endpoint(&add);
+    ucall_server_add_http_pooled_batch_endpoint(&add);
     expect_true(outcome.status == ucall_status_success_k);
     ucall_client_options_t client_config {};
     client_config.backend = cell.backend;
@@ -531,10 +594,10 @@ static case_result_t test_setup_failure_ends_batch_polling(sweep_cell_t const&) 
     if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return {};
     batch_context_t batches;
     ucall_http_batch_endpoint_t endpoint {};
-    ucall_server_add_http_batch_endpoint_t add {
+    ucall_server_add_http_pooled_batch_endpoint_t add {
         server, &outcome, bytes_view("/batch"), ucall_verb_post_k, batch_context_t::receive, &batches, 1, 1,
         0,      &endpoint};
-    ucall_server_add_http_batch_endpoint(&add);
+    ucall_server_add_http_pooled_batch_endpoint(&add);
     if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return {};
     // Past the counters a first poll sizes, as on a host with far more connections per loop.
     static_cast<network_t::server_t*>(server)->event_loops[1]->max_exchanges =
@@ -542,8 +605,8 @@ static case_result_t test_setup_failure_ends_batch_polling(sweep_cell_t const&) 
     std::atomic<bool> returned {false};
     std::thread poller {[&] {
         ucall_outcome_t ended {};
-        ucall_server_take_batches_t take {server, &ended, endpoint};
-        ucall_server_take_batches(&take);
+        ucall_server_take_pooled_batches_t take {server, &ended, endpoint};
+        ucall_server_take_pooled_batches(&take);
         returned.store(true, std::memory_order_release);
     }};
     auto poll = [&](std::size_t loop) {
@@ -601,10 +664,10 @@ static void test_batch_endpoints_poll_apart(sweep_cell_t const& cell) {
     std::array<ucall_http_batch_endpoint_t, 2> endpoints {};
     for (std::size_t i = 0; i != routes.size(); ++i) {
         ucall_outcome_t outcome {};
-        ucall_server_add_http_batch_endpoint_t add {
+        ucall_server_add_http_pooled_batch_endpoint_t add {
             fixture.server, &outcome, bytes_view(routes[i].first), ucall_verb_post_k, routes[i].second, &relay, 1, 1, 0,
             &endpoints[i]};
-        ucall_server_add_http_batch_endpoint(&add);
+        ucall_server_add_http_pooled_batch_endpoint(&add);
         if (!expect_true(outcome.status == ucall_status_success_k && endpoints[i], "{}",
                          ucall_status_name(outcome.status)))
             return;
@@ -649,8 +712,8 @@ static void test_batch_timeout_sleeps(sweep_cell_t const& cell) {
     polling_fixture_t fixture {cell, batch_context_t::receive, &batches};
     if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
     ucall_outcome_t outcome {};
-    ucall_server_take_batch_t missing {fixture.server, &outcome, nullptr, 0};
-    ucall_server_take_batch(&missing);
+    ucall_server_take_pooled_batch_t missing {fixture.server, &outcome, nullptr, 0};
+    ucall_server_take_pooled_batch(&missing);
     expect_true(outcome.status == ucall_status_invalid_argument_k, "{}", ucall_status_name(outcome.status));
     // No event loop is ever polled, so only the polling owner's own wait can end the call.
     // The Windows `clock` counts wall time, so there the process's processor time is read.
@@ -668,8 +731,8 @@ static void test_batch_timeout_sleeps(sweep_cell_t const& cell) {
     };
     auto const started = std::chrono::steady_clock::now();
     auto const processor_started = processor_now();
-    ucall_server_take_batch_t take {fixture.server, &outcome, fixture.batch_endpoint, 100000};
-    ucall_server_take_batch(&take);
+    ucall_server_take_pooled_batch_t take {fixture.server, &outcome, fixture.batch_endpoint, 100000};
+    ucall_server_take_pooled_batch(&take);
     auto const processor_spent = processor_now() - processor_started;
     auto const waited =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
@@ -709,10 +772,10 @@ static case_result_t test_pipelined_batches([[maybe_unused]] sweep_cell_t const&
         return {};
     batch_context_t batches;
     ucall_http_batch_endpoint_t endpoint {};
-    ucall_server_add_http_batch_endpoint_t add {
+    ucall_server_add_http_pooled_batch_endpoint_t add {
         server,   &outcome, bytes_view("/batch"), ucall_verb_post_k, batch_context_t::receive, &batches, 4, 4,
         10000000, &endpoint};
-    ucall_server_add_http_batch_endpoint(&add);
+    ucall_server_add_http_pooled_batch_endpoint(&add);
     expect_true(outcome.status == ucall_status_success_k);
     auto poller = poll_batches(server, endpoint);
     std::thread serving {[&] {
@@ -777,7 +840,7 @@ struct held_batch_t {
         for (std::size_t i = 0; i != count; ++i) {
             ucall_outcome_t outcome {};
             ucall_received_http_request_t request = requests[i];
-            ucall_server_reply_content_t reply {server,  &outcome, &request,         ucall_http_status_ok_k,
+            ucall_server_reply_content_t reply {server,  &outcome, &request,        ucall_http_status_ok_k,
                                                 nullptr, 0,        bytes_view("ok")};
             ucall_server_reply_content(&reply);
             expect_true(outcome.status == ucall_status_success_k, "a reply ended with {}",
@@ -810,10 +873,10 @@ static case_result_t test_batch_slots_free_before_firing([[maybe_unused]] sweep_
     ucall_server_init(&init);
     if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return {};
     ucall_http_batch_endpoint_t endpoint {};
-    ucall_server_add_http_batch_endpoint_t add {
+    ucall_server_add_http_pooled_batch_endpoint_t add {
         batches.server, &outcome, bytes_view("/batch"), ucall_verb_post_k, held_batch_t::receive, &batches, 1, 1,
         10000000,       &endpoint};
-    ucall_server_add_http_batch_endpoint(&add);
+    ucall_server_add_http_pooled_batch_endpoint(&add);
     expect_true(outcome.status == ucall_status_success_k);
     auto poller = poll_batches(batches.server, endpoint);
     // The test polls the loop itself, so each request's dispatch is over once a round returns.
@@ -833,10 +896,11 @@ static case_result_t test_batch_slots_free_before_firing([[maybe_unused]] sweep_
     std::string_view const request = "POST /batch HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx";
     raw_client_t client;
     bool const connected = client.connect(text_view(resolved.interfaces[0].address));
-    expect_true(connected && ::send(client.descriptor, request.data(), request.size(), 0) ==
-                                 static_cast<ssize_t>(request.size()) &&
-                    ::send(client.descriptor, request.data(), request.size(), 0) == static_cast<ssize_t>(request.size()),
-                "the two pipelined requests were not written");
+    expect_true(
+        connected &&
+            ::send(client.descriptor, request.data(), request.size(), 0) == static_cast<ssize_t>(request.size()) &&
+            ::send(client.descriptor, request.data(), request.size(), 0) == static_cast<ssize_t>(request.size()),
+        "the two pipelined requests were not written");
     steady_clock::time_point const deadline = steady_clock::now() + wait_limit_k;
     std::size_t offset = 0;
     wire_response_t first {};
@@ -900,10 +964,10 @@ static case_result_t test_batches_skip_abandoned([[maybe_unused]] sweep_cell_t c
     if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return {};
     batch_context_t batches;
     ucall_http_batch_endpoint_t endpoint {};
-    ucall_server_add_http_batch_endpoint_t add {
+    ucall_server_add_http_pooled_batch_endpoint_t add {
         server, &outcome, bytes_view("/batch"), ucall_verb_post_k, batch_context_t::receive, &batches, 2, 2,
         200000, &endpoint};
-    ucall_server_add_http_batch_endpoint(&add);
+    ucall_server_add_http_pooled_batch_endpoint(&add);
     expect_true(outcome.status == ucall_status_success_k);
     auto poller = poll_batches(server, endpoint);
     std::thread serving {[&] {
@@ -1092,6 +1156,7 @@ void test_serving_cell(sweep_cell_t const& cell, split_mix_generator_t& generato
         test_take_call_reports_retired(cell);
         test_second_poller_is_refused(cell);
         test_application_batches(cell);
+        test_local_batches(cell);
         test_batch_endpoints_poll_apart(cell);
         test_batch_timeout_sleeps(cell);
     }

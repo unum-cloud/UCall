@@ -119,11 +119,11 @@ int main(int argc, char** argv) {
     if (int const result = application.init(argc, argv)) return result < 0 ? 1 : 0;
     if (st::failed(service.accounts.upsert({1, 1000})) || st::failed(service.accounts.upsert({2, 1000}))) return 1;
     uc::server_t& server = application.server;
-    auto [batch, batch_status] = server.batch<&service_t::transfer_batch>(
+    auto [batch, batch_status] = server.pooled_batch<&service_t::transfer_batch>(
         "/batch/transfers/{from}/{to}", ucall_verb_post_k, application.batching, service);
     if (server.get<&service_t::account>("/accounts/{id}", service).failed() ||
         server.post<&service_t::transfer>("/transfers/{from}/{to}", service).failed() || batch_status.failed())
         return 1;
-    uc::batch_endpoint_t const batches[] {batch};
+    uc::pooled_batch_endpoint_t const batches[] {batch};
     return application.run(batches);
 }

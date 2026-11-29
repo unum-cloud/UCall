@@ -492,38 +492,65 @@ struct batching_t {
     std::chrono::microseconds max_latency {};
 };
 
-/** One batch endpoint, drained by one thread at a time; valid until its server is freed. */
-class batch_endpoint_t {
+/** One pooled batch endpoint, whose one queue gathers every event loop's requests and is drained
+ *  by one thread at a time; valid until its server is freed. */
+class pooled_batch_endpoint_t {
     ucall_server_t server_ = nullptr;
     ucall_http_batch_endpoint_t endpoint_ = nullptr;
 
   public:
-    batch_endpoint_t() noexcept = default;
-    batch_endpoint_t(ucall_server_t server, ucall_http_batch_endpoint_t endpoint) noexcept
+    pooled_batch_endpoint_t() noexcept = default;
+    pooled_batch_endpoint_t(ucall_server_t server, ucall_http_batch_endpoint_t endpoint) noexcept
         : server_(server), endpoint_(endpoint) {}
 
     /** Runs the handler on this thread if a batch is due, waiting up to @p timeout for one; zero
      *  performs one nonblocking round. */
     status_t take_batch(std::chrono::microseconds timeout) const noexcept {
-        ucall_server_take_batch_t arguments {.server = server_,
-                                             .endpoint = endpoint_,
-                                             .timeout_microseconds = static_cast<std::size_t>(timeout.count())};
+        ucall_server_take_pooled_batch_t arguments {.server = server_,
+                                                    .endpoint = endpoint_,
+                                                    .timeout_microseconds = static_cast<std::size_t>(timeout.count())};
         return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
             arguments.outcome = outcome;
-            ucall_server_take_batch(&arguments);
+            ucall_server_take_pooled_batch(&arguments);
         });
     }
 
     /** Runs the handler on this thread for every due batch until the server stops. */
     status_t take_batches() const noexcept {
-        ucall_server_take_batches_t arguments {.server = server_, .endpoint = endpoint_};
+        ucall_server_take_pooled_batches_t arguments {.server = server_, .endpoint = endpoint_};
         return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
             arguments.outcome = outcome;
-            ucall_server_take_batches(&arguments);
+            ucall_server_take_pooled_batches(&arguments);
         });
     }
 
     /** A snapshot of the endpoint's counters, readable from any thread while it is polled. */
+    expected<batch_endpoint_statistics_t> statistics() const noexcept {
+        batch_endpoint_statistics_t statistics {};
+        ucall_server_batch_endpoint_statistics_t arguments {.server = server_,
+                                                            .endpoint = endpoint_,
+                                                            .statistics = &statistics};
+        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_batch_endpoint_statistics(&arguments);
+        });
+        if (status.failed()) return {{}, status};
+        return {statistics};
+    }
+};
+
+/** One local batch endpoint, whose event loops each fire their own batches, so nothing drains
+ *  it; valid until its server is freed. */
+class local_batch_endpoint_t {
+    ucall_server_t server_ = nullptr;
+    ucall_http_batch_endpoint_t endpoint_ = nullptr;
+
+  public:
+    local_batch_endpoint_t() noexcept = default;
+    local_batch_endpoint_t(ucall_server_t server, ucall_http_batch_endpoint_t endpoint) noexcept
+        : server_(server), endpoint_(endpoint) {}
+
+    /** A snapshot of the endpoint's counters, readable from any thread while its loops run. */
     expected<batch_endpoint_statistics_t> statistics() const noexcept {
         batch_endpoint_statistics_t statistics {};
         ucall_server_batch_endpoint_statistics_t arguments {.server = server_,
@@ -689,10 +716,12 @@ class server_t {
         });
     }
 
-    expected<batch_endpoint_t> batch_routed_(std::string_view path, ucall_verb_t verb, batching_t const& batching,
-                                             ucall_received_http_batch_callback_t callback, void* context) noexcept {
+    template <typename endpoint_type_>
+    expected<endpoint_type_> batch_routed_(std::string_view path, ucall_verb_t verb, batching_t const& batching,
+                                           void (*add_endpoint)(ucall_server_add_http_pooled_batch_endpoint_t*),
+                                           ucall_received_http_batch_callback_t callback, void* context) noexcept {
         ucall_http_batch_endpoint_t endpoint = nullptr;
-        ucall_server_add_http_batch_endpoint_t arguments {
+        ucall_server_add_http_pooled_batch_endpoint_t arguments {
             .server = owner_.handle(),
             .uri_template = bytes_view(path),
             .verb = verb,
@@ -704,10 +733,10 @@ class server_t {
             .endpoint = &endpoint};
         status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
             arguments.outcome = outcome;
-            ucall_server_add_http_batch_endpoint(&arguments);
+            add_endpoint(&arguments);
         });
         if (status.failed()) return {{}, status};
-        return {batch_endpoint_t {owner_.handle(), endpoint}};
+        return {endpoint_type_ {owner_.handle(), endpoint}};
     }
 
   public:
@@ -871,25 +900,64 @@ class server_t {
     /** Collects requests matching @p path and @p verb from every event loop into one queue, which
      *  the returned endpoint drains into the plain function @p function_ on its polling thread. */
     template <batch_function_t function_>
-    expected<batch_endpoint_t> batch(std::string_view path, ucall_verb_t verb, batching_t const& batching) noexcept {
-        return batch_routed_(path, verb, batching, &batch_function_trampoline_<function_>, nullptr);
+    expected<pooled_batch_endpoint_t> pooled_batch(std::string_view path, ucall_verb_t verb,
+                                                   batching_t const& batching) noexcept {
+        return batch_routed_<pooled_batch_endpoint_t>(path, verb, batching,
+                                                      &ucall_server_add_http_pooled_batch_endpoint,
+                                                      &batch_function_trampoline_<function_>, nullptr);
     }
 
     /** Batches like the function overload into the member function @p member_ of @p object, which
      *  the caller keeps until the server is freed. */
     template <auto member_, typename object_type_>
         requires a_batch_handling_member<member_, object_type_>
-    expected<batch_endpoint_t> batch(std::string_view path, ucall_verb_t verb, batching_t const& batching,
-                                     object_type_& object) noexcept {
-        return batch_routed_(path, verb, batching, &batch_member_trampoline_<member_, object_type_>, &object);
+    expected<pooled_batch_endpoint_t> pooled_batch(std::string_view path, ucall_verb_t verb, batching_t const& batching,
+                                                   object_type_& object) noexcept {
+        return batch_routed_<pooled_batch_endpoint_t>(path, verb, batching,
+                                                      &ucall_server_add_http_pooled_batch_endpoint,
+                                                      &batch_member_trampoline_<member_, object_type_>, &object);
     }
 
     /** Batches like the function overload into a @p handler with state, which the caller keeps
      *  until the server is freed. */
     template <a_batch_handler handler_type_>
-    expected<batch_endpoint_t> batch(std::string_view path, ucall_verb_t verb, batching_t const& batching,
-                                     handler_type_& handler) noexcept {
-        return batch_routed_(path, verb, batching, &batch_handler_trampoline_<handler_type_>, &handler);
+    expected<pooled_batch_endpoint_t> pooled_batch(std::string_view path, ucall_verb_t verb, batching_t const& batching,
+                                                   handler_type_& handler) noexcept {
+        return batch_routed_<pooled_batch_endpoint_t>(path, verb, batching,
+                                                      &ucall_server_add_http_pooled_batch_endpoint,
+                                                      &batch_handler_trampoline_<handler_type_>, &handler);
+    }
+
+    /** Batches requests matching @p path and @p verb per event loop into the plain function
+     *  @p function_, which each loop runs on its own requests inside @c take_call or @c take_calls,
+     *  where it may reply; it must not take calls itself. */
+    template <batch_function_t function_>
+    expected<local_batch_endpoint_t> local_batch(std::string_view path, ucall_verb_t verb,
+                                                 batching_t const& batching) noexcept {
+        return batch_routed_<local_batch_endpoint_t>(path, verb, batching, &ucall_server_add_http_local_batch_endpoint,
+                                                     &batch_function_trampoline_<function_>, nullptr);
+    }
+
+    /** Batches locally like the function overload into the member function @p member_ of
+     *  @p object, which the caller keeps until the server is freed. Every polling loop may run it
+     *  at once, so the object must be safe to call from several threads. */
+    template <auto member_, typename object_type_>
+        requires a_batch_handling_member<member_, object_type_>
+    expected<local_batch_endpoint_t> local_batch(std::string_view path, ucall_verb_t verb, batching_t const& batching,
+                                                 object_type_& object) noexcept {
+        return batch_routed_<local_batch_endpoint_t>(path, verb, batching, &ucall_server_add_http_local_batch_endpoint,
+                                                     &batch_member_trampoline_<member_, object_type_>, &object);
+    }
+
+    /** Batches locally like the function overload into a @p handler the caller keeps until the
+     *  server is freed, called through a const call operator, as every polling loop may run it at
+     *  the same time. */
+    template <typename handler_type_>
+        requires a_batch_handler<handler_type_ const>
+    expected<local_batch_endpoint_t> local_batch(std::string_view path, ucall_verb_t verb, batching_t const& batching,
+                                                 handler_type_& handler) noexcept {
+        return batch_routed_<local_batch_endpoint_t>(path, verb, batching, &ucall_server_add_http_local_batch_endpoint,
+                                                     &batch_handler_trampoline_<handler_type_ const>, &handler);
     }
 
     /** Advances one event loop, running the handlers of the requests it completes on this thread,
