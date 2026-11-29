@@ -132,9 +132,6 @@ ban-relative-imports = "all"
 known-first-party = ["ucall"]
 combine-as-imports = true
 
-[tool.ruff.lint.flake8-bugbear]
-extend-immutable-calls = ["fastapi.Body", "Body"]
-
 [tool.cibuildwheel]
 build = ["cp312-*", "cp313-*", "cp314-*", "cp314t-*", "cp315-*", "cp315t-*"]
 build-verbosity = 0

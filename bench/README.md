@@ -1,7 +1,8 @@
 # UCall Benchmarks
 
 These benchmarks pressure the networking stack itself with two workloads whose handlers do no work of their own.
-Application workloads, like the batched inference service, live with the inference example in `examples/inference`, and its FastAPI and LitServe baselines run under [Inference](#inference).
+Application workloads, like the batched inference service, live with the inference example in `examples/inference`.
+Comparisons with other frameworks live in [ServEval](https://github.com/ashvardanian/ServEval), which drives each of them with the same clients.
 
 Every backend answers both from its own server in this folder, and each one takes `--port`, 8545 by default, and `--threads`, 1 by default:
 
@@ -14,39 +15,27 @@ Every backend answers both from its own server in this folder, and each one take
 | `ucall_server.cpp`  | UCall native             | `ucall_server_request_query_parameter()` |
 | `ucall_server.rs`   | UCall Rust bindings      | `Request::query`                         |
 | `ucall_server.py`   | UCall Python bindings    | `def sum(a: int, b: int)`                |
-| `axum_server.rs`    | axum on Tokio            | the `Query` extractor                    |
-| `actix_server.rs`   | actix-web                | `web::Query`                             |
-| `fastapi_server.py` | FastAPI on Uvicorn       | typed query parameters                   |
-| `grpc_server.py`    | Python asynchronous gRPC | the `Sum` RPC of `bench.proto`           |
-| `tonic_server.rs`   | tonic on Tokio           | the `Sum` RPC of `bench.proto`           |
 
 The native server builds as `ucall_bench_server` and accepts every flag of the native examples, listed under [Server Counters](#server-counters).
 The UCall Python bindings bind the typed `a` and `b` in C, before the handler runs.
-The Rust servers share `arguments.rs`, the Python ones `arguments.py`, and nothing else; `build.rs` generates the tonic service from `bench.proto`.
+The Rust server reads its flags through `arguments.rs`, and the Python one through `arguments.py`.
 
 `ucall_bench_http` drives the public C interface against a separately running HTTP service.
 It owns a fixed ForkUnion worker pool, and `--threads` counts every polling thread, including the calling one.
 Each active worker polls its own client over its share of the connections, calls in flight and requests.
 The library creates no threads; each client drives many sockets and releases each response after verifying it.
-`http.lua` is the matching [wrk](https://github.com/wg/wrk) script, and `grpc_client.rs` the matching gRPC load generator on tonic.
+`http.lua` is the matching [wrk](https://github.com/wg/wrk) script.
 
 ## Setup
 
-Build the native targets and the Rust servers, then install the Python ones into an activated virtual environment:
+Build the native targets and the Rust server, then install the Python bindings into an activated virtual environment:
 
 ```sh
 cmake -S . -B build_release -DCMAKE_BUILD_TYPE=Release -DUCALL_BUILD_BENCH=ON -DUCALL_BUILD_EXAMPLES=ON
 cmake --build build_release --target ucall_bench_http ucall_bench_server
 cargo build --release --manifest-path bench/Cargo.toml
 uv venv .venv && source .venv/bin/activate
-uv pip install . fastapi 'uvicorn[standard]' grpcio grpcio-tools
-```
-
-The gRPC modules generate into `build_proto/`, which Git ignores, following the [gRPC Python toolchain](https://grpc.io/docs/languages/python/quickstart/):
-
-```sh
-mkdir -p build_proto
-python -m grpc_tools.protoc -Ibench --python_out=build_proto --grpc_python_out=build_proto bench/bench.proto
+uv pip install .
 ```
 
 Start a server, then run the driver in another terminal:
@@ -59,153 +48,6 @@ build_release/ucall_bench_http --url http://127.0.0.1:8545/echo --bytes 1024 --v
 
 Every row names its machine, the server's CPU class, and the date it was measured, on Release builds over loopback networking.
 The Intel Core i9-13950HX rows ran Linux 7.3, GCC 16.2, Rust 1.99 and Python 3.14 with the powersave governor on a shared desktop, every point waiting for a one-minute load average below 4, so treat them as indicative; the server took the even P-core CPUs 0 and 2, or 0 through 8 for wider runs, and the driver CPUs 8 and 10, or the E-cores 16 through 31 for wider runs.
-The baselines are FastAPI 0.162 on Uvicorn 0.54 with uvloop 0.23 and httptools 0.9, grpcio 1.84 or 1.85, axum 0.8.9, actix-web 4.18.1 and tonic 0.14 on Tokio 1.54, wrk 4.1, and nginx 1.28 or 1.30.
-
-## Framework Comparison
-
-How many requests per second does each framework serve from the same cores?
-Start one server at a time on the server cores:
-
-```sh
-taskset -c 0,2 build_release/ucall_bench_server --threads 1 --connections 4096
-taskset -c 0,2 bench/target/release/ucall_server --threads 1
-taskset -c 0,2 bench/target/release/axum_server --threads 1
-taskset -c 0,2 bench/target/release/actix_server --threads 1
-taskset -c 0,2 bench/target/release/tonic_server --threads 1
-taskset -c 0,2 python bench/ucall_server.py --threads 1
-taskset -c 0,2 python bench/fastapi_server.py --threads 1
-PYTHONPATH=build_proto taskset -c 0,2,4 python bench/grpc_server.py --threads 1
-```
-
-The Python servers stop on `SIGINT`.
-The Rust servers keep the default signal actions, so Ctrl+C stops them in a terminal, and scripts that start them in the background stop them with `SIGTERM`.
-FastAPI runs on uvloop and httptools without access logs, and its `--threads` counts Uvicorn worker processes.
-The gRPC server's `--threads` counts processes too, which share the port through `SO_REUSEPORT`.
-For four server threads, pin the server to `0,2,4,6,8` with `--threads 4`, and the driver to `16-31` with `--threads 8 --connections 256 --in-flight 1024`.
-The native driver speaks no gRPC, so `grpc_client.rs` drives both gRPC servers, closed-loop at 256 concurrent calls over 64 connections per server thread, verifying every reply.
-[ghz](https://ghz.sh/docs/options) saturates its own cores before tonic does, so it stays an independent cross-check rather than the measuring driver.
-
-### Echo
-
-How many 1 KiB echoes per second does each framework serve?
-The body is a leading zero byte followed by `x` bytes, and every framework returns it unchanged:
-
-```sh
-taskset -c 8,10 build_release/ucall_bench_http --url http://127.0.0.1:8545/echo --bytes 1024 --verify-echo \
-    --threads 2 --connections 64 --in-flight 256 --warmup 1s --time-limit 8s --format json
-```
-
-The gRPC server sends the same bytes in `ucall.bench.Payload.data`:
-
-```sh
-PYTHONPATH=build_proto python - <<'PY'
-from pathlib import Path
-import bench_pb2
-Path('build_proto/payload.pb').write_bytes(bench_pb2.Payload(data=b'\0' + b'x' * 1023).SerializeToString())
-PY
-taskset -c 16-31 bench/target/release/grpc_client 127.0.0.1:8545 --workload echo --bytes 1024 \
-    --threads 8 --connections 64 --concurrency 256 --warmup-seconds 1 --time-limit-seconds 8
-taskset -c 16-31 ghz --insecure --proto bench/bench.proto --call ucall.bench.Bench.Echo \
-    --binary-file build_proto/payload.pb --connections 64 --concurrency 256 \
-    --total 90000 --skipFirst 10000 127.0.0.1:8545
-```
-
-One server thread, with every exchange verified and none failed:
-
-| Machine                                       | Framework    | Requests/s | p50, µs | p99, µs | Date       |
-| :-------------------------------------------- | :----------- | ---------: | ------: | ------: | :--------- |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | UCall native |    291,060 |     852 |   3,408 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | UCall Rust   |    278,201 |     852 |   3,801 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | UCall Python |    267,955 |     885 |   3,801 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | axum         |    226,963 |   1,180 |   1,245 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | actix-web    |    247,217 |   1,049 |   2,884 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | FastAPI      |     20,816 |  12,583 |  13,107 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | gRPC Python  |     14,785 |  17,150 |  24,801 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | gRPC Rust    |     82,657 |   3,593 |   5,116 | 2026-10-25 |
-
-The gRPC rows come from `grpc_client.rs`, a different driver, over HTTP/2 with protobuf framing; every measured reply matched.
-Four server threads, for the frameworks that scale across threads:
-
-| Machine                                  | Framework    | Requests/s | p50, µs | p99, µs | Date       |
-| :--------------------------------------- | :----------- | ---------: | ------: | ------: | :--------- |
-| Intel i9-13950HX, 8P+16E cores, 1 domain | UCall native |    873,040 |   1,180 |   1,442 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain | UCall Rust   |    792,292 |   1,311 |   1,638 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain | axum         |    621,157 |   1,638 |   2,228 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain | actix-web    |    825,820 |   1,245 |   1,638 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain | gRPC Rust    |    187,511 |   5,092 |  13,469 | 2026-10-25 |
-
-UCall's Python bindings stay within 8% of the native server, because the handler runs on the polling thread with no event loop or coroutine in between.
-FastAPI and Python gRPC serve about 13 and 18 times fewer echoes than those bindings on the same core, and tonic about 3.2 times fewer.
-
-### Sum
-
-How many typed calls per second does each framework parse, add and answer?
-Every request is `GET /sum?a=17&b=25` without a body, and every reply is the 2-byte `42`:
-
-```sh
-taskset -c 8,10 build_release/ucall_bench_http --verb get --bytes 0 --url 'http://127.0.0.1:8545/sum?a=17&b=25' \
-    --response-bytes 2 --threads 2 --connections 64 --in-flight 256 --warmup 1s --time-limit 8s --format json
-```
-
-The gRPC server answers `ucall.bench.Bench.Sum` with a `Total` message:
-
-```sh
-taskset -c 16-31 bench/target/release/grpc_client 127.0.0.1:8545 --workload sum \
-    --threads 8 --connections 64 --concurrency 256 --warmup-seconds 1 --time-limit-seconds 8
-taskset -c 16-31 ghz --insecure --proto bench/bench.proto --call ucall.bench.Bench.Sum \
-    --data '{"a": 17, "b": 25}' --connections 64 --concurrency 256 \
-    --total 90000 --skipFirst 10000 127.0.0.1:8545
-```
-
-One server thread:
-
-| Machine                                       | Framework    | Requests/s | p50, µs | p99, µs | Date       |
-| :-------------------------------------------- | :----------- | ---------: | ------: | ------: | :--------- |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | UCall native |    439,711 |     590 |     721 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | UCall Rust   |    403,497 |     655 |     852 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | UCall Python |    366,810 |     688 |   3,146 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | axum         |    265,476 |     950 |   1,966 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | actix-web    |    280,936 |     885 |   1,049 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | FastAPI      |     13,880 |  18,874 |  20,972 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | gRPC Python  |     15,040 |  16,833 |  22,078 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | gRPC Rust    |    107,940 |   2,714 |   3,788 | 2026-10-25 |
-
-Four server threads:
-
-| Machine                                  | Framework    | Requests/s | p50, µs | p99, µs | Date       |
-| :--------------------------------------- | :----------- | ---------: | ------: | ------: | :--------- |
-| Intel i9-13950HX, 8P+16E cores, 1 domain | UCall native |  1,015,842 |   1,016 |   1,311 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain | UCall Rust   |  1,198,058 |     852 |     983 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain | axum         |    726,956 |   1,442 |   1,835 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain | actix-web    |    936,873 |   1,114 |   1,180 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain | gRPC Rust    |    217,100 |   4,396 |  11,752 | 2026-10-25 |
-
-UCall's Python bindings parse and convert both parameters in C before calling the handler, and serve 83% of the native rate and about 26 times FastAPI's.
-
-### Inference
-
-How do Python frameworks serve a compute-heavy application rather than an empty handler?
-Three Python services serve the inference example's routes over one NumKong kernel, `examples/inference/model.py`, whose matrix and replies are byte-identical to the native example's for the same seed.
-
-- `examples/inference/server.py` runs on UCall's Python bindings: `/infer` scores on the polling thread, and `/infer/batch` is a batch endpoint polled by its own thread.
-- `fastapi_inference.py` runs on FastAPI: `/infer` scores on the event loop, and `/infer/batch` queues requests in an asyncio micro-batcher under the same three budgets, scoring each batch on a worker thread.
-- `litserve_inference.py` runs on LitServe, which serves `/infer/batch` alone and batches by `max_batch_size` and `batch_timeout` without a minimum.
-  LitServe decodes bodies as JSON, so its middleware first wraps each raw query in a hexadecimal string.
-
-All three take `--rows`, `--dimensions`, `--seed`, `--port`, `--batch-min`, `--batch-max` and `--batch-latency-us`; LitServe ignores `--batch-min`.
-The two baselines import the kernel from the example folder:
-
-```sh
-uv pip install . numpy numkong fastapi 'uvicorn[standard]' litserve
-python examples/inference/server.py --port 8547 \
-    --batch-min 8 --batch-max 64 --batch-latency-us 1000
-PYTHONPATH=examples/inference python bench/fastapi_inference.py --port 8548 \
-    --batch-min 8 --batch-max 64 --batch-latency-us 1000
-PYTHONPATH=examples/inference python bench/litserve_inference.py --port 8549 \
-    --batch-max 64 --batch-latency-us 1000
-```
-
-Drive them with the inference example's commands at ports 8547 through 8549.
 
 ## Backend Costs
 
@@ -576,8 +418,7 @@ A 30-second interval covers wrk2's calibration period:
 wrk -t2 -c64 -d30s -R10000 --latency -s bench/http.lua http://127.0.0.1:8545/echo -- 1024
 ```
 
-The application work matches across drivers, while the wire protocols differ: native HTTP and FastAPI send an HTTP/1.1 body, and gRPC adds protobuf serialization, gRPC framing, and HTTP/2 multiplexing.
-A gRPC connection multiplexes concurrent streams, while a native HTTP/1.1 connection pipelines up to `--pipeline-depth` calls and receives their responses in order.
-wrk, ghz, both gRPC clients and the native driver without `--rate` are closed-loop drivers; wrk2 and the native driver with `--rate` schedule an offered rate and charge delayed sends to latency.
+A native HTTP/1.1 connection pipelines up to `--pipeline-depth` calls and receives their responses in order.
+wrk and the native driver without `--rate` are closed-loop drivers; wrk2 and the native driver with `--rate` schedule an offered rate and charge delayed sends to latency.
 Report those load models separately, and inspect saturation and errors before reading their percentiles together.
-The Lua driver and `grpc_client.rs` verify response bytes; ghz reports RPC status and decoding only.
+The Lua driver verifies response bytes, as the native driver does with `--verify-echo`.

@@ -472,7 +472,7 @@ The README Quickstarts are tests too: Python's and Mojo's `test_readme_quickstar
 
 ### Benchmarks
 
-`bench/http.cpp` is UCall's load generator, and the `bench/*_server.*` files are the servers it drives, UCall's and other frameworks', as [bench/README.md](bench/README.md) explains.
+`bench/http.cpp` is UCall's load generator, and the `bench/ucall_server.*` files are the servers it drives, as [bench/README.md](bench/README.md) explains; comparisons with other frameworks live in [ServEval](https://github.com/ashvardanian/ServEval).
 Each flag of the load generator reads its default from `UCALL_<FLAG>`, so `UCALL_TIME_LIMIT=10s` stands in for `--time-limit 10s`, and the command line overrides it.
 It prints the build, the machine and its settings as `- Name: value` lines before its rows, and its timing tables keep their own layout.
 
