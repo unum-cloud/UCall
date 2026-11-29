@@ -121,53 +121,71 @@ def _owned(bytes: Span[Byte, _]) -> List[Byte]:
     return copy^
 
 
-def hello(var request: Request) raises:
+def hello(var request: Request):
     """Answers every GET with a fixed greeting."""
-    request^.reply(HTTPStatus.OK, "Hello!".as_bytes())
+    try:
+        request^.reply(HTTPStatus.OK, "Hello!".as_bytes())
+    except error:
+        print("hello:", error)
 
 
-def echo(var request: Request) raises:
+def echo(var request: Request):
     """Answers a POST with its own body."""
-    var body = _owned(request.body())
-    request^.reply(HTTPStatus.OK, body)
+    try:
+        var body = _owned(request.body())
+        request^.reply(HTTPStatus.OK, body)
+    except error:
+        print("echo:", error)
 
 
-def missing(var request: Request) raises:
+def missing(var request: Request):
     """Answers with an error reply of its own."""
-    request^.reply_error(HTTPStatus.NOT_FOUND, "no such page")
+    try:
+        request^.reply_error(HTTPStatus.NOT_FOUND, "no such page")
+    except error:
+        print("missing:", error)
 
 
-def failing(var request: Request) raises:
-    """Raises instead of replying, so the request drops and answers 500."""
-    raise Error("the handler gave up")
+def unreplied(var request: Request):
+    """Leaves the request unreplied, so it answers 500 as it drops."""
+    pass
 
 
-def parts(var request: Request) raises:
+def parts(var request: Request):
     """Detaches the request and answers with two byte parts concatenated."""
     var no_headers = List[BytesView[ImmUntrackedOrigin]]()
     var pieces = [ReplyPart.bytes("first, ".as_bytes()), ReplyPart.bytes("second".as_bytes())]
-    _ = request^.detach().reply_parts(HTTPStatus.OK, no_headers, pieces)
+    try:
+        _ = request^.detach().reply_parts(HTTPStatus.OK, no_headers, pieces)
+    except error:
+        print("parts:", error)
 
 
-def chunks(var request: Request) raises:
+def chunks(var request: Request):
     """Pulls the body through `body_chunk`, which on a buffered route answers it whole, then empty."""
     var detached = request^.detach()
     var body = List[Byte]()
-    while True:
-        var chunk = detached.body_chunk()
-        if len(chunk) == 0:
-            break
-        for byte in chunk:
-            body.append(byte)
-    detached^.reply(HTTPStatus.OK, body)
+    try:
+        while True:
+            var chunk = detached.body_chunk()
+            if len(chunk) == 0:
+                break
+            for byte in chunk:
+                body.append(byte)
+        detached^.reply(HTTPStatus.OK, body)
+    except error:
+        print("chunks:", error)
 
 
-def score(batch: Batch) raises:
+def score(batch: Batch):
     """Answers every request of a batch with the length of its body."""
     for index in range(len(batch)):
-        var request = batch.take(index)
-        var length = String(len(request.body()))
-        request^.reply(HTTPStatus.OK, length.as_bytes())
+        try:
+            var request = batch.take(index)
+            var length = String(len(request.body()))
+            request^.reply(HTTPStatus.OK, length.as_bytes())
+        except error:
+            print("score:", error)
 
 
 def count_line(level: LogLevel, line: StringSlice[ImmUntrackedOrigin], mut lines: Int):
@@ -215,7 +233,7 @@ def test_server_answers_a_bound_client() raises:
     server.get["/hello", hello]()
     server.post["/echo", echo]()
     server.get["/missing", missing]()
-    server.get["/failing", failing]()
+    server.get["/unreplied", unreplied]()
     server.get["/parts", parts]()
     server.post["/chunks", chunks]()
     var scores = server.batch["/score", score](Verb.POST)
@@ -228,7 +246,7 @@ def test_server_answers_a_bound_client() raises:
     client.submit(ClientCall.get(origin + "/hello"), 0)
     client.submit(ClientCall.post(origin + "/echo", "ping".as_bytes()), 1)
     client.submit(ClientCall.get(origin + "/missing"), 2)
-    client.submit(ClientCall.get(origin + "/failing"), 3)
+    client.submit(ClientCall.get(origin + "/unreplied"), 3)
     client.submit(ClientCall.get(origin + "/parts"), 4)
     client.submit(ClientCall.post(origin + "/chunks", "chunked body".as_bytes()), 5)
     client.submit(ClientCall.post(origin + "/score", "seven..".as_bytes()), 6)
@@ -262,17 +280,23 @@ def test_server_answers_a_bound_client() raises:
     server.stop()
 
 
-def large(var request: Request) raises:
+def large(var request: Request):
     """Answers with 4 MiB cycling through a prime period, so a misplaced or repeated chunk shows."""
     var body = List[Byte](capacity=4 << 20)
     for index in range(4 << 20):
         body.append(Byte(index % 251))
-    request^.reply(HTTPStatus.OK, body)
+    try:
+        request^.reply(HTTPStatus.OK, body)
+    except error:
+        print("large:", error)
 
 
-def nothing(var request: Request) raises:
+def nothing(var request: Request):
     """Answers with no body at all."""
-    request^.reply(HTTPStatus.NO_CONTENT, List[Byte]())
+    try:
+        request^.reply(HTTPStatus.NO_CONTENT, List[Byte]())
+    except error:
+        print("nothing:", error)
 
 
 def test_streamed_bodies_download_past_the_response_cap() raises:
@@ -412,12 +436,15 @@ def test_noise_authorizers_admit_and_reject() raises:
 # region Quickstart
 
 
-def say_hello(var request: Request) raises:
+def say_hello(var request: Request):
     """Greets the name its route captures."""
     var greeting = List[Byte](capacity=64)
     greeting.extend("Hello, ".as_bytes())
     greeting.extend(request.path_parameter("name").value())  # copied, as the reply consumes the request
-    request^.reply(HTTPStatus.OK, greeting)
+    try:
+        request^.reply(HTTPStatus.OK, greeting)
+    except error:
+        print(error)
 
 
 def test_readme_quickstart() raises:

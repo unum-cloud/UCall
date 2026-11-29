@@ -7,9 +7,9 @@ instantiated per handler. The context the library passes back addresses the `Ser
 not `Movable`, so that address holds for as long as the server does.
 
 A `Request` is owned by its handler, and its body is a `Span` whose origin is the request. Its
-replies and `detach` consume it, and one dropped without them answers 500, which covers a handler
-that raised. `detach` hands the request to a `DetachedRequest`, which may move to any thread and
-gains the replies that may finish later.
+replies and `detach` consume it, and one dropped without them answers 500; handlers never raise,
+so each handles its own errors. `detach` hands the request to a `DetachedRequest`, which may move
+to any thread and gains the replies that may finish later.
 
 File: mojo/ucall/server.mojo
 Author: Ash Vardanian
@@ -606,7 +606,7 @@ struct EventLoopStatistics(Defaultable, ImplicitlyCopyable):
 
     def __init__(out self):
         """Every counter at zero, as a failed read leaves them."""
-        self = Self(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        self = Self(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 
 @fieldwise_init
@@ -681,16 +681,13 @@ def _handle_in[origin: MutOrigin](slot: Pointer[Address, origin], request: Addre
 
 
 def _route_trampoline[
-    handler: def(var Request) thin raises -> None
+    handler: def(var Request) thin -> None
 ](server: Address, request: Address, context: Pointer[Server, MutAnyOrigin]) abi("C"):
     """The `ucall_received_http_request_callback_t` of one route, instantiated per handler.
 
-    The handler owns the request, so one it raised past or left unreplied answers 500 as it drops.
+    The handler owns the request, so one it left unreplied answers 500 as it drops.
     """
-    try:
-        handler(Request(Pointer[Server, ImmUntrackedOrigin](unsafe_from_address=Int(context)), request))
-    except:
-        pass
+    handler(Request(Pointer[Server, ImmUntrackedOrigin](unsafe_from_address=Int(context)), request))
 
 
 def _answer_internal(core: _ServerCore, request: Address, message: StringSlice):
@@ -860,12 +857,13 @@ struct Server:
             return interfaces[unsafe_offset=index].memory_domain
         return None
 
-    def route[path: StaticString, handler: def(var Request) thin raises -> None](mut self, verb: Verb) raises Error:
+    def route[path: StaticString, handler: def(var Request) thin -> None](mut self, verb: Verb) raises Error:
         """Routes requests matching `path` and `verb` to `handler`, which runs on the polling thread.
         Calls `ucall_server_add_http_endpoint`.
 
         Templates capture `{name}` segments and a greedy `{*name}` tail, read back through
-        `path_parameter`. A handler that raises, or leaves its request unreplied, answers 500.
+        `path_parameter`. The handler handles its own errors, and a request it leaves unreplied
+        answers 500.
 
         Parameters:
             path: The URI template.
@@ -881,7 +879,7 @@ struct Server:
         self.route_with[path, handler](verb, BodyDelivery.BUFFERED)
 
     def route_with[
-        path: StaticString, handler: def(var Request) thin raises -> None
+        path: StaticString, handler: def(var Request) thin -> None
     ](mut self, verb: Verb, delivery: BodyDelivery) raises Error:
         """Routes like `route`, running `handler` once the body is buffered, or with `STREAMED` as
         soon as the headers arrived. Calls `ucall_server_add_http_endpoint`.
@@ -913,28 +911,28 @@ struct Server:
         )
         core.library._check(outcome[unsafe_offset=0], "ucall_server_add_http_endpoint")
 
-    def get[path: StaticString, handler: def(var Request) thin raises -> None](mut self) raises Error:
+    def get[path: StaticString, handler: def(var Request) thin -> None](mut self) raises Error:
         """Routes GET requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
         self.route[path, handler](Verb.GET)
 
-    def post[path: StaticString, handler: def(var Request) thin raises -> None](mut self) raises Error:
+    def post[path: StaticString, handler: def(var Request) thin -> None](mut self) raises Error:
         """Routes POST requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
         self.route[path, handler](Verb.POST)
 
-    def put[path: StaticString, handler: def(var Request) thin raises -> None](mut self) raises Error:
+    def put[path: StaticString, handler: def(var Request) thin -> None](mut self) raises Error:
         """Routes PUT requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
         self.route[path, handler](Verb.PUT)
 
-    def delete[path: StaticString, handler: def(var Request) thin raises -> None](mut self) raises Error:
+    def delete[path: StaticString, handler: def(var Request) thin -> None](mut self) raises Error:
         """Routes DELETE requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
         self.route[path, handler](Verb.DELETE)
 
-    def patch[path: StaticString, handler: def(var Request) thin raises -> None](mut self) raises Error:
+    def patch[path: StaticString, handler: def(var Request) thin -> None](mut self) raises Error:
         """Routes PATCH requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
         self.route[path, handler](Verb.PATCH)
 
     def batch[
-        path: StaticString, handler: def(Batch) thin raises -> None
+        path: StaticString, handler: def(Batch) thin -> None
     ](mut self, verb: Verb, batching: Batching = Batching()) raises Error -> BatchEndpoint:
         """Collects requests matching `path` and `verb` from every event loop into one queue, which
         the returned endpoint drains into `handler`. Calls `ucall_server_add_http_batch_endpoint`.
@@ -1077,20 +1075,17 @@ struct _BatchState(Movable):
 
 
 def _batch_trampoline[
-    handler: def(Batch) thin raises -> None
+    handler: def(Batch) thin -> None
 ](server: Address, requests: Pointer[Address, ImmUntrackedOrigin], count: c_size_t, context: Pointer[_BatchState, MutAnyOrigin]) abi("C"):
     """The `ucall_received_http_batch_callback_t` of one batch endpoint, instantiated per handler."""
     context[].taken.clear()
     context[].taken.resize(Int(count), False)
-    var failure = Optional[String](None)
-    try:
-        handler(Batch(Int(context), requests, Int(count)))
-    except error:
-        failure = String(error)
+    handler(Batch(Int(context), requests, Int(count)))
     for index in range(Int(count)):
         if not context[].taken[index]:
-            var message = failure.value() if failure else String("The request was dropped without a reply")
-            _answer_internal(context[].shared[], requests[unsafe_offset=index], message)
+            _answer_internal(
+                context[].shared[], requests[unsafe_offset=index], "The request was dropped without a reply"
+            )
 
 
 struct Batch(Sized):

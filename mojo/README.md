@@ -30,11 +30,14 @@ from std.testing import assert_equal
 from ucall import Client, ClientCall, ClientOptions, Completed, HTTPStatus, Interface, Library, Request, Server
 
 
-def say_hello(var request: Request) raises:
+def say_hello(var request: Request):
     var greeting = List[Byte](capacity=64)
     greeting.extend("Hello, ".as_bytes())
     greeting.extend(request.path_parameter("name").value())  # copied, as the reply consumes the request
-    request^.reply(HTTPStatus.OK, greeting)
+    try:
+        request^.reply(HTTPStatus.OK, greeting)
+    except error:
+        print(error)
 
 
 def main() raises:
@@ -62,14 +65,20 @@ Once an interface holds its whole `connections` budget, a new peer evicts the id
 A connection that has not yet carried a request is never idle in this sense, so it is never evicted: its peer may have sent that request already.
 
 ```mojo
-def listing(var request: Request) raises:
+def listing(var request: Request):
     var user = String(unsafe_from_utf8=request.path_parameter("user").value())
     var path = String(unsafe_from_utf8=request.path_parameter("path").value())
-    request^.reply(HTTPStatus.OK, String(user, ":", path).as_bytes())
+    try:
+        request^.reply(HTTPStatus.OK, String(user, ":", path).as_bytes())
+    except error:
+        print(error)
 
 
-def anything(var request: Request) raises:
-    request^.reply_error(HTTPStatus.NOT_IMPLEMENTED, "not served")
+def anything(var request: Request):
+    try:
+        request^.reply_error(HTTPStatus.NOT_IMPLEMENTED, "not served")
+    except error:
+        print(error)
 
 
 def main() raises:
@@ -103,18 +112,22 @@ options.log = Log.to[count](lines, level=LogLevel.INFO)
 Each handler runs on the thread polling the event loop and owns its `Request`:
 
 ```mojo
-def greet(var request: Request) raises:
+def greet(var request: Request):
     var verbose = request.query("verbose")          # Optional[Span[Byte, ...]], still percent-encoded
     var agent = request.header("user-agent")        # case-insensitive
-    if not request.path_parameter("name"):          # case-sensitive
-        request^.reply_error(HTTPStatus.BAD_REQUEST, "no name")
-        return
-    request^.reply(HTTPStatus.OK, [BytesView.of("content-type: text/plain")], "Hello!".as_bytes())
+    try:
+        if not request.path_parameter("name"):      # case-sensitive
+            request^.reply_error(HTTPStatus.BAD_REQUEST, "no name")
+            return
+        request^.reply(HTTPStatus.OK, [BytesView.of("content-type: text/plain")], "Hello!".as_bytes())
+    except error:
+        print(error)
 ```
 
 Every read points into the received bytes with the request's origin.
 `fields_count` and `field` walk every header line in arrival order, `path_segments_count` and `path_segment` walk the path, `parts_count` and `part` walk a `multipart/form-data` body, and `peer` reports the interface, the authenticated Noise key and the socket address.
-`reply`, `reply_error` and `detach` consume the request, and a request dropped without them answers 500, which is also what a handler raising past it answers.
+`reply`, `reply_error` and `detach` consume the request, and a request dropped without them answers 500.
+Handlers never raise, so each catches its own errors, and a reply that fails still consumes the request.
 
 ## Files & Streams
 
@@ -122,12 +135,15 @@ Every read points into the received bytes with the request's origin.
 It alone offers the replies that may finish later, such as a stream of rows:
 
 ```mojo
-def rows(var request: Request) raises:
-    var stream = request^.detach().reply_stream(HTTPStatus.OK, [BytesView.of("content-type: text/csv")])
-    for row in range(3):
-        var line = String(row, ",", row * row, "\n")
-        stream.append([ReplyPart.bytes(line.as_bytes())])
-    _ = stream^.end()  # final at once, as no file or path part is left to send
+def rows(var request: Request):
+    try:
+        var stream = request^.detach().reply_stream(HTTPStatus.OK, [BytesView.of("content-type: text/csv")])
+        for row in range(3):
+            var line = String(row, ",", row * row, "\n")
+            stream.append([ReplyPart.bytes(line.as_bytes())])
+        _ = stream^.end()  # final at once, as no file or path part is left to send
+    except error:
+        print(error)
 ```
 
 A reply with a path part resolves it beneath the interface's `reply_directories`, and is sent by the polling thread, so a worker thread waits for it:
@@ -149,11 +165,14 @@ It reads `DEFERRED` from `status` until the reply is final, and dropping an unfi
 ## Batches
 
 ```mojo
-def score(batch: Batch) raises:
+def score(batch: Batch):
     for index in range(len(batch)):
-        var request = batch.take(index)
-        var length = String(len(request.body()))
-        request^.reply(HTTPStatus.OK, length.as_bytes())
+        try:
+            var request = batch.take(index)
+            var length = String(len(request.body()))
+            request^.reply(HTTPStatus.OK, length.as_bytes())
+        except error:
+            print(error)
 
 
 def main() raises:
