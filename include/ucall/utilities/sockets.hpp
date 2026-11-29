@@ -277,7 +277,7 @@ inline descriptor_t socket_open(int family) noexcept {
 
 /** The largest @c SO_RCVBUF the kernel grants, or @p fallback, probed on a socket of its own, since
  *  setting it on a listener would pin every accepted socket's buffer and stop autotuning. */
-inline std::size_t largest_receive_buffer(int family, std::size_t fallback) noexcept {
+inline std::size_t socket_largest_receive_buffer(int family, std::size_t fallback) noexcept {
     descriptor_t const probe = socket_open(family);
     if (probe < 0) return fallback;
     // Linux clamps an oversized request where FreeBSD and macOS refuse it, so refusals bisect.
@@ -402,6 +402,37 @@ inline bool socket_share_port([[maybe_unused]] descriptor_t descriptor) noexcept
 #else
     return false;
 #endif // UCALL_OS_LINUX_
+}
+
+/** Whether a listener keeps its port to itself or shares it with a port group. */
+enum class port_sharing_t : std::uint8_t { exclusive_k, shared_k };
+
+/** What a listener carries beside its address: its backlog, its port sharing, and the name of the
+ *  device it binds to, empty for none. */
+struct listener_options_t {
+    int backlog {};
+    port_sharing_t port_sharing {port_sharing_t::exclusive_k};
+    std::string_view device_name {};
+};
+
+/** Readies the fresh @p descriptor as a listener on @p address with @p options, as kernel queues
+ *  do, keepalives included: accepted sockets inherit them, so the kernel reaps dead peers. */
+inline bool socket_bind_listener(descriptor_t descriptor, sockaddr const* address, socket_length_t length,
+                                 listener_options_t const& options) noexcept {
+    int enabled = 1;
+#if UCALL_OS_WINDOWS_
+    bool configured = socket_option(descriptor, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, &enabled, sizeof(enabled)) == 0;
+#else
+    bool configured = socket_option(descriptor, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) == 0;
+#endif
+    configured = configured && socket_option(descriptor, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)) == 0;
+    if (options.port_sharing == port_sharing_t::shared_k) configured = configured && socket_share_port(descriptor);
+#if UCALL_OS_LINUX_
+    if (!options.device_name.empty())
+        configured = configured && socket_option(descriptor, SOL_SOCKET, SO_BINDTODEVICE, options.device_name.data(),
+                                                 static_cast<socket_length_t>(options.device_name.size())) == 0;
+#endif // UCALL_OS_LINUX_
+    return configured && bind(descriptor, address, length) == 0 && listen(descriptor, options.backlog) == 0;
 }
 
 /** Asks Linux 6.1 and later to prefer the listener @p descriptor, among its port group, for the

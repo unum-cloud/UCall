@@ -45,6 +45,7 @@ using utilities::monotonic_ns;
 using utilities::polling_thread_t;
 using utilities::publish;
 using utilities::socket_close;
+using utilities::socket_duplicate_listener;
 using utilities::socket_length_t;
 using utilities::sockets_start;
 using utilities::span;
@@ -515,7 +516,7 @@ struct server : ucall_server_handle_t {
                     auto network_interface_index = static_cast<std::size_t>(acceptor.network_interface -
                                                                             server->network_interfaces.data());
                     auto& first = server->event_loops[0]->interface_acceptors[network_interface_index];
-                    int descriptor = fcntl(static_cast<int>(first.request.descriptor), F_DUPFD_CLOEXEC, 0);
+                    descriptor_t const descriptor = socket_duplicate_listener(first.request.descriptor);
                     result = descriptor >= 0 ? ucall_status_success_k : ucall_status_io_k;
                     acceptor.request = {.operation = io_operation_t::accept_k,
                                         .descriptor = descriptor,

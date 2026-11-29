@@ -28,11 +28,14 @@ using utilities::byte_t;
 using utilities::descriptor_t;
 using utilities::invalid_native_file_k;
 using utilities::io_vector_t;
+using utilities::listener_options_t;
 using utilities::monotonic_ns;
 using utilities::native_file_t;
 using utilities::nonblocking;
 using utilities::open_native_file_beneath;
+using utilities::socket_bind_listener;
 using utilities::socket_close;
+using utilities::socket_largest_receive_buffer;
 using utilities::socket_length_t;
 using utilities::socket_open;
 using utilities::socket_option;
@@ -874,6 +877,19 @@ concept a_listener_creating_queue = requires(queue_type_& queue, int family) {
     { queue.open_listener(family) } -> std::same_as<descriptor_t>;
 };
 
+/** A queue that binds and listens on the listeners it creates in a way of its own. */
+template <typename queue_type_>
+concept a_listener_binding_queue = requires(queue_type_& queue, descriptor_t descriptor, sockaddr const* address,
+                                            socket_length_t length, listener_options_t const& options) {
+    { queue.bind_listener(descriptor, address, length, options) } -> std::same_as<bool>;
+};
+
+/** A queue that sizes the receive buffers of the sockets it accepts in a way of its own. */
+template <typename queue_type_>
+concept a_buffer_sizing_queue = requires(queue_type_& queue, int family, std::size_t fallback) {
+    { queue.largest_receive_buffer(family, fallback) } -> std::same_as<std::size_t>;
+};
+
 /** A queue that accepts only from listeners it creates, naming why it refuses a caller's. */
 template <typename queue_type_>
 concept a_caller_listener_refusing_queue = requires {
@@ -1027,6 +1043,29 @@ class io_queue_variant {
             [&](auto& queue) noexcept {
                 if constexpr (a_listener_creating_queue<decltype(queue)>) return queue.open_listener(family);
                 else return socket_open(family);
+            },
+            queues_);
+    }
+
+    /** Binds and listens on the fresh @p descriptor at @p address with @p options. */
+    bool bind_listener(descriptor_t descriptor, sockaddr const* address, socket_length_t length,
+                       listener_options_t const& options) noexcept {
+        return std::visit(
+            [&](auto& queue) noexcept {
+                if constexpr (a_listener_binding_queue<decltype(queue)>)
+                    return queue.bind_listener(descriptor, address, length, options);
+                else return socket_bind_listener(descriptor, address, length, options);
+            },
+            queues_);
+    }
+
+    /** The largest receive buffer a socket of @p family accepted here may take, or @p fallback. */
+    std::size_t largest_receive_buffer(int family, std::size_t fallback) noexcept {
+        return std::visit(
+            [&](auto& queue) noexcept {
+                if constexpr (a_buffer_sizing_queue<decltype(queue)>)
+                    return queue.largest_receive_buffer(family, fallback);
+                else return socket_largest_receive_buffer(family, fallback);
             },
             queues_);
     }

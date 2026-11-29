@@ -34,9 +34,10 @@ using utilities::bytes_view;
 using utilities::descriptor_t;
 using utilities::file_direct_switch;
 using utilities::file_path_beneath;
-using utilities::largest_receive_buffer;
+using utilities::listener_options_t;
 using utilities::native_file_of;
 using utilities::native_file_t;
+using utilities::port_sharing_t;
 using utilities::receive_queues_count;
 using utilities::socket_close;
 using utilities::socket_duplicate_listener;
@@ -44,7 +45,6 @@ using utilities::socket_length_t;
 using utilities::socket_open;
 using utilities::socket_option;
 using utilities::socket_prefer_pinned_cpu;
-using utilities::socket_share_port;
 using utilities::sockets_start;
 using utilities::span;
 using utilities::text_view;
@@ -209,29 +209,16 @@ struct formatting {
         hints.ai_flags = AI_PASSIVE;
         addrinfo* addresses = nullptr;
         if (getaddrinfo(host.data(), service.data(), &hints, &addresses) != 0) return ucall_status_connection_failed_k;
+        listener_options_t const options {.backlog = backlog,
+                                          .port_sharing = network_interface.listen_queues == listen_queues_t::per_loop_k
+                                                              ? port_sharing_t::shared_k
+                                                              : port_sharing_t::exclusive_k,
+                                          .device_name = text_view(network_interface.config->device_name)};
         for (auto* address = addresses; address; address = address->ai_next) {
             descriptor = queue.open_listener(address->ai_family);
             if (descriptor < 0) continue;
-            int enabled = 1;
-#if UCALL_OS_WINDOWS_
-            bool configured = socket_option(descriptor, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, &enabled, sizeof(enabled)) ==
-                              0;
-#else
-            bool configured = socket_option(descriptor, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) == 0;
-#endif
-            // Accepted sockets inherit it, so the kernel's own keepalive settings reap dead peers.
-            configured = configured &&
-                         socket_option(descriptor, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)) == 0;
-            if (network_interface.listen_queues == listen_queues_t::per_loop_k)
-                configured = configured && socket_share_port(descriptor);
-#if UCALL_OS_LINUX_
-            if (network_interface.config->device_name.length)
-                configured = configured &&
-                             socket_option(descriptor, SOL_SOCKET, SO_BINDTODEVICE, network_interface.device.data(),
-                                           static_cast<socket_length_t>(network_interface.device.size())) == 0;
-#endif // UCALL_OS_LINUX_
-            if (configured && bind(descriptor, address->ai_addr, address->ai_addrlen) == 0 &&
-                listen(descriptor, backlog) == 0)
+            if (queue.bind_listener(descriptor, address->ai_addr, static_cast<socket_length_t>(address->ai_addrlen),
+                                    options))
                 break;
             socket_close(descriptor);
             descriptor = -1;
@@ -303,7 +290,8 @@ struct formatting {
             {network_interface.address.data(), network_interface.address.size() - 1});
         network_interface.family = bound.ss_family;
         if (!network_interface.config->max_request_bytes)
-            network_interface.config->max_request_bytes = largest_receive_buffer(bound.ss_family, max_unsent_bytes_k);
+            network_interface.config->max_request_bytes = queue.largest_receive_buffer(bound.ss_family,
+                                                                                       max_unsent_bytes_k);
         acceptor.request = {.operation = io_operation_t::accept_k, .descriptor = descriptor, .context = &acceptor};
         return ucall_status_success_k;
     }

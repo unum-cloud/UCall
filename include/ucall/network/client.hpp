@@ -50,9 +50,9 @@ using utilities::byte_t;
 using utilities::bytes_of;
 using utilities::bytes_view;
 using utilities::deadline_after;
-using utilities::largest_receive_buffer;
 using utilities::monotonic_ns;
 using utilities::publish;
+using utilities::socket_largest_receive_buffer;
 using utilities::sockets_start;
 using utilities::span;
 using utilities::text_view;
@@ -1721,7 +1721,7 @@ struct client : ucall_client_handle_t {
                 publish<atomic_ref>(arguments->outcome, started);
                 return;
             }
-            config.max_response_bytes = largest_receive_buffer(AF_INET, max_unsent_bytes_k);
+            config.max_response_bytes = socket_largest_receive_buffer(AF_INET, max_unsent_bytes_k);
         }
         if (!config.max_pipelined_calls) config.max_pipelined_calls = 1;
         if (!config.max_concurrent_calls) {

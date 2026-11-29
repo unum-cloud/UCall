@@ -29,13 +29,13 @@ using utilities::byte_t;
 using utilities::bytes_of;
 using utilities::close_native_file;
 using utilities::descriptor_t;
-using utilities::largest_receive_buffer;
 using utilities::monotonic_ns;
 using utilities::native_file_open_flags_k;
 using utilities::open_files_limit;
 using utilities::open_native_file_finish;
 using utilities::page_size;
 using utilities::socket_close;
+using utilities::socket_largest_receive_buffer;
 using utilities::socket_option;
 using utilities::socket_reset_linger_k;
 using utilities::span;
@@ -310,7 +310,7 @@ struct uring_provided_buffers {
     ucall_status_t reserve(std::size_t capacity, std::size_t page) noexcept {
         std::size_t const pool = std::bit_ceil(std::clamp<std::size_t>(capacity, 2, 32768)) * page;
         buffer_bytes_log2 = static_cast<std::size_t>(
-            std::countr_zero(std::bit_floor(std::clamp(largest_receive_buffer(AF_INET, page), page, pool / 2))));
+            std::countr_zero(std::bit_floor(std::clamp(socket_largest_receive_buffer(AF_INET, page), page, pool / 2))));
         // Untouched pages stay unbacked until a receive lands in them.
         if (st::failed(memory.resize(st::assume_uninitialized, pool)) ||
             st::failed(records.resize(pool >> buffer_bytes_log2)))

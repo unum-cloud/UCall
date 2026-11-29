@@ -138,13 +138,15 @@ struct transport {
     /** Handshake messages, and once a server connection is open, its interim <tt>100 Continue</tt>. */
     vector<byte_t> record {};
 
-    /** The first byte of the send in flight or partly taken; null while no send is pending. */
+    /** The first byte of the send in flight or partly taken, its first vector's for a vectored one;
+     *  null while no send is pending. */
     byte_t* sending {};
 
-    /** Bytes from @c sending that the pending send covers. */
+    /** Bytes the pending send covers, across all its vectors for a vectored one, which are not
+     *  contiguous from @c sending. */
     std::size_t sending_length {};
 
-    /** Of those, the bytes the socket already took. */
+    /** Of those, the bytes the socket already took; a vectored send steps its vectors instead. */
     std::size_t sending_offset {};
 
     /** Bytes of a server's front segment, or of a client's composed requests, that sends took. */
