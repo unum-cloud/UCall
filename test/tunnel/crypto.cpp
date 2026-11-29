@@ -363,9 +363,37 @@ static void hash_kit_matches_serial(char const* name) {
     }
 }
 
+/** Derives public keys through @p kit_type_'s comb and its own ladder from the same scalars, the
+ *  digit edges first: zero bytes give zero digits, 0x88 bytes ±8 ones, 0x77 bytes no carries. */
+template <typename kit_type_>
+static void x25519_comb_matches_ladder(char const* name) {
+    if constexpr (kit_type_::compiled_k) {
+        if (!runs_here(kit_type_::capability_k)) return;
+        x25519_fixed_base_t table;
+        kit_type_::build_base(table);
+        split_mix_generator_t generator {case_stream_key()};
+        for (std::size_t iteration = 0; iteration != scaled_iterations(200); ++iteration) {
+            byte_t scalar[x25519_key_size_k], expected[x25519_key_size_k], produced[x25519_key_size_k];
+            std::uint8_t const edges[] = {0x00, 0x88, 0x77, 0xFF};
+            if (iteration < std::size(edges)) std::memset(scalar, edges[iteration], sizeof(scalar));
+            else
+                for (std::size_t offset = 0; offset != x25519_key_size_k; offset += sizeof(std::uint64_t)) {
+                    std::uint64_t const word = generator();
+                    std::memcpy(scalar + offset, &word, sizeof(word));
+                }
+            x25519_derive_public<kit_type_>(std::span {expected}, std::span {scalar});
+            kit_type_::multiply_base(std::span {produced}, std::span {scalar}, table);
+            expect_true(bytes_equal(produced, expected), "{} comb left its ladder at scalar {}", name, iteration);
+        }
+    }
+}
+
 /** Every SHA-256, AES-256-GCM and hash kit a CPU class may pick, against the serial floor bit for
  *  bit, since each class runs exactly one of them and must agree with a peer running any other. */
 static void test_cipher_kits() {
+    x25519_comb_matches_ladder<serial_x25519_kit_t>("serial");
+    x25519_comb_matches_ladder<haswell_x25519_kit_t>("haswell");
+    x25519_comb_matches_ladder<neon_x25519_kit_t>("neon");
     sha256_kit_matches_serial<neonsha_sha256_kit_t>("neonsha");
     sha256_kit_matches_serial<goldmont_sha256_kit_t>("goldmont");
     sha256_kit_matches_serial<powervsx_sha256_kit_t>("powervsx");

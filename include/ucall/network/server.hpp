@@ -83,6 +83,9 @@ struct server : ucall_server_handle_t {
     template <typename value_type_>
     using atomic_ref = typename network_t::template atomic_ref<value_type_>;
 
+    /** The comb every handshake derives its ephemeral key from, built once at init. */
+    x25519_fixed_base_t fixed_base {};
+
     /** Allocates the server's interfaces, loops, routes, endpoints and their buffers. */
     [[no_unique_address]] allocator_t allocator;
 
@@ -291,6 +294,7 @@ struct server : ucall_server_handle_t {
             return;
         }
         server->config = *requested;
+        crypto_t::x25519_kit_t::build_base(server->fixed_base);
         if (ucall_status_t const resolved = resolve_metrics(*server, *requested); resolved != ucall_status_success_k) {
             publish<atomic_ref>(arguments->outcome, resolved);
             return;
@@ -401,9 +405,11 @@ struct server : ucall_server_handle_t {
             network_interface.send_buffer_bytes = formatting_t::listener_send_buffer(network_interface);
             network_interface.largest_send_buffer_bytes = fu::max_of(network_interface.send_buffer_bytes,
                                                                      largest_send_buffer_bytes());
+            network_interface.fixed_base = &server->fixed_base;
             if (settings.noise_private_key)
                 x25519_derive_public<typename crypto_t::x25519_kit_t>(
-                    network_interface.public_key, std::as_bytes(std::span {*settings.noise_private_key}));
+                    network_interface.public_key, std::as_bytes(std::span {*settings.noise_private_key}),
+                    &server->fixed_base);
         }
         if (st::failed(server->event_loops.resize(event_loops_count))) {
             publish<atomic_ref>(arguments->outcome, ucall_status_out_of_memory_k);

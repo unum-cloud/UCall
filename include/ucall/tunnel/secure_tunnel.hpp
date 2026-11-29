@@ -307,8 +307,9 @@ class secure_tunnel {
      *  Idempotent once the record layer is live, so a driver may call it on every completion
      *  without checking first.
      */
-    [[nodiscard]] secure_tunnel_step_t advance(
-        span<byte_t const> inbound, secure_tunnel_request_t request = secure_tunnel_request_t::proceed_k) noexcept {
+    [[nodiscard]] secure_tunnel_step_t advance(span<byte_t const> inbound,
+                                               secure_tunnel_request_t request = secure_tunnel_request_t::proceed_k,
+                                               x25519_fixed_base_t const* fixed_base = nullptr) noexcept {
 
         secure_tunnel_step_t step;
         step.state = state_;
@@ -348,7 +349,7 @@ class secure_tunnel {
                     state_ = secure_tunnel_state_t::receiving_k;
                     continue;
                 }
-                if (secure_tunnel_fault_t const reason = crypto_t::write_handshake_message(noise);
+                if (secure_tunnel_fault_t const reason = crypto_t::write_handshake_message(noise, fixed_base);
                     reason != secure_tunnel_fault_t::none_k)
                     return fail(reason);
                 if (noise.handshake_complete()) {
@@ -391,7 +392,7 @@ class secure_tunnel {
 
                 // The peer's message obliged a reply, so it goes out in this same call rather than
                 // making the caller come back and ask.
-                if (secure_tunnel_fault_t const reason = crypto_t::write_handshake_message(noise);
+                if (secure_tunnel_fault_t const reason = crypto_t::write_handshake_message(noise, fixed_base);
                     reason != secure_tunnel_fault_t::none_k)
                     return fail(reason);
                 if (noise.handshake_complete()) {

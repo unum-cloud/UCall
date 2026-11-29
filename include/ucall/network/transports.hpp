@@ -9,6 +9,7 @@
 #include "ucall/io/types.hpp"      // `io_completion_t`, `io_operation_t`, `io_request_t`, `io_vectors`
 #include "ucall/network/types.hpp" // `transport_stage_t`, `linger_bytes_k`, `operation_state_t`
 #include "ucall/tunnel/types.hpp" // `secure_tunnel_config_t`, `secure_tunnel_fault_t`, `secure_tunnel_headroom_k`, `secure_tunnel_mode_t`
+#include "ucall/tunnel/curve25519.hpp" // `x25519_fixed_base_t`
 #include "ucall/utilities/sockets.hpp" // `page_size`
 #include "ucall/utilities/types.hpp"   // `text_view`, `byte_t`, `descriptor_t`, `span`
 
@@ -29,6 +30,7 @@ using tunnel::secure_tunnel_overhead_k;
 using tunnel::secure_tunnel_record_t;
 using tunnel::secure_tunnel_request_t;
 using tunnel::secure_tunnel_state_t;
+using tunnel::x25519_fixed_base_t;
 using utilities::byte_t;
 using utilities::descriptor_t;
 using utilities::io_vector_t;
@@ -247,7 +249,8 @@ struct transport {
 
     /** The next queue request of every stage but open,
      *  which @c serve_open and @c call_open step. */
-    io_request_t* advance(ucall_peer_authorizer_t authorizer, void* authorizer_context) noexcept {
+    io_request_t* advance(ucall_peer_authorizer_t authorizer, void* authorizer_context,
+                          x25519_fixed_base_t const* fixed_base) noexcept {
         for (;;) {
             if (stage == transport_stage_t::closing_k) {
                 if (in_flight()) return nullptr;
@@ -271,7 +274,8 @@ struct transport {
             secure_tunnel_request_t const tunnel_request = stage == transport_stage_t::lingering_k
                                                                ? secure_tunnel_request_t::close_k
                                                                : secure_tunnel_request_t::proceed_k;
-            auto step = tunnel.advance({encrypted.data(), encrypted.data() + encrypted.size()}, tunnel_request);
+            auto step = tunnel.advance({encrypted.data(), encrypted.data() + encrypted.size()}, tunnel_request,
+                                       fixed_base);
             drop_front(encrypted, step.consumed);
             if (step.state == secure_tunnel_state_t::broken_k ||
                 (step.state == secure_tunnel_state_t::closed_k &&
@@ -378,7 +382,7 @@ struct transport {
         aim_receive();
         aim_known(known_bytes, arrived_bytes);
         // A closing transport is past its handshake, so it asks no authorizer.
-        if (stage == transport_stage_t::closing_k) return advance(nullptr, nullptr);
+        if (stage == transport_stage_t::closing_k) return advance(nullptr, nullptr, nullptr);
         return emit(receive_request, io_operation_t::receive_k, {reinterpret_cast<byte_t*>(&receive_vector), 1});
     }
 

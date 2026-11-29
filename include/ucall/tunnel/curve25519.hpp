@@ -24,9 +24,10 @@
  *  Three kits, selected by CPU class like every other. @c serial_x25519_kit_t is four saturated
  *  limbs over 32×32 partial products and runs wherever this file compiles;
  *  @c haswell_x25519_kit_t is the same field over @c MULX, @c ADC and @c SBB chains, and
- *  @c neon_x25519_kit_t is the same field again over @c UMULH and @c ADCS chains, or five
- *  radix-51 limbs under GCC, which leaves those carries unfused. Each builds apart from the class
- *  units, so their throughput flags never reach a constant-time kernel.
+ *  @c neon_x25519_kit_t is the same field again over @c UMULH and @c ADCS chains, its add,
+ *  subtract, multiply and square in assembly, or five radix-51 limbs under MSVC, which parses no
+ *  GNU assembly. Each builds apart from the class units, so their throughput flags never reach a
+ *  constant-time kernel.
  *
  *  @section Cost
  *
@@ -83,6 +84,59 @@ static constexpr std::size_t x25519_key_size_k = 32;
     span<byte_t const, x25519_key_size_k> point) noexcept;
 
 /**
+ *  @brief The fixed-base comb a server or client builds once: row r holds j × 256^r × B for
+ *      j = 1..8, each as canonical (y + x, y - x, 2dxy) on the Edwards twin of Curve25519.
+ *
+ *  Signed 4-bit digits reach ±8, two digits share a row, and a row is one byte of scalar, so the
+ *  table is 32 × 8 × 3 × 32 bytes, 24 KiB, whatever limbs a kit's field uses.
+ */
+struct x25519_fixed_base_t {
+    static constexpr std::size_t rows_k = x25519_key_size_k;
+    static constexpr std::size_t multiples_k = 8;
+    static constexpr std::size_t coordinates_k = 3;
+    std::uint8_t entries[rows_k][multiples_k][coordinates_k][x25519_key_size_k];
+};
+
+/** Fills @p table for the serial kit's field. */
+void x25519_fixed_base_build_serial(x25519_fixed_base_t& table) noexcept;
+
+/** Fills @p table for the Haswell kit's field. */
+void x25519_fixed_base_build_haswell(x25519_fixed_base_t& table) noexcept;
+
+/** Fills @p table for the NEON kit's field. */
+void x25519_fixed_base_build_neon(x25519_fixed_base_t& table) noexcept;
+
+/**
+ *  @brief Computes the public key @p out of the clamped @p scalar from @p table, in the serial
+ *      kit, equal to what @c x25519_multiply_serial gives against the base point u = 9.
+ *  @warning Must execute in time independent of @p scalar: every row is scanned whole.
+ */
+void x25519_multiply_base_serial(                 //
+    span<byte_t, x25519_key_size_k> out,          //
+    span<byte_t const, x25519_key_size_k> scalar, //
+    x25519_fixed_base_t const& table) noexcept;
+
+/** The @c x25519_multiply_base_serial contract in the Haswell kit. */
+void x25519_multiply_base_haswell(                //
+    span<byte_t, x25519_key_size_k> out,          //
+    span<byte_t const, x25519_key_size_k> scalar, //
+    x25519_fixed_base_t const& table) noexcept;
+
+/** The @c x25519_multiply_base_serial contract in the NEON kit. */
+void x25519_multiply_base_neon(                   //
+    span<byte_t, x25519_key_size_k> out,          //
+    span<byte_t const, x25519_key_size_k> scalar, //
+    x25519_fixed_base_t const& table) noexcept;
+
+/** A kit that derives public keys from a fixed-base table it builds. */
+template <typename x25519_kit_type_>
+concept a_fixed_base_x25519_kit = requires(span<byte_t, x25519_key_size_k> out,
+                                           span<byte_t const, x25519_key_size_k> scalar, x25519_fixed_base_t& table) {
+    x25519_kit_type_::build_base(table);
+    x25519_kit_type_::multiply_base(out, scalar, table);
+};
+
+/**
  *  @brief Derives the public key matching @p scalar, multiplying by the standard base point.
  *  @param[out] out The 32-byte public key.
  *  @param[in] scalar The 32-byte secret scalar.
@@ -94,6 +148,17 @@ inline static void x25519_derive_public( //
     static constexpr byte_t base_point_k[x25519_key_size_k] = {byte_t {9}};
     // The standard base point has prime order, so a clamped scalar never maps it to zero.
     [[maybe_unused]] bool const nonzero = x25519_kit_type_::multiply(out, scalar, std::span {base_point_k});
+}
+
+/** The same key from the owner's @p fixed_base table when it has one, else through the ladder. */
+template <typename x25519_kit_type_>
+inline static void x25519_derive_public(          //
+    span<byte_t, x25519_key_size_k> out,          //
+    span<byte_t const, x25519_key_size_k> scalar, //
+    x25519_fixed_base_t const* fixed_base) noexcept {
+    if constexpr (a_fixed_base_x25519_kit<x25519_kit_type_>)
+        if (fixed_base) return x25519_kit_type_::multiply_base(out, scalar, *fixed_base);
+    x25519_derive_public<x25519_kit_type_>(out, scalar);
 }
 
 } // namespace unum::ucall::tunnel

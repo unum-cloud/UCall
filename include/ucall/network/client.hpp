@@ -462,6 +462,9 @@ struct client : ucall_client_handle_t {
     /** A copy of the configured Noise private key, which @c config points at; else zeroed. */
     ucall_noise_key_t private_key {};
 
+    /** The comb every handshake derives its ephemeral key from, built once at init. */
+    x25519_fixed_base_t fixed_base {};
+
     /** Every connection, @c max_concurrent_connections of them, allocated at init. */
     vector<owner<client_connection_t>> connections {};
 
@@ -753,8 +756,8 @@ struct client : ucall_client_handle_t {
             std::memcpy(origin->private_key, private_key, sizeof(private_key));
             std::memcpy(origin->peer_key, peer_key, sizeof(peer_key));
             if (options.security != ucall_security_none_k)
-                x25519_derive_public<typename crypto_t::x25519_kit_t>(origin->public_key,
-                                                                      std::as_bytes(std::span {private_key}));
+                x25519_derive_public<typename crypto_t::x25519_kit_t>(
+                    origin->public_key, std::as_bytes(std::span {private_key}), &client.fixed_base);
             [[maybe_unused]] st::status_t const indexed = client.origin_index.insert(exchange.authority_hash, index,
                                                                                      st::assume_unique);
             found = origin;
@@ -1456,7 +1459,8 @@ struct client : ucall_client_handle_t {
         else transport.parsed = consumed;
         transport.aim_receive();
         if (transport.stage != transport_stage_t::open_k)
-            return transport.advance(client.config.peer_authorizer, client.config.peer_authorizer_context);
+            return transport.advance(client.config.peer_authorizer, client.config.peer_authorizer_context,
+                                     &client.fixed_base);
         // A streamed body ends itself, and what follows a peer's close in it is its own.
         if (!connection.streaming && (transport.peer_stream == peer_stream_t::closed_k ||
                                       (!connection.oldest_exchange && input.size() != transport.parsed)))
@@ -1467,13 +1471,15 @@ struct client : ucall_client_handle_t {
                 accepts_another_exchange(client, connection)) {
                 compose_requests(client, connection);
                 if (transport.stage != transport_stage_t::open_k)
-                    return transport.advance(client.config.peer_authorizer, client.config.peer_authorizer_context);
+                    return transport.advance(client.config.peer_authorizer, client.config.peer_authorizer_context,
+                                             &client.fixed_base);
             }
             if (transport.transmitting == transmit_state_t::sending_k &&
                 transport.transmit_operation == operation_state_t::idle_k) {
                 if (auto* next = transport.transmit_from(connection.requests)) return next;
                 // Sealing failed the connection.
-                return transport.advance(client.config.peer_authorizer, client.config.peer_authorizer_context);
+                return transport.advance(client.config.peer_authorizer, client.config.peer_authorizer_context,
+                                         &client.fixed_base);
             }
             // A streamed body reads on only once its last chunk was pulled.
             if (transport.receive_operation == operation_state_t::idle_k &&
@@ -1482,7 +1488,8 @@ struct client : ucall_client_handle_t {
             return nullptr;
         }
         transport.fail(connection.oldest_exchange ? ucall_status_connection_closed_k : ucall_status_success_k);
-        return transport.advance(client.config.peer_authorizer, client.config.peer_authorizer_context);
+        return transport.advance(client.config.peer_authorizer, client.config.peer_authorizer_context,
+                                 &client.fixed_base);
     }
 
     /** Settles the calls of @p connection's closed connection at @p now, rule C5 of @c call_open:
@@ -1556,7 +1563,8 @@ struct client : ucall_client_handle_t {
             connection.race_deadline && now >= connection.race_deadline)
             start_rival(client, connection);
         for (;;) {
-            auto* next = transport.advance(client.config.peer_authorizer, client.config.peer_authorizer_context);
+            auto* next = transport.advance(client.config.peer_authorizer, client.config.peer_authorizer_context,
+                                           &client.fixed_base);
             if (!next && transport.stage == transport_stage_t::open_k) {
                 if (connection.rival) settle_race(client, connection);
                 next = call_open(client, connection);
@@ -1698,6 +1706,7 @@ struct client : ucall_client_handle_t {
             publish<atomic_ref>(arguments->outcome, ucall_status_out_of_memory_k);
             return;
         }
+        crypto_t::x25519_kit_t::build_base(client->fixed_base);
         client->responses = allocate_unique<response_pool_t>(allocator, allocator).release();
         if (!client->responses) {
             publish<atomic_ref>(arguments->outcome, ucall_status_out_of_memory_k);

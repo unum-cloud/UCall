@@ -78,6 +78,8 @@ struct serial_x25519_kit_t {
     static constexpr sz_capability_t capability_k = sz_cap_serial_k;
     static constexpr bool compiled_k = true;
     static constexpr auto multiply = x25519_multiply_serial;
+    static constexpr auto build_base = x25519_fixed_base_build_serial;
+    static constexpr auto multiply_base = x25519_multiply_base_serial;
 };
 
 #if STRINGZILLA_TARGET_NEONSHA
@@ -212,6 +214,8 @@ struct haswell_x25519_kit_t {
     static constexpr sz_capability_t capability_k = sz_cap_haswell_k;
     static constexpr bool compiled_k = true;
     static constexpr auto multiply = x25519_multiply_haswell;
+    static constexpr auto build_base = x25519_fixed_base_build_haswell;
+    static constexpr auto multiply_base = x25519_multiply_base_haswell;
 };
 #else
 
@@ -224,11 +228,13 @@ struct haswell_x25519_kit_t {
 
 #if STRINGZILLA_TARGET_NEON
 
-/** Saturated X25519 over UMULH and ADCS chains, radix-51 under GCC, scalar despite its rung. */
+/** Saturated X25519 over UMULH and ADCS chains, radix-51 under MSVC, scalar despite its rung. */
 struct neon_x25519_kit_t {
     static constexpr sz_capability_t capability_k = sz_cap_neon_k;
     static constexpr bool compiled_k = true;
     static constexpr auto multiply = x25519_multiply_neon;
+    static constexpr auto build_base = x25519_fixed_base_build_neon;
+    static constexpr auto multiply_base = x25519_multiply_base_neon;
 };
 #else
 
@@ -1019,11 +1025,12 @@ struct secure_tunnel_crypto {
             return secure_tunnel_fault_t::none_k;
         }
 
-        [[nodiscard]] secure_tunnel_fault_t generate_ephemeral() noexcept {
+        /** Draws an ephemeral key, its public half from @p fixed_base when the owner built one. */
+        [[nodiscard]] secure_tunnel_fault_t generate_ephemeral(x25519_fixed_base_t const* fixed_base) noexcept {
             if (secure_tunnel_fault_t const fault = secure_random_bytes(local_ephemeral_private);
                 fault != secure_tunnel_fault_t::none_k)
                 return fault;
-            x25519_derive_public<x25519_kit_t>(local_ephemeral_public, local_ephemeral_private);
+            x25519_derive_public<x25519_kit_t>(local_ephemeral_public, local_ephemeral_private, fixed_base);
             return secure_tunnel_fault_t::none_k;
         }
 
@@ -1121,7 +1128,8 @@ struct secure_tunnel_crypto {
      *  record layer usable on the write path - a caller may put its first record in the same write
      *  as the final handshake message rather than waiting a round trip to discover it could have.
      */
-    [[nodiscard]] static secure_tunnel_fault_t write_handshake_message(secure_tunnel_noise_t& noise) noexcept {
+    [[nodiscard]] static secure_tunnel_fault_t write_handshake_message(secure_tunnel_noise_t& noise,
+                                                                       x25519_fixed_base_t const* fixed_base) noexcept {
         if (noise.handshake_complete()) return secure_tunnel_fault_t::misconfigured_k;
 
         byte_t* const body = noise.outbound + prefix_size_k;
@@ -1132,7 +1140,7 @@ struct secure_tunnel_crypto {
             if (token == secure_tunnel_token_t::end_k) break;
             switch (token) {
             case secure_tunnel_token_t::ephemeral_k: {
-                if (secure_tunnel_fault_t const fault = noise.generate_ephemeral();
+                if (secure_tunnel_fault_t const fault = noise.generate_ephemeral(fixed_base);
                     fault != secure_tunnel_fault_t::none_k)
                     return fault;
                 if (written + secure_tunnel_key_size_k > capacity) return secure_tunnel_fault_t::misconfigured_k;

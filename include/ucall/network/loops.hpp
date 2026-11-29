@@ -11,6 +11,7 @@
 #include "ucall/io/types.hpp"          // `io_completion_t`, `io_operation_t`, `io_request_t`, `range_pinning_t`
 #include "ucall/network/exchanges.hpp" // `replied_k`
 #include "ucall/network/types.hpp" // `operation_state_t`, `file_window_records_k`, `file_record_stride_k`, `page_bytes_k`
+#include "ucall/tunnel/curve25519.hpp" // `x25519_fixed_base_t`
 #include "ucall/utilities/sockets.hpp" // `close_native_file`, `socket_close`
 #include "ucall/utilities/types.hpp"   // `allocator_delete`, `is_current_thread`, `polling_thread_t`, `byte_t`
 
@@ -23,6 +24,7 @@ using io::io_request_t;
 using io::pollable_wakeup_t;
 using io::range_pinning_t;
 using io::registered_memory_t;
+using tunnel::x25519_fixed_base_t;
 using utilities::allocator_delete;
 using utilities::byte_t;
 using utilities::close_native_file;
@@ -68,6 +70,9 @@ struct network_interface {
 
     /** Derived from @c private_key at initialization; zero when no private key was given. */
     byte_t public_key[32] {};
+
+    /** The owning server's comb, which handshakes on this interface derive ephemeral keys from. */
+    x25519_fixed_base_t const* fixed_base {};
 
     /** A copy of the caller's Noise private key, which @c config points at; else zero. */
     ucall_noise_key_t private_key {};

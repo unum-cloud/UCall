@@ -2,12 +2,13 @@
  *  @file src/crypto_x25519.hpp
  *  @author Ash Vardanian
  *  @date August 4, 2026
- *  @brief Saturated Curve25519 field arithmetic and the RFC 7748 §5 ladder, over a kit's words.
+ *  @brief Saturated Curve25519 field arithmetic, the RFC 7748 §5 ladder and the fixed-base comb,
+ *      over a kit's words.
  *
  *  Each X25519 kit is one translation unit that includes this header and names its words, a struct
  *  of @c fiat_mulx_u64, @c fiat_addcarryx_u64 and @c fiat_subborrowx_u64, which the kernels call.
- *  The words are local to the kit's function, which gives every template here internal linkage, so
- *  no unit's flags can reach another's copy.
+ *  Each unit names its words apart from every other unit's, so no template here is instantiated
+ *  over one unit's words in another, and no unit's flags can reach another's copy.
  *
  *  @section x25519_provenance Provenance
  *
@@ -45,6 +46,7 @@
 
 namespace unum::ucall {
 
+using tunnel::x25519_fixed_base_t;
 using tunnel::x25519_key_size_k;
 using util::byte_t;
 using util::span;
@@ -147,12 +149,25 @@ struct serial_words {
 
 #pragma region Saturated Field Arithmetic
 
+/** Words that add, subtract, multiply and square whole saturated elements, carrying in flags. */
+template <typename words_type_>
+concept a_field_arithmetic_words = requires(std::uint64_t out[4], std::uint64_t const element[4]) {
+    words_type_::field_add(out, element, element);
+    words_type_::field_subtract(out, element, element);
+    words_type_::field_multiply(out, element, element);
+    words_type_::field_square(out, element);
+};
+
 /**
  *  @brief The saturated field backend: four full 64-bit limbs, little-endian, carry-chained.
  *
  *  The words are the only thing that separates the saturated kits, so they are the only thing
  *  parameterised: @c serial_words keeps the kernels free of any widening operation at all, and
  *  @c haswell_words_t spells them in @c MULX and @c ADC.
+ *
+ *  Words may also supply whole add, subtract, multiply and square kernels, as the Arm kit's
+ *  assembly does. Fiat's proof does not cover those, so <tt>test/tunnel/crypto.cpp</tt> holds them
+ *  to the serial kit.
  *
  *  @c fe4 is fiat's name for this shape - a field element in four limbs. Values stay unreduced
  *  anywhere below 2^256 between operations; @c fe4_canon produces the canonical representative
@@ -448,22 +463,26 @@ struct field_saturated {
     [[gnu::always_inline]] static element_t one() noexcept { return {{1, 0, 0, 0}}; }
 
     [[gnu::always_inline]] static void add(element_t& out, element_t const& first, element_t const& second) noexcept {
-        fe4_add(out.limb, first.limb, second.limb);
+        if constexpr (a_field_arithmetic_words<words_>) words_::field_add(out.limb, first.limb, second.limb);
+        else fe4_add(out.limb, first.limb, second.limb);
     }
 
     [[gnu::always_inline]] static void subtract(element_t& out, element_t const& first,
                                                 element_t const& second) noexcept {
-        fe4_sub(out.limb, first.limb, second.limb);
+        if constexpr (a_field_arithmetic_words<words_>) words_::field_subtract(out.limb, first.limb, second.limb);
+        else fe4_sub(out.limb, first.limb, second.limb);
     }
 
-    /** May alias @p out with either input - fiat kernels read everything before writing. */
+    /** May alias @p out with either input - both paths read everything before writing. */
     [[gnu::always_inline]] static void multiply(element_t& out, element_t const& first,
                                                 element_t const& second) noexcept {
-        fiat_25519_solinas_mul(out.limb, first.limb, second.limb);
+        if constexpr (a_field_arithmetic_words<words_>) words_::field_multiply(out.limb, first.limb, second.limb);
+        else fiat_25519_solinas_mul(out.limb, first.limb, second.limb);
     }
 
     [[gnu::always_inline]] static void square(element_t& out, element_t const& value) noexcept {
-        fiat_25519_solinas_square(out.limb, value.limb);
+        if constexpr (a_field_arithmetic_words<words_>) words_::field_square(out.limb, value.limb);
+        else fiat_25519_solinas_square(out.limb, value.limb);
     }
 
     [[gnu::always_inline]] static void multiply_121666(element_t& out, element_t const& value) noexcept {
@@ -652,5 +671,213 @@ template <typename field_type_>
 }
 
 #pragma endregion RFC 7748 Ladder
+
+#pragma region Fixed Base Comb
+
+/** 2d of the Edwards twin -x² + y² = 1 + dx²y², d = -121665/121666, little-endian and canonical. */
+static constexpr std::uint8_t edwards_d2_k[x25519_key_size_k] = {
+    0x59, 0xf1, 0xb2, 0x26, 0x94, 0x9b, 0xd6, 0xeb, 0x56, 0xb1, 0x83, 0x82, 0x9a, 0x14, 0xe0, 0x00,
+    0x30, 0xd1, 0xf3, 0xee, 0xf2, 0x80, 0x8e, 0x19, 0xe7, 0xfc, 0xdf, 0x56, 0xdc, 0xd9, 0x06, 0x24};
+
+/** The x of B, the Edwards twin of the u = 9 base point, per RFC 8032 §5.1. */
+static constexpr std::uint8_t edwards_base_x_k[x25519_key_size_k] = {
+    0x1a, 0xd5, 0x25, 0x8f, 0x60, 0x2d, 0x56, 0xc9, 0xb2, 0xa7, 0x25, 0x95, 0x60, 0xc7, 0x2c, 0x69,
+    0x5c, 0xdc, 0xd6, 0xfd, 0x31, 0xe2, 0xa4, 0xc0, 0xfe, 0x53, 0x6e, 0xcd, 0xd3, 0x36, 0x69, 0x21};
+
+/** The y of B, which is 4/5. */
+static constexpr std::uint8_t edwards_base_y_k[x25519_key_size_k] = {
+    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66};
+
+/** A point in extended coordinates: x = X/Z, y = Y/Z, xy = T/Z. */
+template <typename field_type_>
+struct edwards_point {
+    typename field_type_::element_t x, y, z, t;
+};
+
+/** A table entry in the field: y + x, y - x and 2dxy of an affine point. */
+template <typename field_type_>
+struct edwards_niels {
+    typename field_type_::element_t sum, difference, product;
+};
+
+/** @p out = 2 × @p value, the doubling of Hisil, Wong, Carter and Dawson for a = -1. */
+template <typename field_type_>
+inline static void edwards_double(edwards_point<field_type_>& out, edwards_point<field_type_> const& value) noexcept {
+    typename field_type_::element_t xx, yy, zz2, summed, summed_squared, x, y, z, t;
+    field_type_::square(xx, value.x);
+    field_type_::square(yy, value.y);
+    field_type_::square(zz2, value.z);
+    field_type_::add(zz2, zz2, zz2);
+    field_type_::add(summed, value.x, value.y);
+    field_type_::square(summed_squared, summed);
+    field_type_::add(y, yy, xx);
+    field_type_::subtract(z, yy, xx);
+    field_type_::subtract(x, summed_squared, y);
+    field_type_::subtract(t, zz2, z);
+    field_type_::multiply(out.x, x, t);
+    field_type_::multiply(out.y, y, z);
+    field_type_::multiply(out.z, z, t);
+    field_type_::multiply(out.t, x, y);
+}
+
+/** @p out = @p first + @p second, the unified addition for a = -1 with k = 2d. */
+template <typename field_type_>
+inline static void edwards_add(edwards_point<field_type_>& out, edwards_point<field_type_> const& first,
+                               edwards_point<field_type_> const& second,
+                               typename field_type_::element_t const& d2) noexcept {
+    typename field_type_::element_t a, b, c, d, left, right, e, f, g, h;
+    field_type_::subtract(left, first.y, first.x);
+    field_type_::subtract(right, second.y, second.x);
+    field_type_::multiply(a, left, right);
+    field_type_::add(left, first.y, first.x);
+    field_type_::add(right, second.y, second.x);
+    field_type_::multiply(b, left, right);
+    field_type_::multiply(c, first.t, second.t);
+    field_type_::multiply(c, c, d2);
+    field_type_::multiply(d, first.z, second.z);
+    field_type_::add(d, d, d);
+    field_type_::subtract(e, b, a);
+    field_type_::subtract(f, d, c);
+    field_type_::add(g, d, c);
+    field_type_::add(h, b, a);
+    field_type_::multiply(out.x, e, f);
+    field_type_::multiply(out.y, g, h);
+    field_type_::multiply(out.z, f, g);
+    field_type_::multiply(out.t, e, h);
+}
+
+/** @p out = @p first + @p second for an affine table entry, which saves one multiply and the 2d. */
+template <typename field_type_>
+inline static void edwards_add_niels(edwards_point<field_type_>& out, edwards_point<field_type_> const& first,
+                                     edwards_niels<field_type_> const& second) noexcept {
+    typename field_type_::element_t a, b, c, d, e, f, g, h;
+    field_type_::subtract(a, first.y, first.x);
+    field_type_::multiply(a, a, second.difference);
+    field_type_::add(b, first.y, first.x);
+    field_type_::multiply(b, b, second.sum);
+    field_type_::multiply(c, first.t, second.product);
+    field_type_::add(d, first.z, first.z);
+    field_type_::subtract(e, b, a);
+    field_type_::subtract(f, d, c);
+    field_type_::add(g, d, c);
+    field_type_::add(h, b, a);
+    field_type_::multiply(out.x, e, f);
+    field_type_::multiply(out.y, g, h);
+    field_type_::multiply(out.z, f, g);
+    field_type_::multiply(out.t, e, h);
+}
+
+/** Fills @p table: each row's base is the last one's times 256, by eight doublings. */
+template <typename field_type_>
+inline static void fixed_base_build(x25519_fixed_base_t& table) noexcept {
+    using element_t = typename field_type_::element_t;
+    element_t d2;
+    field_type_::from_bytes(d2, edwards_d2_k);
+    edwards_point<field_type_> row_base;
+    field_type_::from_bytes(row_base.x, edwards_base_x_k);
+    field_type_::from_bytes(row_base.y, edwards_base_y_k);
+    row_base.z = field_type_::one();
+    field_type_::multiply(row_base.t, row_base.x, row_base.y);
+
+    for (std::size_t row = 0; row != x25519_fixed_base_t::rows_k; ++row) {
+        edwards_point<field_type_> multiple = row_base;
+        for (std::size_t index = 0; index != x25519_fixed_base_t::multiples_k; ++index) {
+            if (index) edwards_add<field_type_>(multiple, multiple, row_base, d2);
+            element_t inverted, x, y, coordinate;
+            field_invert<field_type_>(inverted, multiple.z);
+            field_type_::multiply(x, multiple.x, inverted);
+            field_type_::multiply(y, multiple.y, inverted);
+            auto& entry = table.entries[row][index];
+            field_type_::add(coordinate, y, x);
+            field_type_::to_bytes(entry[0], coordinate);
+            field_type_::subtract(coordinate, y, x);
+            field_type_::to_bytes(entry[1], coordinate);
+            field_type_::multiply(coordinate, x, y);
+            field_type_::multiply(coordinate, coordinate, d2);
+            field_type_::to_bytes(entry[2], coordinate);
+        }
+        for (std::size_t doubling = 0; doubling != 8; ++doubling) edwards_double<field_type_>(row_base, row_base);
+    }
+}
+
+/** Loads the magnitude of @p digit times the row's base from @p row, scanning all of it, then
+ *  negates it for a negative digit. */
+template <typename field_type_>
+inline static void fixed_base_select(edwards_niels<field_type_>& out, std::uint8_t const (&row)[8][3][32],
+                                     std::int8_t digit) noexcept {
+    std::uint8_t const negative = static_cast<std::uint8_t>(static_cast<std::uint8_t>(digit) >> 7);
+    std::uint8_t const magnitude = static_cast<std::uint8_t>(digit -
+                                                             ((-static_cast<std::int8_t>(negative) & digit) << 1));
+    // Digit zero selects nothing and leaves the identity, (1, 1, 0).
+    std::uint8_t chosen[3][x25519_key_size_k] {{1}, {1}, {0}};
+    for (std::size_t index = 0; index != x25519_fixed_base_t::multiples_k; ++index) {
+        std::uint64_t const matched = value_barrier(((magnitude ^ (index + 1)) - 1) >> 63);
+        std::uint8_t const mask = static_cast<std::uint8_t>(0 - matched);
+        for (std::size_t coordinate = 0; coordinate != 3; ++coordinate)
+            for (std::size_t offset = 0; offset != x25519_key_size_k; ++offset)
+                chosen[coordinate][offset] ^= mask & (chosen[coordinate][offset] ^ row[index][coordinate][offset]);
+    }
+    field_type_::from_bytes(out.sum, chosen[0]);
+    field_type_::from_bytes(out.difference, chosen[1]);
+    field_type_::from_bytes(out.product, chosen[2]);
+    // -(x, y) is (-x, y): the sum and difference trade places and 2dxy flips its sign.
+    typename field_type_::element_t negated;
+    field_type_::subtract(negated, field_type_::zero(), out.product);
+    field_type_::conditional_swap(out.sum, out.difference, negative);
+    field_type_::conditional_swap(out.product, negated, negative);
+    wipe(chosen);
+}
+
+/** The public key of @p scalar from @p table: odd digits, four doublings, even digits, then u. */
+template <typename field_type_>
+inline static void fixed_base_multiply(span<byte_t, x25519_key_size_k> out,
+                                       span<byte_t const, x25519_key_size_k> scalar,
+                                       x25519_fixed_base_t const& table) noexcept {
+    std::uint8_t clamped[x25519_key_size_k];
+    std::memcpy(clamped, scalar.data(), x25519_key_size_k);
+    clamped[0] &= 248;
+    clamped[31] &= 127;
+    clamped[31] |= 64;
+
+    // Signed radix 16, each digit in [-8, 8); the clamp keeps the top one at most 8.
+    std::int8_t digits[2 * x25519_key_size_k];
+    for (std::size_t index = 0; index != x25519_key_size_k; ++index)
+        digits[2 * index] = static_cast<std::int8_t>(clamped[index] & 15),
+                   digits[2 * index + 1] = static_cast<std::int8_t>(clamped[index] >> 4);
+    std::int8_t carry = 0;
+    for (std::size_t index = 0; index + 1 != 2 * x25519_key_size_k; ++index) {
+        digits[index] = static_cast<std::int8_t>(digits[index] + carry);
+        carry = static_cast<std::int8_t>((digits[index] + 8) >> 4);
+        digits[index] = static_cast<std::int8_t>(digits[index] - carry * 16);
+    }
+    digits[2 * x25519_key_size_k - 1] = static_cast<std::int8_t>(digits[2 * x25519_key_size_k - 1] + carry);
+
+    edwards_point<field_type_> sum {field_type_::zero(), field_type_::one(), field_type_::one(), field_type_::zero()};
+    edwards_niels<field_type_> selected;
+    for (std::size_t index = 1; index < 2 * x25519_key_size_k; index += 2) {
+        fixed_base_select<field_type_>(selected, table.entries[index / 2], digits[index]);
+        edwards_add_niels<field_type_>(sum, sum, selected);
+    }
+    for (std::size_t doubling = 0; doubling != 4; ++doubling) edwards_double<field_type_>(sum, sum);
+    for (std::size_t index = 0; index < 2 * x25519_key_size_k; index += 2) {
+        fixed_base_select<field_type_>(selected, table.entries[index / 2], digits[index]);
+        edwards_add_niels<field_type_>(sum, sum, selected);
+    }
+
+    // The Montgomery u of the Edwards y is (1 + y) / (1 - y), so (Z + Y) / (Z - Y).
+    typename field_type_::element_t numerator, denominator, inverted, u;
+    field_type_::add(numerator, sum.z, sum.y);
+    field_type_::subtract(denominator, sum.z, sum.y);
+    field_invert<field_type_>(inverted, denominator);
+    field_type_::multiply(u, numerator, inverted);
+    field_type_::to_bytes(reinterpret_cast<std::uint8_t*>(out.data()), u);
+    wipe(clamped);
+    wipe(digits);
+    wipe(sum);
+    wipe(selected);
+}
+
+#pragma endregion Fixed Base Comb
 
 } // namespace unum::ucall

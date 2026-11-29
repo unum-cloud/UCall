@@ -249,7 +249,8 @@ struct server_connection {
     io_request_t* advance() noexcept {
         if (file_request_in_flight()) return nullptr;
         io_request_t* next_request = transport.advance(network_interface->config->peer_authorizer,
-                                                       network_interface->config->peer_authorizer_context);
+                                                       network_interface->config->peer_authorizer_context,
+                                                       network_interface->fixed_base);
         // A close sends what the kernel still holds, unless it resets, which purges it.
         if (!next_request || next_request->operation != io_operation_t::close_k || !outstanding_releases() ||
             transport.close_mode != close_mode_t::orderly_k)
