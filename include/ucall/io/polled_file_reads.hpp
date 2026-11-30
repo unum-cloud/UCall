@@ -17,11 +17,13 @@
 #include <cstddef> // `std::size_t`
 #include <cstdint> // `std::uint64_t`
 
-#include <aio.h>    // `aiocb`, `aio_read`, `lio_listio`, `aio_error`, `aio_return`, `aio_suspend`
-#include <limits.h> // `AIO_LISTIO_MAX`, `IOV_MAX`
-
 #include "ucall/utilities/sockets.hpp" // `io_vector_t`, `read_native_file_vectors`, `native_file_t`
 #include "ucall/utilities/types.hpp"   // `st::vector`, `span`, `descriptor_t`
+
+#if UCALL_OS_POSIX_
+
+#include <aio.h>    // `aiocb`, `aio_read`, `lio_listio`, `aio_error`, `aio_return`, `aio_suspend`
+#include <limits.h> // `AIO_LISTIO_MAX`, `IOV_MAX`
 
 namespace unum::ucall::io {
 
@@ -30,8 +32,6 @@ using utilities::byte_t;
 using utilities::descriptor_t;
 using utilities::native_file_t;
 using utilities::span;
-
-#if UCALL_OS_POSIX_
 
 /** The longest batch one @c lio_listio takes, where the platform names none. */
 #if defined(AIO_LISTIO_MAX)
@@ -249,6 +249,6 @@ struct polled_file_reads {
     }
 };
 
-#endif // UCALL_OS_POSIX_
-
 } // namespace unum::ucall::io
+
+#endif // UCALL_OS_POSIX_

@@ -34,6 +34,8 @@ void run_posix_queue_cases() {
 #endif
 }
 
+#if UCALL_OS_POSIX_
+
 /** Reads a file through polled AIO as macOS kqueue does: a single read, a vectored read spanning
  *  several batches, a short read at the end, a read with no pool room left reading blocking, a
  *  failing descriptor, and a stop draining what still flies. */
@@ -95,9 +97,15 @@ void test_polled_file_reads() {
     ::close(file);
 }
 
+#endif // UCALL_OS_POSIX_
+
 void run_io_cases() {
     run_posix_queue_cases();
+#if UCALL_OS_POSIX_
     run_test_case("test_polled_file_reads", test_polled_file_reads);
+#else
+    run_test_case("test_polled_file_reads", [] { return case_result_t::skipped("needs POSIX AIO"); });
+#endif
 #if UCALL_WITH_LINUX_EPOLLAIO
     run_linux_epollaio_queue_cases();
 #endif
