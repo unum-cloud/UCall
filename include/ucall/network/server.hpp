@@ -6,7 +6,8 @@
  */
 #pragma once
 
-#include <bit> // `std::bit_ceil`, `std::bit_cast`
+#include <bit>     // `std::bit_ceil`, `std::bit_cast`
+#include <utility> // `std::to_underlying`
 
 #include "ucall/http/multipart.hpp" // `split_multipart`, `header_parameter`, `part_header`
 #include "ucall/http/routes.hpp" // `count_path_segments`, `extract_path_component`, `parse_segment`, `parsed_segment_t`
@@ -555,15 +556,15 @@ struct server : ucall_server_handle_t {
     static void server_stop(ucall_server_t handle) noexcept {
         if (!handle) return;
         auto& server = *static_cast<server_t*>(handle);
-        atomic_ref<std::uint32_t> {server.stage}.fetch_add_if_at_most(
-            1, static_cast<std::uint32_t>(server_stage_t::cutting_k), std::memory_order_release);
+        atomic_ref<std::uint32_t> {server.stage}.fetch_add_if_at_most(1, std::to_underlying(server_stage_t::cutting_k),
+                                                                      std::memory_order_release);
         for (auto& event_loop : server.event_loops) event_loop->notify();
         for (auto* endpoint : server.batch_endpoints) endpoint->wake.notify();
     }
 
     /** Stops at once, cutting the replies in flight, as a failure or a free must. */
     static void server_cut(server_t& server) noexcept {
-        atomic_ref<std::uint32_t> {server.stage}.store(static_cast<std::uint32_t>(server_stage_t::cutting_k),
+        atomic_ref<std::uint32_t> {server.stage}.store(std::to_underlying(server_stage_t::cutting_k),
                                                        std::memory_order_release);
         server_stop(&server);
     }

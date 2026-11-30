@@ -6,7 +6,8 @@
  */
 #pragma once
 
-#include <bit> // `std::countr_zero`
+#include <bit>     // `std::countr_zero`
+#include <utility> // `std::to_underlying`
 
 #include <smashtable/atomic_intrusive_stack.hpp> // `atomic_intrusive_stack`
 
@@ -164,7 +165,7 @@ enum pull_request_t : std::uint32_t { pull_unrequested_k, pull_more_k, pull_wait
 
 /** The bit index of one @p state flag, as the single-bit test-and-set takes it. */
 constexpr unsigned bit_of(exchange_state_t state) noexcept {
-    return static_cast<unsigned>(std::countr_zero(static_cast<std::uint32_t>(state)));
+    return static_cast<unsigned>(std::countr_zero(std::to_underlying(state)));
 }
 
 /** One of an exchange's two zero-copy releases: what the sends naming it hold, and the

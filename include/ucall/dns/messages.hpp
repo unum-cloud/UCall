@@ -13,6 +13,7 @@
 #include <cstring> // `std::memcpy`, `std::memcmp`
 
 #include <string_view> // `std::string_view`
+#include <utility>     // `std::to_underlying`
 
 #include "ucall/dns/types.hpp"
 
@@ -70,7 +71,7 @@ inline std::size_t compose_query(span<byte_t, query_bytes_k> query, std::uint16_
     query[2] = byte_t {0x01}; // RD: the server recurses for the stub.
     write_u16(query.data() + 4, 1);
     std::memcpy(query.data() + 12, name.bytes, name.length);
-    write_u16(query.data() + 12 + name.length, static_cast<std::uint16_t>(type));
+    write_u16(query.data() + 12 + name.length, std::to_underlying(type));
     write_u16(query.data() + 14 + name.length, 1);
     return 16 + name.length;
 }
@@ -129,7 +130,7 @@ struct decoded_answer_t {
         std::size_t const length = read_u16(packet.data() + position + 8);
         position += 10;
         if (position + length > packet.size()) return false;
-        if (type == static_cast<std::uint16_t>(record_type_t::soa_k)) {
+        if (type == std::to_underlying(record_type_t::soa_k)) {
             std::size_t cursor = position;
             if (!decode_name(packet, cursor, ignored, cursor) || !decode_name(packet, cursor, ignored, cursor) ||
                 cursor + 20 != position + length)
@@ -162,8 +163,7 @@ struct decoded_answer_t {
     wire_name_t name {};
     std::size_t position = 0;
     if (!decode_name(packet, 12, name, position) || !name.equals(question) || position + 4 > packet.size() ||
-        read_u16(packet.data() + position) != static_cast<std::uint16_t>(type) ||
-        read_u16(packet.data() + position + 2) != 1)
+        read_u16(packet.data() + position) != std::to_underlying(type) || read_u16(packet.data() + position + 2) != 1)
         return decoded;
     position += 4;
     if (truncated) return decoded.answer = answer_t::truncated_k, decoded;
@@ -188,12 +188,12 @@ struct decoded_answer_t {
         std::size_t const data = position;
         position += length;
         if (record_class != 1 || !owner.equals(target)) continue;
-        if (record_type == static_cast<std::uint16_t>(record_type_t::cname_k)) {
+        if (record_type == std::to_underlying(record_type_t::cname_k)) {
             std::size_t end = 0;
             if (!decode_name(packet, data, target, end) || end != position) return decoded;
             least_ttl = fu::min_of(least_ttl, ttl);
         }
-        else if (record_type == static_cast<std::uint16_t>(type)) {
+        else if (record_type == std::to_underlying(type)) {
             if (length != width) return decoded;
             if ((decoded.addresses_count + 1) * width <= addresses.size())
                 std::memcpy(addresses.data() + decoded.addresses_count++ * width, packet.data() + data, width);

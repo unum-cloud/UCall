@@ -83,7 +83,7 @@ struct server_t {
 
     /** Admits every client key, as Noise XX needs a vetter and the services trust any. */
     struct any_peer_t {
-        bool operator()(ucall_noise_key_t const&) const noexcept { return true; }
+        static bool operator()(ucall_noise_key_t const&) noexcept { return true; }
     } any_peer {};
 
     static bool succeeded(status_t status) {
