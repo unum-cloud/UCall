@@ -48,7 +48,7 @@ set(SMASHTABLE_BUILD_SANITIZERS "${UCALL_BUILD_SANITIZERS}")
 # SmashTable: the route tables, connection pools and intrusive lists, header-only.
 ucall_sibling(
     stringzilla FETCHCONTENT_SOURCE_DIR_STRINGZILLA https://github.com/ashvardanian/StringZilla
-    e0bf6b066bd7f966e6eb302458c4f2d863e77f2b
+    bd9e05ef5d76ccdbdc1522e151533c0e6d501dde
 )
 ucall_sibling(
     forkunion FETCHCONTENT_SOURCE_DIR_FORKUNION https://github.com/ashvardanian/ForkUnion

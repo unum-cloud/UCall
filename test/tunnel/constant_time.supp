@@ -1,23 +1,19 @@
 # The only places a secret may decide control flow: public verdicts, which the protocol then announces anyway.
 
-# Whether X25519 met a small-order peer point, and the fault that verdict routes through the handshake steps.
+# Whether X25519 met a small-order peer point.
 {
    x25519_small_order_verdict
    Memcheck:Cond
    fun:*mix_diffie_hellman*
 }
-{
-   x25519_small_order_verdict_routed
-   Memcheck:Cond
-   fun:*apply_diffie_hellman*
-}
 
-# Whether an AEAD tag verified, from the cipher's verdict up through the transcript that acts on it. Valgrind
-# matches mangled names, hence the length-prefixed fragments.
+# Whether an AEAD tag verified: StringZilla's outlined verdict, and the cipher state acting on it.
+# Valgrind matches mangled names, hence the length-prefixed fragment, and inlined frames by their
+# bare name, hence the two-frame entry that pins `open` inside the tunnel's crypto.
 {
    aead_tag_verdict
    Memcheck:Cond
-   fun:*sz_aes256_gcm_decrypt_*
+   fun:*sz_aes256_gcm_decrypt_finish_*
 }
 {
    aead_tag_verdict_opened
@@ -25,22 +21,8 @@
    fun:*secure_tunnel_cipher_t4open*
 }
 {
-   aead_tag_verdict_hashed
+   aead_tag_verdict_opened_inlined
    Memcheck:Cond
-   fun:*secure_tunnel_transcript_t13open_and_hash*
-}
-
-# Not a verdict but a known leak, kept visible here until StringZilla's serial AES stops indexing its S-box by
-# secret bytes; machines with AES instructions never run it. Delete these two entries when that lands.
-{
-   stringzilla_serial_aes_table_lookups
-   Memcheck:Cond
-   ...
-   fun:*sz_aes256_*serial*
-}
-{
-   stringzilla_serial_aes_table_addresses
-   Memcheck:Value8
-   ...
-   fun:*sz_aes256_*serial*
+   fun:open
+   fun:*secure_tunnel_crypto*
 }

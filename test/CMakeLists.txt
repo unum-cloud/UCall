@@ -74,6 +74,8 @@ find_program(UCALL_VALGRIND_EXECUTABLE valgrind)
 if (NOT CMAKE_CROSSCOMPILING AND UCALL_BUILD_SANITIZERS STREQUAL "off" AND UCALL_VALGRIND_MEMCHECK_FOUND
     AND UCALL_VALGRIND_EXECUTABLE)
     add_executable(ucall_test_constant_time tunnel/constant_time.cpp ${ucall_serial_x25519_sources_})
+    # Inline frames need debug info in every build type, or the suppressions stop matching their functions.
+    target_compile_options(ucall_test_constant_time PRIVATE -g)
     target_include_directories(
         ucall_test_constant_time PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} "${PROJECT_SOURCE_DIR}/src"
                                          "${PROJECT_SOURCE_DIR}/tools"
