@@ -301,6 +301,7 @@ struct scripted_handshake {
 
 /** Seals one payload into @p wire, in place, as a driver would, checking the tunnel takes it. */
 inline bool seal_into(secure_tunnel_t& tunnel, span<byte_t const> payload, wire_t& wire) {
+    wire.length = 0;
     span<byte_t> const window = tunnel.payload_window(wire.whole());
     if (!expect_true(window.size() >= payload.size(), "a {}-byte window cannot hold {} bytes", window.size(),
                      payload.size()))
@@ -322,6 +323,7 @@ inline bool seal_into(secure_tunnel_t& tunnel, span<byte_t const> payload, wire_
 /** The big-endian length a record declares in its prefix. */
 [[nodiscard]] inline std::size_t declared_length(wire_t& wire) noexcept {
     span<byte_t const> const prefix = wire.received();
+    if (prefix.size() < secure_tunnel_headroom_k) return 0;
     return (static_cast<std::size_t>(prefix[0]) << 8) | static_cast<std::size_t>(prefix[1]);
 }
 
