@@ -62,6 +62,7 @@ from ucall.types import (
     DecodePercent,
     Error,
     FromName,
+    KeyExchange,
     NameOf,
     NoiseKey,
     NoiseKeyDerive,
@@ -149,6 +150,10 @@ struct Symbols:
     """`ucall_cpu_class_name`."""
     var cpu_class_from_name: FromName
     """`ucall_cpu_class_from_name`."""
+    var key_exchange_name: NameOf
+    """`ucall_key_exchange_name`."""
+    var key_exchange_from_name: FromName
+    """`ucall_key_exchange_from_name`."""
     var decode_percent: DecodePercent
     """`ucall_decode_percent`."""
     var noise_key_generate: NoiseKeyGenerate
@@ -267,6 +272,8 @@ struct Symbols:
         self.io_backend_from_name = _resolve[FromName](handle, "ucall_io_backend_from_name")
         self.cpu_class_name = _resolve[NameOf](handle, "ucall_cpu_class_name")
         self.cpu_class_from_name = _resolve[FromName](handle, "ucall_cpu_class_from_name")
+        self.key_exchange_name = _resolve[NameOf](handle, "ucall_key_exchange_name")
+        self.key_exchange_from_name = _resolve[FromName](handle, "ucall_key_exchange_from_name")
         self.decode_percent = _resolve[DecodePercent](handle, "ucall_decode_percent")
         self.noise_key_generate = _resolve[NoiseKeyGenerate](handle, "ucall_noise_key_generate")
         self.noise_key_derive = _resolve[NoiseKeyDerive](handle, "ucall_noise_key_derive")
@@ -449,6 +456,23 @@ struct Library(ImplicitlyCopyable):
         if status != c_int(0):
             raise Error(Status.of(status), "ucall_cpu_class_from_name")
         return CPUClass(read[unsafe_offset=0])
+
+    def key_exchange_name(self, key_exchange: KeyExchange) -> String:
+        """The library's spelling of a key exchange, as `X25519_MLKEM768` spells "x25519-mlkem768".
+        Calls `ucall_key_exchange_name`."""
+        return text_at(self.symbols().key_exchange_name(key_exchange.code))
+
+    def key_exchange_from_name(self, name: StringSlice) raises Error -> KeyExchange:
+        """Reads a spelling back. Calls `ucall_key_exchange_from_name`.
+
+        Raises:
+            `Error` with `INVALID_ARGUMENT` on a spelling no key exchange has.
+        """
+        var read = stack_allocation[1, c_int]().unsafe_origin_cast[MutAnyOrigin]()
+        var status = self.symbols().key_exchange_from_name(BytesView.of(name).arguments(), read)
+        if status != c_int(0):
+            raise Error(Status.of(status), "ucall_key_exchange_from_name")
+        return KeyExchange(read[unsafe_offset=0])
 
     def decode_percent(self, encoded: Span[Byte, _], mode: PercentMode) raises Error -> List[Byte]:
         """Decodes the `%XX` escapes of `encoded`, like a query value, and '+' as a space in `QUERY`

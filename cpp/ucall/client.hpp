@@ -89,6 +89,13 @@ struct client_call_options_t {
     /** The server's expected key, needed by Noise IK and KK. */
     ucall_noise_key_t const* noise_peer_key = nullptr;
 
+    /** The secret the server's interface also holds, mixed first into the handshake; refused on
+     *  plaintext. */
+    ucall_noise_key_t const* noise_pre_shared_key = nullptr;
+
+    /** The key exchange of the handshake, which the server must match. */
+    ucall_key_exchange_t key_exchange = ucall_key_exchange_x25519_mlkem768_k;
+
     /** Whether the call completes once the body is buffered, or once the head arrived. */
     ucall_body_delivery_t body_delivery = ucall_body_delivery_buffered_k;
 };
@@ -327,6 +334,8 @@ class client_t {
                         .security = options.security,
                         .noise_private_key = options.noise_private_key,
                         .noise_peer_key = options.noise_peer_key,
+                        .noise_pre_shared_key = options.noise_pre_shared_key,
+                        .key_exchange = options.key_exchange,
                         .body_delivery = options.body_delivery},
             .context = context};
         return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {

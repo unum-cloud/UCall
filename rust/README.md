@@ -351,6 +351,7 @@ let client = Client::new(ClientOptions {
 `derive_noise_public_key` recovers the public half of a stored private key, which peers compare in their authorizers.
 Under Noise XX both sides learn each other's key during the handshake, so both need an authorizer; Noise IK has the client name the server's key in advance through `ClientCallOptions::noise_peer_key`.
 Noise KK has both sides know each other in advance: the interface admits the one key `Interface::noise_peer_key` names, and the call presents `ClientCallOptions::noise_private_key` or the client's own key.
+Both sides may also hold a 32-byte pre-shared key, through `Interface::noise_pre_shared_key` and the call's field of that name, and must match their key exchange, which defaults to the post-quantum `KeyExchange::X25519MLKEM768`.
 An `http+noise://` URL implies Noise XX, and a handler reads the client's authenticated key through `Request::peer`.
 
 ## Errors

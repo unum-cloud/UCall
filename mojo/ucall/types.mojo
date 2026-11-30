@@ -422,6 +422,19 @@ struct Security(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
 
 
 @fieldwise_init
+struct KeyExchange(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
+    """The key exchange of a Noise handshake, which both sides must match, `ucall_key_exchange_t` in C.
+    `Library.key_exchange_name` spells each one."""
+
+    var code: c_int
+    """The raw `ucall_key_exchange_t` value the ABI exchanges."""
+    comptime X25519_MLKEM768 = Self(0)
+    """X25519 and ML-KEM-768 together: recorded traffic stays private unless both break."""
+    comptime X25519 = Self(1)
+    """X25519 alone, for standard Noise peers: recorded traffic falls to a quantum computer."""
+
+
+@fieldwise_init
 struct HTTPStatus(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     """An HTTP status code a server sends and a client receives, `ucall_http_status_t` in C.
 

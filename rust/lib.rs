@@ -52,7 +52,7 @@ pub use server::{
 #[cfg(windows)]
 pub use types::CrtDescriptor;
 pub use types::{
-    Backend, BodyDelivery, BytesView, CPUClass, Deferred, Descriptor, Error, HTTPStatus, Log, LogFormat, LogLevel,
-    NoiseKey, PeerAuthorizer, PercentMode, Result, Security, Status, Verb, decode_percent, derive_noise_public_key,
-    generate_noise_keypair, version,
+    Backend, BodyDelivery, BytesView, CPUClass, Deferred, Descriptor, Error, HTTPStatus, KeyExchange, Log, LogFormat,
+    LogLevel, NoiseKey, PeerAuthorizer, PercentMode, Result, Security, Status, Verb, decode_percent,
+    derive_noise_public_key, generate_noise_keypair, version,
 };

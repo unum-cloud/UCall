@@ -188,6 +188,62 @@ static void test_greeting_round_trip() {
     std::printf("passed greeting round trip\n");
 }
 
+/** A plaintext interface or call carrying a pre-shared key is refused, by either library. */
+static void test_pre_shared_key_refusals() {
+    ucall_noise_key_t const pre_shared_key {0xA5};
+    uc::interface_t const interfaces[] {{.address = "127.0.0.1:0", .noise_pre_shared_key = &pre_shared_key}};
+    auto [server, server_status] = uc::server_t::make(interfaces);
+    check(server_status == uc::status_code_t::invalid_argument_k, "refusing a plaintext interface with a psk");
+    auto [client, client_status] = uc::client_t::make({.max_concurrent_connections = 1});
+    check(client_status, "starting the client");
+    auto [response, response_status] = client.call(
+        {.url = "http://127.0.0.1:1/", .options = {.noise_pre_shared_key = &pre_shared_key}});
+    check(response_status == uc::status_code_t::invalid_argument_k, "refusing a plaintext call with a psk");
+    std::printf("passed pre-shared key refusals\n");
+}
+
+/** A hybrid IK interface with a pre-shared key answers its holders and fails other handshakes. */
+static void test_pre_shared_key_round_trip() {
+    auto [server_keys, server_keys_status] = uc::noise_key_generate();
+    check(server_keys_status, "generating the server keys");
+    auto [client_keys, client_keys_status] = uc::noise_key_generate();
+    check(client_keys_status, "generating the client keys");
+    ucall_noise_key_t const pre_shared_key {0xA5}, other_key {0x5A};
+    uc::interface_t const interfaces[] {{.address = "127.0.0.1:0",
+                                         .security = ucall_security_noise_ik_k,
+                                         .noise_private_key = &server_keys.private_key,
+                                         .noise_pre_shared_key = &pre_shared_key}};
+    auto [server, server_status] = uc::server_t::make(interfaces);
+    check(server_status, "starting the sealed server");
+    echo_service_t service;
+    check(server.get<&echo_service_t::echo_query>("/echo", service), "routing the echo");
+    auto [address, address_status] = server.address(0);
+    check(address_status, "reading the address");
+    std::thread polling([&server] { check(server.take_calls(0), "polling"); });
+    auto [client, client_status] = uc::client_t::make({.max_concurrent_connections = 2});
+    check(client_status, "starting the client");
+    std::array<char, 128> url {};
+    auto call = [&](ucall_noise_key_t const* key, ucall_key_exchange_t key_exchange) {
+        return client.call({.url = url_of(url, address, "/echo?psk"),
+                            .options = {.security = ucall_security_noise_ik_k,
+                                        .noise_private_key = &client_keys.private_key,
+                                        .noise_peer_key = &server_keys.public_key,
+                                        .noise_pre_shared_key = key,
+                                        .key_exchange = key_exchange}});
+    };
+    auto [admitted, admitted_status] = call(&pre_shared_key, ucall_key_exchange_x25519_mlkem768_k);
+    check(admitted_status, "calling with the shared key");
+    check(body_of(admitted) == "psk", "answering the holder of the key");
+    auto [stranger, stranger_status] = call(&other_key, ucall_key_exchange_x25519_mlkem768_k);
+    check(stranger_status.failed(), "failing another key's handshake");
+    auto [classical, classical_status] = call(&pre_shared_key, ucall_key_exchange_x25519_k);
+    check(classical_status.failed(), "failing another key exchange's handshake");
+    check(service.answered == 1, "answering no mismatched call");
+    server.stop();
+    polling.join();
+    std::printf("passed pre-shared key round trip\n");
+}
+
 static detached_t send_build_script(uc::request_t request, test_loop_t& loop, uc::status_t& sent_status) {
     ucall_reply_part_t const parts[] {
         uc::path_part({.directory_index = 0, .relative_path = uc::bytes_view("CMakeLists.txt")})};
@@ -374,11 +430,13 @@ static bool test_routes_and_network() {
 int main(int argc, char** argv) {
     test_names_and_keys();
     test_awaited_late_call();
+    test_pre_shared_key_refusals();
     if (!test_routes_and_network()) {
         std::printf("skipped the round trips, which the stand-in does not serve\n");
         return 0;
     }
     test_greeting_round_trip();
+    test_pre_shared_key_round_trip();
     test_awaited_file_reply(argc > 1 ? argv[1] : "cpp");
     test_local_batch();
     return 0;

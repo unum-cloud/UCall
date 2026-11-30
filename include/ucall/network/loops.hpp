@@ -80,6 +80,12 @@ struct network_interface {
     /** A copy of the caller's expected peer key, which @c config points at; else zero. */
     ucall_noise_key_t peer_key {};
 
+    /** A copy of the caller's pre-shared key, which @c pre_shared_key points at; else zero. */
+    ucall_noise_key_t pre_shared_key_bytes {};
+
+    /** @c pre_shared_key_bytes when the caller gave a key, else null; @c config never shows it. */
+    ucall_noise_key_t const* pre_shared_key {};
+
     /** Opened from @c reply_directories, which path parts resolve beneath. */
     vector<native_file_t> reply_directory_descriptors {};
 

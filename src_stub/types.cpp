@@ -12,16 +12,12 @@
 #include <span> // `std::as_bytes`, `std::as_writable_bytes`
 
 #include "ucall/http/percent.hpp"  // `percent_codec`
-#include "ucall/tunnel/crypto.hpp" // `secure_tunnel_crypto`, `serial_x25519_kit_t`, `x25519_derive_public`
+#include "ucall/tunnel/crypto.hpp" // `system_entropy_kit_t`, `serial_x25519_kit_t`, `x25519_derive_public`
 
 #include "lib.hpp"
 
 using namespace unum::ucall;
 using namespace unum::ucall::stub;
-
-/** The serial kits' tunnel, whose operating-system entropy draws the keys. */
-using serial_crypto_t = tunnel::secure_tunnel_crypto<tunnel::serial_sha256_kit_t, tunnel::serial_aes256_gcm_kit_t,
-                                                     tunnel::serial_x25519_kit_t>;
 
 extern "C" {
 
@@ -53,7 +49,7 @@ void ucall_noise_key_generate(ucall_noise_key_generate_t* arguments) {
         return;
     }
     // Entropy the platform refused is an I/O failure at the ABI, which names no tunnel faults.
-    if (serial_crypto_t::secure_random_bytes(std::as_writable_bytes(std::span {*arguments->private_key})) !=
+    if (tunnel::system_entropy_kit_t::fill(std::as_writable_bytes(std::span {*arguments->private_key})) !=
         tunnel::secure_tunnel_fault_t::none_k) {
         std::memset(*arguments->private_key, 0, sizeof(ucall_noise_key_t));
         publish(arguments->outcome, ucall_status_io_k);

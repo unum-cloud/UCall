@@ -66,6 +66,22 @@ enum class secure_tunnel_mode_t : std::uint8_t {
 }
 
 /**
+ *  @brief Which key exchanges a Noise handshake runs, beside the pattern its mode names.
+ *
+ *  Hybrid is the zero value, so a configuration nobody tuned is safe against an attacker who
+ *  records traffic today and breaks X25519 later. Both sides must agree, and nothing negotiates
+ *  it: an exchange chosen on the wire before keys exist is one a man in the middle could strip.
+ */
+enum class secure_tunnel_exchange_t : std::uint8_t {
+
+    /** X25519 and ML-KEM-768 through Noise HFS, so the session survives a break of either. */
+    x25519_mlkem768_k = 0,
+
+    /** X25519 alone, for standard Noise peers. */
+    x25519_k,
+};
+
+/**
  *  @brief Which half of the handshake this endpoint performs.
  *
  *  An enumeration rather than a flag, because the answer is not permanently two-valued. Noise Pipes
@@ -327,6 +343,9 @@ struct secure_tunnel_config_t {
 
     secure_tunnel_mode_t mode {secure_tunnel_mode_t::plain_k};
 
+    /** Whether ML-KEM-768 joins the ephemeral exchange. Both sides must agree. */
+    secure_tunnel_exchange_t exchange {secure_tunnel_exchange_t::x25519_mlkem768_k};
+
     /** Per connection, unlike the keys, which a whole bind shares. */
     secure_tunnel_role_t role {secure_tunnel_role_t::responder_k};
 
@@ -364,6 +383,15 @@ struct secure_tunnel_config_t {
     span<byte_t const> peer_public {};
 
     /**
+     *  @brief A 32-byte secret both sides hold, or empty for none.
+     *
+     *  Present selects the mode's @c psk0 pattern, which mixes it before the first ephemeral.
+     *  Session keys then stay secret from an attacker who later breaks X25519 for as long as this
+     *  key stays secret, the statics travel under it, and a peer without it fails the first tag.
+     */
+    span<byte_t const> pre_shared_key {};
+
+    /**
      *  @brief Largest payload one record may hold, or zero for @c secure_tunnel_default_payload_k.
      *
      *  Clamped downwards to @c secure_tunnel_payload_ceiling_k, never upwards, so asking for more
@@ -388,9 +416,8 @@ struct secure_tunnel_step_t {
     /**
      *  @brief Bytes to transmit. Non-empty only on @c transmitting_k and a closing @c closed_k.
      *
-     *  A view into the tunnel's own outbound buffer, valid until the next call on this tunnel -
-     *  which is exactly the window in which the caller is already obliged to send it. The lifetime
-     *  rule and the protocol rule are the same sentence.
+     *  The written prefix of the buffer the caller handed to @c advance, so the bytes are already
+     *  where the caller sends from, and the connection holds no second copy of them.
      */
     span<byte_t const> outbound {};
 

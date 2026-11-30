@@ -302,6 +302,7 @@ A `Completed` holds the `context`, the final `status`, a `message` on failure, a
 `request`, `get`, `post`, `put`, `delete` and `patch` submit one call and poll until it finishes, keeping the completions of other calls they retrieve meanwhile for the next `take_completed`, which hands those out first.
 They take `json=` to send a value as JSON with its content type, and raise `ucall.Error` when the exchange fails.
 Every calling method also takes this call's `timeout_microseconds=`, `max_retries=` and `max_redirects=` in place of the client's, and a `noise_private_key=` private key in place of its own.
+An `Interface` and every calling method take a 32-byte `noise_pre_shared_key=`, which both sides must hold, and a `key_exchange=` that defaults to the post-quantum `KeyExchange.X25519_MLKEM768`; an `Interface` never reads its psk back.
 
 A `Client` takes `log=`, `log_level=` and `log_format=` as a server does, reporting dials that fail every address, refused handshakes and refused redirects.
 `max_response_bytes=` caps the response a call buffers, failing the call with `Status.OVERFLOW` past it, and zero takes the largest receive buffer the kernel grants a socket.

@@ -127,7 +127,7 @@ void ucall_client_call(ucall_client_call_t* arguments) {
     ucall_client_call_options_t const& options = arguments->options;
     if (!http_t::valid_view(arguments->url) || !http_t::valid_view(arguments->body) ||
         !http_t::http_verb_name(arguments->verb) || !security_valid(options.security) ||
-        (arguments->headers_count && !arguments->headers)) {
+        !key_exchange_valid(options.key_exchange) || (arguments->headers_count && !arguments->headers)) {
         publish(arguments->outcome, ucall_status_invalid_argument_k);
         return;
     }
@@ -138,6 +138,7 @@ void ucall_client_call(ucall_client_call_t* arguments) {
     if ((options.body_delivery != ucall_body_delivery_buffered_k &&
          options.body_delivery != ucall_body_delivery_streamed_k) ||
         (security != ucall_security_none_k && !options.noise_private_key && !client.config.noise_private_key) ||
+        (security == ucall_security_none_k && options.noise_pre_shared_key) ||
         (security == ucall_security_noise_xx_k && !client.config.peer_authorizer) ||
         ((security == ucall_security_noise_ik_k || security == ucall_security_noise_kk_k) && !options.noise_peer_key) ||
         !url_valid(url, known)) {

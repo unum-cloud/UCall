@@ -69,6 +69,10 @@ struct Completed {
      *  flight and this record keeps alive. */
     ucall_noise_key_t noise_private_key;
 
+    /** The secret this call shares with the server, which the client reads while the call is in
+     *  flight and this record keeps alive. */
+    ucall_noise_key_t noise_pre_shared_key;
+
     /** The neighbors in the client's in-flight list. */
     Completed* previous;
     Completed* next;
@@ -141,6 +145,7 @@ static void Completed_dealloc(Completed* self) {
     Py_CLEAR(self->context);
     Py_CLEAR(self->response);
     memset(self->noise_private_key, 0, sizeof(self->noise_private_key));
+    memset(self->noise_pre_shared_key, 0, sizeof(self->noise_pre_shared_key));
     PyObject_Free(self);
 }
 
@@ -724,6 +729,8 @@ typedef struct call_options_t {
     PyObject* security;
     PyObject* noise_peer_key;
     PyObject* noise_private_key;
+    PyObject* noise_pre_shared_key;
+    PyObject* key_exchange;
     PyObject* timeout;
     PyObject* retries;
     PyObject* redirects;
@@ -736,9 +743,12 @@ typedef struct call_options_t {
  */
 static Completed* client_submit(Client* self, ucall_verb_t verb, PyObject* url, PyObject* body, PyObject* headers,
                                 call_options_t const* options, PyObject* context) {
-    int security = ucall_security_none_k, body_delivery = ucall_body_delivery_buffered_k;
+    int security = ucall_security_none_k, key_exchange = ucall_key_exchange_x25519_mlkem768_k,
+        body_delivery = ucall_body_delivery_buffered_k;
     ucall_client_call_t submission = {0};
     if (ucall_py_enum_from_object(options->security, "security", &ucall_py_security_enum, &security) != 0 ||
+        ucall_py_enum_from_object(options->key_exchange, "key_exchange", &ucall_py_key_exchange_enum, &key_exchange) !=
+            0 ||
         ucall_py_enum_from_object(options->body_delivery, "body_delivery", &ucall_py_body_delivery_enum,
                                   &body_delivery) != 0 ||
         ucall_py_size_from_object(options->timeout, "timeout_microseconds", &submission.options.timeout_microseconds) !=
@@ -755,6 +765,7 @@ static Completed* client_submit(Client* self, ucall_verb_t verb, PyObject* url, 
     submission.client = self->handle;
     submission.verb = verb;
     submission.options.security = (ucall_security_t)security;
+    submission.options.key_exchange = (ucall_key_exchange_t)key_exchange;
     submission.options.body_delivery = (ucall_body_delivery_t)body_delivery;
     if (options->noise_peer_key && options->noise_peer_key != Py_None) {
         if (ucall_py_key_from_object(options->noise_peer_key, "noise_peer_key", call->noise_peer_key) != 0)
@@ -765,6 +776,12 @@ static Completed* client_submit(Client* self, ucall_verb_t verb, PyObject* url, 
         if (ucall_py_key_from_object(options->noise_private_key, "noise_private_key", call->noise_private_key) != 0)
             goto refused;
         submission.options.noise_private_key = (ucall_noise_key_t const*)&call->noise_private_key;
+    }
+    if (options->noise_pre_shared_key && options->noise_pre_shared_key != Py_None) {
+        if (ucall_py_key_from_object(options->noise_pre_shared_key, "noise_pre_shared_key",
+                                     call->noise_pre_shared_key) != 0)
+            goto refused;
+        submission.options.noise_pre_shared_key = (ucall_noise_key_t const*)&call->noise_pre_shared_key;
     }
     call->url = PyUnicode_Check(url) ? PyUnicode_AsUTF8String(url) : Py_NewRef(url);
     if (!call->url || ucall_py_text_from_object(call->url, "url", &submission.url) != 0) goto refused;
@@ -831,7 +848,8 @@ static PyObject* client_take(Client* self, size_t timeout_microseconds, size_t c
 
 static char const doc_Client_submit[] =                                                                   //
     "submit(verb, url, /, body=b\"\", headers=(), *, context=None, security=Security.NONE,\n"             //
-    "    noise_peer_key=None, noise_private_key=None, timeout_microseconds=0, max_retries=0,\n"           //
+    "    noise_peer_key=None, noise_private_key=None, noise_pre_shared_key=None,\n"                       //
+    "    key_exchange=KeyExchange.X25519_MLKEM768, timeout_microseconds=0, max_retries=0,\n"              //
     "    max_redirects=0, body_delivery=BodyDelivery.BUFFERED) -> None\n"                                 //
     "\n"                                                                                                  //
     "Queues one exchange without driving I/O.\n"                                                          //
@@ -850,6 +868,10 @@ static char const doc_Client_submit[] =                                         
     "    `Security.NOISE_IK` and `Security.NOISE_KK`.\n"                                                  //
     "  noise_private_key (bytes, optional): This call's 32-byte Noise private key in place of the\n"      //
     "    client's own, as `Security.NOISE_KK` names the caller to the server.\n"                          //
+    "  noise_pre_shared_key (bytes, optional): The 32-byte secret the server's interface also\n"          //
+    "    holds; refused on a plaintext call.\n"                                                           //
+    "  key_exchange (KeyExchange, optional): The Noise key exchange, which the server must match.\n"      //
+    "    Defaults to `KeyExchange.X25519_MLKEM768`.\n"                                                    //
     "  timeout_microseconds (int, optional): The budget of this call, queueing and redirects included;\n" //
     "    0 takes the client's `call_timeout_microseconds`.\n"                                             //
     "  max_retries (int, optional): Connection attempts before sending; 0 takes 3.\n"                     //
@@ -878,6 +900,8 @@ static PyObject* Client_submit(Client* self, PyObject* const* values, Py_ssize_t
         {"security", &options.security},
         {"noise_peer_key", &options.noise_peer_key},
         {"noise_private_key", &options.noise_private_key},
+        {"noise_pre_shared_key", &options.noise_pre_shared_key},
+        {"key_exchange", &options.key_exchange},
         {"timeout_microseconds", &options.timeout},
         {"max_retries", &options.retries},
         {"max_redirects", &options.redirects},
@@ -985,7 +1009,8 @@ static PyObject* client_request(Client* self, ucall_verb_t verb, PyObject* url, 
 
 static char const doc_Client_request[] =                                                                    //
     "request(verb, url, /, body=b\"\", *, json=None, headers=(), security=Security.NONE,\n"                 //
-    "    noise_peer_key=None, noise_private_key=None, timeout_microseconds=0, max_retries=0,\n"             //
+    "    noise_peer_key=None, noise_private_key=None, noise_pre_shared_key=None,\n"                         //
+    "    key_exchange=KeyExchange.X25519_MLKEM768, timeout_microseconds=0, max_retries=0,\n"                //
     "    max_redirects=0, body_delivery=BodyDelivery.BUFFERED) -> Response\n"                               //
     "\n"                                                                                                    //
     "Sends one exchange and waits for its response on this thread.\n"                                       //
@@ -1005,6 +1030,10 @@ static char const doc_Client_request[] =                                        
     "    and `Security.NOISE_KK`.\n"                                                                        //
     "  noise_private_key (bytes, optional): This call's 32-byte Noise private key in place of the\n"        //
     "    client's own, as `Security.NOISE_KK` names the caller to the server.\n"                            //
+    "  noise_pre_shared_key (bytes, optional): The 32-byte secret the server's interface also\n"            //
+    "    holds; refused on a plaintext call.\n"                                                             //
+    "  key_exchange (KeyExchange, optional): The Noise key exchange, which the server must match.\n"        //
+    "    Defaults to `KeyExchange.X25519_MLKEM768`.\n"                                                      //
     "  timeout_microseconds (int, optional): The budget of this call, queueing and redirects included;\n"   //
     "    0 takes the client's `call_timeout_microseconds`.\n"                                               //
     "  max_retries (int, optional): Connection attempts before sending; 0 takes 3.\n"                       //
@@ -1036,6 +1065,8 @@ static PyObject* Client_request(Client* self, PyObject* const* values, Py_ssize_
         {"security", &options.security},
         {"noise_peer_key", &options.noise_peer_key},
         {"noise_private_key", &options.noise_private_key},
+        {"noise_pre_shared_key", &options.noise_pre_shared_key},
+        {"key_exchange", &options.key_exchange},
         {"timeout_microseconds", &options.timeout},
         {"max_retries", &options.retries},
         {"max_redirects", &options.redirects},
@@ -1062,6 +1093,8 @@ static PyObject* client_verb(Client* self, char const* name, ucall_verb_t verb, 
         {"security", &options.security},
         {"noise_peer_key", &options.noise_peer_key},
         {"noise_private_key", &options.noise_private_key},
+        {"noise_pre_shared_key", &options.noise_pre_shared_key},
+        {"key_exchange", &options.key_exchange},
         {"timeout_microseconds", &options.timeout},
         {"max_retries", &options.retries},
         {"max_redirects", &options.redirects},
@@ -1073,80 +1106,83 @@ static PyObject* client_verb(Client* self, char const* name, ucall_verb_t verb, 
     return client_request(self, verb, url, body, json, headers, &options);
 }
 
-static char const doc_Client_get[] =                                                                   //
-    "get(url, /, *, body=b\"\", json=None, headers=(), security=Security.NONE, noise_peer_key=None,\n" //
-    "    noise_private_key=None, timeout_microseconds=0, max_retries=0, max_redirects=0,\n"            //
-    "    body_delivery=BodyDelivery.BUFFERED) -> Response\n"                                           //
-    "\n"                                                                                               //
-    "Sends a GET and waits for its response, as `request` does.\n"                                     //
-    "\n"                                                                                               //
-    "Args:\n"                                                                                          //
-    "  url (str | bytes): The full URL.\n"                                                             //
-    "  **options: `body`, `json`, `headers`, `security`, `body_delivery`, the keys and limits,\n"      //
-    "    as `request` takes them.\n"                                                                   //
-    "\n"                                                                                               //
-    "Returns:\n"                                                                                       //
-    "  Response: The response, whatever its HTTP status.\n"                                            //
-    "\n"                                                                                               //
-    "Raises:\n"                                                                                        //
-    "  Error: The exchange failed.\n"                                                                  //
-    "\n"                                                                                               //
-    "Example:\n"                                                                                       //
-    "  >>> bytes(client.get(\"http://127.0.0.1:8545/sum?a=1&b=2\").body)\n"                            //
+static char const doc_Client_get[] =                                                                     //
+    "get(url, /, *, body=b\"\", json=None, headers=(), security=Security.NONE, noise_peer_key=None,\n"   //
+    "    noise_private_key=None, noise_pre_shared_key=None, key_exchange=KeyExchange.X25519_MLKEM768,\n" //
+    "    timeout_microseconds=0, max_retries=0, max_redirects=0,\n"                                      //
+    "    body_delivery=BodyDelivery.BUFFERED) -> Response\n"                                             //
+    "\n"                                                                                                 //
+    "Sends a GET and waits for its response, as `request` does.\n"                                       //
+    "\n"                                                                                                 //
+    "Args:\n"                                                                                            //
+    "  url (str | bytes): The full URL.\n"                                                               //
+    "  **options: `body`, `json`, `headers`, `security`, `body_delivery`, the keys and limits,\n"        //
+    "    as `request` takes them.\n"                                                                     //
+    "\n"                                                                                                 //
+    "Returns:\n"                                                                                         //
+    "  Response: The response, whatever its HTTP status.\n"                                              //
+    "\n"                                                                                                 //
+    "Raises:\n"                                                                                          //
+    "  Error: The exchange failed.\n"                                                                    //
+    "\n"                                                                                                 //
+    "Example:\n"                                                                                         //
+    "  >>> bytes(client.get(\"http://127.0.0.1:8545/sum?a=1&b=2\").body)\n"                              //
     "  b'3'";
 
 static PyObject* Client_get(Client* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return client_verb(self, "get", ucall_verb_get_k, 1, values, count, names);
 }
 
-static char const doc_Client_post[] =                                                                   //
-    "post(url, /, body=b\"\", *, json=None, headers=(), security=Security.NONE, noise_peer_key=None,\n" //
-    "    noise_private_key=None, timeout_microseconds=0, max_retries=0, max_redirects=0,\n"             //
-    "    body_delivery=BodyDelivery.BUFFERED) -> Response\n"                                            //
-    "\n"                                                                                                //
-    "Sends a POST and waits for its response, as `request` does.\n"                                     //
-    "\n"                                                                                                //
-    "Args:\n"                                                                                           //
-    "  url (str | bytes): The full URL.\n"                                                              //
-    "  body (Buffer, optional): Any bytes-like object to send.\n"                                       //
-    "  **options: `json`, `headers`, `security`, `body_delivery`, the keys and limits, as\n"            //
-    "    `request` takes them.\n"                                                                       //
-    "\n"                                                                                                //
-    "Returns:\n"                                                                                        //
-    "  Response: The response, whatever its HTTP status.\n"                                             //
-    "\n"                                                                                                //
-    "Raises:\n"                                                                                         //
-    "  Error: The exchange failed.\n"                                                                   //
-    "\n"                                                                                                //
-    "Example:\n"                                                                                        //
-    "  >>> bytes(client.post(\"http://127.0.0.1:8545/sum\", json={\"a\": 1, \"b\": 2}).body)\n"         //
+static char const doc_Client_post[] =                                                                    //
+    "post(url, /, body=b\"\", *, json=None, headers=(), security=Security.NONE, noise_peer_key=None,\n"  //
+    "    noise_private_key=None, noise_pre_shared_key=None, key_exchange=KeyExchange.X25519_MLKEM768,\n" //
+    "    timeout_microseconds=0, max_retries=0, max_redirects=0,\n"                                      //
+    "    body_delivery=BodyDelivery.BUFFERED) -> Response\n"                                             //
+    "\n"                                                                                                 //
+    "Sends a POST and waits for its response, as `request` does.\n"                                      //
+    "\n"                                                                                                 //
+    "Args:\n"                                                                                            //
+    "  url (str | bytes): The full URL.\n"                                                               //
+    "  body (Buffer, optional): Any bytes-like object to send.\n"                                        //
+    "  **options: `json`, `headers`, `security`, `body_delivery`, the keys and limits, as\n"             //
+    "    `request` takes them.\n"                                                                        //
+    "\n"                                                                                                 //
+    "Returns:\n"                                                                                         //
+    "  Response: The response, whatever its HTTP status.\n"                                              //
+    "\n"                                                                                                 //
+    "Raises:\n"                                                                                          //
+    "  Error: The exchange failed.\n"                                                                    //
+    "\n"                                                                                                 //
+    "Example:\n"                                                                                         //
+    "  >>> bytes(client.post(\"http://127.0.0.1:8545/sum\", json={\"a\": 1, \"b\": 2}).body)\n"          //
     "  b'3.0'";
 
 static PyObject* Client_post(Client* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return client_verb(self, "post", ucall_verb_post_k, 2, values, count, names);
 }
 
-static char const doc_Client_put[] =                                                                   //
-    "put(url, /, body=b\"\", *, json=None, headers=(), security=Security.NONE, noise_peer_key=None,\n" //
-    "    noise_private_key=None, timeout_microseconds=0, max_retries=0, max_redirects=0,\n"            //
-    "    body_delivery=BodyDelivery.BUFFERED) -> Response\n"                                           //
-    "\n"                                                                                               //
-    "Sends a PUT and waits for its response, as `request` does.\n"                                     //
-    "\n"                                                                                               //
-    "Args:\n"                                                                                          //
-    "  url (str | bytes): The full URL.\n"                                                             //
-    "  body (Buffer, optional): Any bytes-like object to send.\n"                                      //
-    "  **options: `json`, `headers`, `security`, `body_delivery`, the keys and limits, as\n"           //
-    "    `request` takes them.\n"                                                                      //
-    "\n"                                                                                               //
-    "Returns:\n"                                                                                       //
-    "  Response: The response, whatever its HTTP status.\n"                                            //
-    "\n"                                                                                               //
-    "Raises:\n"                                                                                        //
-    "  Error: The exchange failed.\n"                                                                  //
-    "\n"                                                                                               //
-    "Example:\n"                                                                                       //
-    "  >>> client.put(\"http://127.0.0.1:8545/files/notes.txt\", b\"hello\").status_code\n"            //
+static char const doc_Client_put[] =                                                                     //
+    "put(url, /, body=b\"\", *, json=None, headers=(), security=Security.NONE, noise_peer_key=None,\n"   //
+    "    noise_private_key=None, noise_pre_shared_key=None, key_exchange=KeyExchange.X25519_MLKEM768,\n" //
+    "    timeout_microseconds=0, max_retries=0, max_redirects=0,\n"                                      //
+    "    body_delivery=BodyDelivery.BUFFERED) -> Response\n"                                             //
+    "\n"                                                                                                 //
+    "Sends a PUT and waits for its response, as `request` does.\n"                                       //
+    "\n"                                                                                                 //
+    "Args:\n"                                                                                            //
+    "  url (str | bytes): The full URL.\n"                                                               //
+    "  body (Buffer, optional): Any bytes-like object to send.\n"                                        //
+    "  **options: `json`, `headers`, `security`, `body_delivery`, the keys and limits, as\n"             //
+    "    `request` takes them.\n"                                                                        //
+    "\n"                                                                                                 //
+    "Returns:\n"                                                                                         //
+    "  Response: The response, whatever its HTTP status.\n"                                              //
+    "\n"                                                                                                 //
+    "Raises:\n"                                                                                          //
+    "  Error: The exchange failed.\n"                                                                    //
+    "\n"                                                                                                 //
+    "Example:\n"                                                                                         //
+    "  >>> client.put(\"http://127.0.0.1:8545/files/notes.txt\", b\"hello\").status_code\n"              //
     "  200";
 
 static PyObject* Client_put(Client* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
@@ -1155,7 +1191,8 @@ static PyObject* Client_put(Client* self, PyObject* const* values, Py_ssize_t co
 
 static char const doc_Client_delete[] =                                                                   //
     "delete(url, /, *, body=b\"\", json=None, headers=(), security=Security.NONE, noise_peer_key=None,\n" //
-    "    noise_private_key=None, timeout_microseconds=0, max_retries=0, max_redirects=0,\n"               //
+    "    noise_private_key=None, noise_pre_shared_key=None, key_exchange=KeyExchange.X25519_MLKEM768,\n"  //
+    "    timeout_microseconds=0, max_retries=0, max_redirects=0,\n"                                       //
     "    body_delivery=BodyDelivery.BUFFERED) -> Response\n"                                              //
     "\n"                                                                                                  //
     "Sends a DELETE and waits for its response, as `request` does.\n"                                     //
@@ -1181,7 +1218,8 @@ static PyObject* Client_delete(Client* self, PyObject* const* values, Py_ssize_t
 
 static char const doc_Client_patch[] =                                                                      //
     "patch(url, /, body=b\"\", *, json=None, headers=(), security=Security.NONE, noise_peer_key=None,\n"    //
-    "    noise_private_key=None, timeout_microseconds=0, max_retries=0, max_redirects=0,\n"                 //
+    "    noise_private_key=None, noise_pre_shared_key=None, key_exchange=KeyExchange.X25519_MLKEM768,\n"    //
+    "    timeout_microseconds=0, max_retries=0, max_redirects=0,\n"                                         //
     "    body_delivery=BodyDelivery.BUFFERED) -> Response\n"                                                //
     "\n"                                                                                                    //
     "Sends a PATCH and waits for its response, as `request` does.\n"                                        //

@@ -345,6 +345,7 @@ ucall_client_options_t client_options = {.max_concurrent_connections = 1,
 The client calls `http+noise://` URLs, which imply Noise XX, and a handler reads the client's authenticated key through `ucall_server_request_peer()`.
 IK clients name the server's key in advance through the call's `noise_peer_key`.
 KK clients connect to a separately configured peer, and a KK server interface names its preknown initiator in `noise_peer_key`.
+Both sides may also hold a 32-byte `noise_pre_shared_key`, and must match their `key_exchange`, whose zero value is the post-quantum `ucall_key_exchange_x25519_mlkem768_k`.
 An authorizer returning any status but success refuses the peer, and that status becomes the connection's outcome.
 
 ## Errors

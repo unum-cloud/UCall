@@ -27,6 +27,10 @@ func TestNamesRoundTrip(t *testing.T) {
 	if err != nil || class != ucall.CPUClassSerial {
 		t.Fatalf("class %v, error %v", class, err)
 	}
+	exchange, err := ucall.KeyExchangeFromName(ucall.KeyExchangeX25519.String())
+	if err != nil || exchange != ucall.KeyExchangeX25519 {
+		t.Fatalf("key exchange %v, error %v", exchange, err)
+	}
 	if ucall.Version() == "" {
 		t.Fatal("the library has no version")
 	}

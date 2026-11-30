@@ -215,7 +215,8 @@ set_target_properties(ucall_shared PROPERTIES VERSION ${PROJECT_VERSION} SOVERSI
 # instructions in assembly, so no shared inline function is emitted with a class's instruction set. A multiversioned
 # build keeps every class that exists. A monoversioned one keeps none of them, serial included, and compiles the
 # `monoversioned` class instead, over every capability the libraries enabled. Every gate is `UCALL_TARGET_<CLASS>`. A
-# kept class also keeps its X25519 kit: the last of Haswell and NEON among its capabilities, else serial.
+# kept class also keeps its X25519 kit: the last of Haswell and NEON among its capabilities, else serial, and its
+# ML-KEM-768 kit: the last of Haswell, NEON, Power VSX and RVV among them, else serial.
 function (ucall_cpu_variant class_ target_macro_)
     set(kept_ FALSE)
     if (UCALL_MULTIVERSIONED OR class_ STREQUAL "monoversioned")
@@ -236,12 +237,21 @@ function (ucall_cpu_variant class_ target_macro_)
         target_sources(ucall_static PRIVATE src/variants_${class_}.cpp)
         target_sources(ucall_shared PRIVATE src/variants_${class_}.cpp)
         set(x25519_ serial)
-        foreach (kit_ haswell neon)
-            if (kit_ IN_LIST ARGN OR (class_ STREQUAL "monoversioned" AND stringzilla_target_${kit_}_compiled))
+        set(mlkem768_ serial)
+        foreach (kit_ haswell neon powervsx rvv)
+            if (NOT kit_ IN_LIST ARGN AND NOT (class_ STREQUAL "monoversioned" AND stringzilla_target_${kit_}_compiled))
+                continue()
+            endif ()
+            set(mlkem768_ ${kit_})
+            if (kit_ MATCHES "^(haswell|neon)$")
                 set(x25519_ ${kit_})
             endif ()
         endforeach ()
         set(ucall_x25519_${x25519_}_kept_
+            TRUE
+            PARENT_SCOPE
+        )
+        set(ucall_mlkem768_${mlkem768_}_kept_
             TRUE
             PARENT_SCOPE
         )
@@ -318,6 +328,46 @@ foreach (kit_ serial haswell neon)
             src/crypto_x25519_${kit_}.cpp PROPERTIES COMPILE_OPTIONS "${stringzilla_target_${kit_}_flags}"
         )
     endif ()
+endforeach ()
+
+# One unmodified mlkem-native per ML-KEM-768 kit a kept class runs, under its rung's backend, plus the unit wrapping it.
+# Serial is always kept, as the suites drive it. Each prefix stays outside the exported `ucall_*` names, since the
+# vendor's assembly symbols ignore hidden visibility.
+include(cmake/ucall_mlkem_native.cmake)
+# MSVC assembles no GNU `.S`, so it builds the C backend; Memcheck builds mark the vendor's own secrets.
+set(ucall_mlkem768_definitions_
+    MLK_CONFIG_PARAMETER_SET=768 MLK_CONFIG_NO_RANDOMIZED_API $<$<BOOL:${MSVC}>:MLK_CONFIG_NO_ASM>
+    $<$<AND:$<BOOL:${UCALL_BUILD_TEST}>,$<BOOL:${UCALL_VALGRIND_MEMCHECK_FOUND}>>:MLK_CONFIG_CT_TESTING_ENABLED>
+)
+set(ucall_mlkem768_sources_ ${mlkem_native_SOURCE_DIR}/mlkem/mlkem_native.c
+                            $<$<NOT:$<BOOL:${MSVC}>>:${mlkem_native_SOURCE_DIR}/mlkem/mlkem_native_asm.S>
+)
+set(ucall_mlkem768_serial_kept_ TRUE)
+foreach (kit_ serial haswell neon powervsx rvv)
+    # The crypto suite reaches every rung StringZilla compiled, kept by a class or not.
+    if (NOT ucall_mlkem768_${kit_}_kept_ AND NOT (UCALL_BUILD_TEST AND stringzilla_target_${kit_}_compiled))
+        continue()
+    endif ()
+    set(definitions_
+        ${ucall_mlkem768_definitions_} MLK_CONFIG_NAMESPACE_PREFIX=unum_ucall_mlkem_${kit_}
+        $<$<NOT:$<STREQUAL:${kit_},serial>>:MLK_CONFIG_USE_NATIVE_BACKEND_ARITH>
+        $<$<NOT:$<STREQUAL:${kit_},serial>>:MLK_CONFIG_USE_NATIVE_BACKEND_FIPS202>
+    )
+    add_library(ucall_mlkem768_${kit_} OBJECT EXCLUDE_FROM_ALL ${ucall_mlkem768_sources_})
+    target_include_directories(ucall_mlkem768_${kit_} PRIVATE ${mlkem_native_SOURCE_DIR}/mlkem)
+    target_compile_definitions(ucall_mlkem768_${kit_} PRIVATE ${definitions_})
+    set_target_properties(ucall_mlkem768_${kit_} PROPERTIES C_VISIBILITY_PRESET hidden)
+    target_compile_options(ucall_mlkem768_${kit_} PRIVATE ${ucall_target_arch_flags_})
+    if (NOT kit_ STREQUAL "serial" AND NOT stringzilla_target_${kit_}_implied)
+        target_compile_options(ucall_mlkem768_${kit_} PRIVATE ${stringzilla_target_${kit_}_flags})
+    endif ()
+    foreach (library_ ucall_static ucall_shared)
+        target_sources(${library_} PRIVATE src/crypto_mlkem768_${kit_}.cpp $<TARGET_OBJECTS:ucall_mlkem768_${kit_}>)
+    endforeach ()
+    set_source_files_properties(
+        src/crypto_mlkem768_${kit_}.cpp PROPERTIES COMPILE_DEFINITIONS "${definitions_}" INCLUDE_DIRECTORIES
+                                                   ${mlkem_native_SOURCE_DIR}/mlkem
+    )
 endforeach ()
 
 if (UCALL_BUILD_EXAMPLES)

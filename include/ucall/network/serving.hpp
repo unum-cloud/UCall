@@ -70,7 +70,7 @@ struct server_connection {
         : transport(allocator), send_vectors(rebound_allocator<io_vector_t> {allocator}) {
         // Measured on Linux AArch64 LP64 with a stateless allocator; other targets go unmeasured.
         if constexpr (UCALL_OS_LINUX_ && UCALL_ARCH_ARM64_ && std::is_empty_v<allocator_t>)
-            static_assert(sizeof(server_connection) == 2320);
+            static_assert(sizeof(server_connection) == 2304);
     }
     server_connection(server_connection const&) = delete;
     server_connection& operator=(server_connection const&) = delete;
@@ -1681,10 +1681,10 @@ struct serving {
             &event_loop
                  .interface_statistics[static_cast<std::size_t>(&network_interface - server.network_interfaces.data())];
         tally<atomic_ref>(chosen->transport.interface_statistics->connections);
-        auto result = chosen->configure(
-            formatting_t::tunnel_config(network_interface.config->security, secure_tunnel_role_t::responder_k,
-                                        network_interface.config->noise_private_key, network_interface.public_key,
-                                        network_interface.config->noise_peer_key));
+        auto result = chosen->configure(formatting_t::tunnel_config(
+            network_interface.config->security, network_interface.config->key_exchange,
+            secure_tunnel_role_t::responder_k, network_interface.config->noise_private_key,
+            network_interface.public_key, network_interface.config->noise_peer_key, network_interface.pre_shared_key));
         // The queue copies the socket's file windows too, which a slow reader on this host would
         // otherwise hold pinned until it reads them.
         if (formatting_t::sends_copying_to(network_interface, peer, server.host_addresses)) {

@@ -24,11 +24,11 @@ use std::thread::{self, ThreadId};
 
 use crate::server::{Server, ServerCore};
 use crate::types::{
-    Backend, BodyDelivery, CPUClass, HTTPStatus, Log, NoiseKey, PeerAuthorizer, Result, Security, Status, Verb,
-    authorizer_callback, check, fail, log_callback, microseconds, ucall_body_delivery_t, ucall_bytes_view_t,
-    ucall_client_t, ucall_cpu_class_t, ucall_http_status_t, ucall_io_backend_t, ucall_log_t, ucall_noise_key_t,
-    ucall_outcome_t, ucall_peer_authorizer_t, ucall_received_http_response_t, ucall_security_t, ucall_server_t,
-    ucall_verb_t, view, viewed,
+    Backend, BodyDelivery, CPUClass, HTTPStatus, KeyExchange, Log, NoiseKey, PeerAuthorizer, Result, Security, Status,
+    Verb, authorizer_callback, check, fail, log_callback, microseconds, ucall_body_delivery_t, ucall_bytes_view_t,
+    ucall_client_t, ucall_cpu_class_t, ucall_http_status_t, ucall_io_backend_t, ucall_key_exchange_t, ucall_log_t,
+    ucall_noise_key_t, ucall_outcome_t, ucall_peer_authorizer_t, ucall_received_http_response_t, ucall_security_t,
+    ucall_server_t, ucall_verb_t, view, viewed,
 };
 
 // region: Raw Declarations
@@ -68,6 +68,8 @@ struct ucall_client_call_options_t {
     security: ucall_security_t,
     noise_private_key: *const ucall_noise_key_t,
     noise_peer_key: *const ucall_noise_key_t,
+    noise_pre_shared_key: *const ucall_noise_key_t,
+    key_exchange: ucall_key_exchange_t,
     body_delivery: ucall_body_delivery_t,
 }
 
@@ -216,6 +218,11 @@ pub struct ClientCallOptions {
     pub noise_private_key: Option<NoiseKey>,
     /// The server's static key, which Noise IK and KK need in advance.
     pub noise_peer_key: Option<NoiseKey>,
+    /// The secret the server's interface also holds, mixed first into the handshake; refused on a
+    /// plaintext call.
+    pub noise_pre_shared_key: Option<NoiseKey>,
+    /// The key exchange of the handshake, which the server must match.
+    pub key_exchange: KeyExchange,
     /// When the call completes: once the whole response is buffered, or with
     /// [`BodyDelivery::Streamed`] once its head arrived, the body pulled through
     /// [`Response::body_chunk`] past `max_response_bytes`. Redirects stay buffered.
@@ -417,6 +424,8 @@ impl<'handlers> Client<'handlers> {
                 security: request.options.security.to_raw(),
                 noise_private_key: request.options.noise_private_key.as_ref().map_or(ptr::null(), ptr::from_ref),
                 noise_peer_key: request.options.noise_peer_key.as_ref().map_or(ptr::null(), ptr::from_ref),
+                noise_pre_shared_key: request.options.noise_pre_shared_key.as_ref().map_or(ptr::null(), ptr::from_ref),
+                key_exchange: request.options.key_exchange.to_raw(),
                 body_delivery: request.options.body_delivery.to_raw(),
             },
             context: index as *mut c_void,

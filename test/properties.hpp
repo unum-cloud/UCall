@@ -362,6 +362,7 @@ struct property_tunnel_pair_t {
         client_public[uc::tunnel::secure_tunnel_key_size_k] {};
     byte_t server_private[uc::tunnel::secure_tunnel_key_size_k] {},
         server_public[uc::tunnel::secure_tunnel_key_size_k] {};
+    byte_t pre_shared_key[uc::tunnel::secure_tunnel_key_size_k] {};
     uc::tunnel::secure_tunnel_t client, server;
     st::vector<byte_t> wire;
 
@@ -370,6 +371,7 @@ struct property_tunnel_pair_t {
                    uc::tunnel::secure_tunnel_fault_t::none_k &&
                uc::tunnel::secure_tunnel_generate_keypair(server_private, server_public) ==
                    uc::tunnel::secure_tunnel_fault_t::none_k &&
+               uc::tunnel::system_entropy_kit_t::fill(pre_shared_key) == uc::tunnel::secure_tunnel_fault_t::none_k &&
                !st::failed(wire.resize(uc::tunnel::secure_tunnel_max_record_k));
     }
 
@@ -402,9 +404,11 @@ struct property_tunnel_pair_t {
             return false;
         std::vector<byte_t> toward_server, toward_client;
         auto pump = [](uc::tunnel::secure_tunnel_t& end, std::vector<byte_t>& inbound, std::vector<byte_t>& outbound) {
-            auto const step = end.advance(inbound);
+            std::size_t const sent = outbound.size();
+            outbound.resize(sent + end.handshake_size());
+            auto const step = end.advance(inbound, {outbound.data() + sent, outbound.data() + outbound.size()});
             inbound.erase(inbound.begin(), inbound.begin() + static_cast<std::ptrdiff_t>(step.consumed));
-            outbound.insert(outbound.end(), step.outbound.begin(), step.outbound.end());
+            outbound.resize(sent + step.outbound.size());
             return step.state != uc::tunnel::secure_tunnel_state_t::broken_k;
         };
         for (std::size_t round = 0; round != 8 && !usable(); ++round)
@@ -415,24 +419,31 @@ struct property_tunnel_pair_t {
 };
 
 /**
- *  @brief Feeds @p input as the first handshake message to a fresh responder of every Noise mode,
- *      which must refuse or advance within it, and seals a record through @p pair, flips the bytes
- *      @p input names, and counts a changed record that still opens or an intact one that does not.
+ *  @brief Feeds @p input as the first handshake message to a fresh responder of every Noise
+ *      pattern, which must refuse or advance within it.
  *
- *  The input's first byte counts up to four flips, each two bytes, position then mask, and the
- *  payload follows them.
+ *  Then seals a record through @p pair, flips the bytes @p input names, and counts a changed record
+ *  that still opens or an intact one that does not. The input's first byte counts up to four flips,
+ *  each two bytes, position then mask, and the payload follows them.
  */
 [[nodiscard]] inline std::size_t check_tunnel_records(span<byte_t const> input, property_tunnel_pair_t& pair) {
     exact_copy_t const copy {input};
     std::size_t disagreements = 0;
     for (auto mode : {uc::tunnel::secure_tunnel_mode_t::noise_xx_k, uc::tunnel::secure_tunnel_mode_t::noise_ik_k,
-                      uc::tunnel::secure_tunnel_mode_t::noise_kk_k}) {
-        uc::tunnel::secure_tunnel_t responder;
-        if (responder.make(pair.responder(mode)) != uc::tunnel::secure_tunnel_fault_t::none_k) return disagreements + 1;
-        auto const step = responder.advance(copy.view());
-        disagreements += step.consumed > copy.size ||
-                         (step.state == uc::tunnel::secure_tunnel_state_t::broken_k && !step.outbound.empty());
-    }
+                      uc::tunnel::secure_tunnel_mode_t::noise_kk_k})
+        for (auto exchange :
+             {uc::tunnel::secure_tunnel_exchange_t::x25519_mlkem768_k, uc::tunnel::secure_tunnel_exchange_t::x25519_k})
+            for (span<byte_t const> keyed : {span<byte_t const> {}, span<byte_t const> {pair.pre_shared_key}}) {
+                uc::tunnel::secure_tunnel_config_t config = pair.responder(mode);
+                config.exchange = exchange;
+                config.pre_shared_key = keyed;
+                uc::tunnel::secure_tunnel_t responder;
+                if (responder.make(config) != uc::tunnel::secure_tunnel_fault_t::none_k) return disagreements + 1;
+                span<byte_t> const reply = span<byte_t> {pair.wire}.first(responder.handshake_size());
+                auto const step = responder.advance(copy.view(), reply);
+                disagreements += step.consumed > copy.size ||
+                                 (step.state == uc::tunnel::secure_tunnel_state_t::broken_k && !step.outbound.empty());
+            }
 
     if (!pair.usable() && !pair.connect()) return disagreements + 1;
     std::size_t const flips = copy.size ? std::to_integer<std::size_t>(copy.bytes[0]) % 5 : 0;

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 
 	ucall "github.com/unum-cloud/ucall/golang"
@@ -93,6 +94,61 @@ func TestGreetingRoundTrip(t *testing.T) {
 	}
 	if _, err := response.Header("X-Absent"); !errors.Is(err, ucall.StatusNotFound) {
 		t.Fatalf("an absent header answered %v", err)
+	}
+}
+
+func TestPreSharedKeyAdmitsOnlyItsHolders(t *testing.T) {
+	serverPrivate, serverPublic, err := ucall.GenerateNoiseKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPrivate, _, err := ucall.GenerateNoiseKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	preSharedKey, otherKey := ucall.NoiseKey{0xA5}, ucall.NoiseKey{0x5A}
+	sealed := ucall.NewInterface("127.0.0.1:0")
+	sealed.Security, sealed.NoisePrivateKey, sealed.NoisePreSharedKey = ucall.SecurityNoiseIK, &serverPrivate, &preSharedKey
+	var answered atomic.Int32
+	url := serving(t, sealed, func(server *ucall.Server) {
+		err := server.Get("/ping", func(request *ucall.Request) {
+			answered.Add(1)
+			_ = request.Reply(ucall.HTTPStatusOK, nil, []byte("pong"))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	call := func(key *ucall.NoiseKey, exchange ucall.KeyExchange) error {
+		response, err := client(t, 1).Call(ucall.ClientCall{Verb: ucall.VerbGet, URL: url + "/ping", Options: ucall.ClientCallOptions{
+			Security: ucall.SecurityNoiseIK, NoisePrivateKey: &clientPrivate, NoisePeerKey: &serverPublic,
+			NoisePreSharedKey: key, KeyExchange: exchange,
+		}})
+		if err == nil {
+			response.Close()
+		}
+		return err
+	}
+	if err := call(&preSharedKey, ucall.KeyExchangeX25519MLKEM768); err != nil {
+		t.Fatalf("the shared key answered %v", err)
+	}
+	if err := call(&otherKey, ucall.KeyExchangeX25519MLKEM768); err == nil {
+		t.Fatalf("another key answered %v", err)
+	}
+	if err := call(&preSharedKey, ucall.KeyExchangeX25519); err == nil {
+		t.Fatalf("another key exchange answered %v", err)
+	}
+	if count := answered.Load(); count != 1 {
+		t.Fatalf("%d calls reached the route", count)
+	}
+	plain := ucall.ClientCall{Verb: ucall.VerbGet, URL: url + "/ping", Options: ucall.ClientCallOptions{NoisePreSharedKey: &preSharedKey}}
+	if _, err := client(t, 1).Call(plain); !errors.Is(err, ucall.StatusInvalidArgument) {
+		t.Fatalf("a plaintext call with a pre-shared key answered %v", err)
+	}
+	refused := ucall.NewInterface("127.0.0.1:0")
+	refused.NoisePreSharedKey = &preSharedKey
+	if _, err := ucall.NewServer([]ucall.Interface{refused}, nil); !errors.Is(err, ucall.StatusInvalidArgument) {
+		t.Fatalf("a plaintext interface with a pre-shared key answered %v", err)
 	}
 }
 

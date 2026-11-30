@@ -400,6 +400,7 @@ client, err := ucall.NewClient(&ucall.ClientOptions{
 `DeriveNoisePublicKey` recovers the public half of a stored private key, which peers compare in their authorizers.
 Under Noise XX both sides learn each other's key during the handshake, so both need an authorizer; Noise IK has the client name the server's key in advance through `ClientCallOptions.NoisePeerKey`.
 Noise KK has both sides know each other in advance: the interface admits the one key `Interface.NoisePeerKey` names, and the call presents `ClientCallOptions.NoisePrivateKey` or the client's own key.
+Both sides may also hold a 32-byte `NoisePreSharedKey`, and must match their `KeyExchange`, whose zero value is the post-quantum `KeyExchangeX25519MLKEM768`.
 An `http+noise://` URL implies Noise XX, and a handler reads the client's authenticated key through `Request.Peer`.
 
 ## Errors

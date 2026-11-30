@@ -356,6 +356,7 @@ auto [client, client_status] = uc::client_t::make(
 `noise_key_derive` recovers the public half of a stored private key, which peers compare in their authorizers.
 Under Noise XX both sides learn each other's key during the handshake, so both need an authorizer; Noise IK has the client name the server's key in advance through `client_call_options_t::noise_peer_key`.
 Noise KK has both sides know each other in advance: the interface admits the one key `interface_t::noise_peer_key` names, and the call presents its own key or the client's.
+Both sides may also hold a 32-byte `noise_pre_shared_key`, and must match their `key_exchange`, which defaults to the post-quantum `ucall_key_exchange_x25519_mlkem768_k`.
 An `http+noise://` URL implies Noise XX, and a handler reads the client's authenticated key through `request_t::peer`.
 
 ## Errors

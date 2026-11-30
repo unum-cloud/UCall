@@ -251,6 +251,15 @@ struct client_origin {
     /** The Noise peer key its calls name, which tells it apart; zeroed when they name none. */
     ucall_noise_key_t peer_key {};
 
+    /** A copy of the pre-shared key its calls name, which @c pre_shared_key points at, or zeros. */
+    ucall_noise_key_t pre_shared_key_bytes {};
+
+    /** @c pre_shared_key_bytes when its calls name a key, else null, so none differs from zeros. */
+    ucall_noise_key_t const* pre_shared_key {};
+
+    /** The key exchange its calls ask for, which tells it apart. */
+    ucall_key_exchange_t key_exchange {};
+
     /** The public half of @c private_key, derived once as the origin is made, not at every dial. */
     byte_t public_key[x25519_key_size_k] {};
 
@@ -329,7 +338,7 @@ struct client_connection {
         transport.role = transport_role_t::client_k;
         // Measured on Linux AArch64 LP64 with a stateless allocator; other targets go unmeasured.
         if constexpr (UCALL_OS_LINUX_ && UCALL_ARCH_ARM64_ && std::is_empty_v<allocator_t>)
-            static_assert(sizeof(client_connection) == 2272);
+            static_assert(sizeof(client_connection) == 2256);
     }
     client_connection(client_connection const&) = delete;
     client_connection& operator=(client_connection const&) = delete;
@@ -548,6 +557,7 @@ struct client : ucall_client_handle_t {
             rebound_allocator<client_exchange_t> {allocator}.deallocate(exchanges.data(), exchanges.size());
         for (auto& origin : origins) {
             crypto_t::secure_zero(origin.private_key);
+            crypto_t::secure_zero(origin.pre_shared_key_bytes);
             std::destroy_at(&origin);
         }
         if (!origins.empty()) rebound_allocator<client_origin_t> {allocator}.deallocate(origins.data(), origins.size());
@@ -706,6 +716,17 @@ struct client : ucall_client_handle_t {
         origin.previous = origin.next = nullptr;
     }
 
+    /** Whether two optional pre-shared keys are both absent or equal, compared in constant time. */
+    static bool same_pre_shared_key(ucall_noise_key_t const* stored, ucall_noise_key_t const* offered) noexcept {
+        if (!stored || !offered) return stored == offered;
+        ucall_byte_t const volatile* stored_bytes = *stored;
+        ucall_byte_t const volatile* offered_bytes = *offered;
+        unsigned difference = 0;
+        for (std::size_t index = 0; index != sizeof(ucall_noise_key_t); ++index)
+            difference |= stored_bytes[index] ^ offered_bytes[index];
+        return difference == 0;
+    }
+
     /** Finds or makes the origin of @p exchange. A live origin holds a waiting call or a
      *  connection, so one is free while a call is not admitted. */
     static client_origin_t* intern_origin(client_t& client, client_exchange_t const& exchange) noexcept {
@@ -720,10 +741,12 @@ struct client : ucall_client_handle_t {
         std::uint32_t const found_index = client.origin_index.find(
             exchange.authority_hash, [&](std::uint32_t index) noexcept {
                 client_origin_t const& origin = client.origins[index];
-                return origin.security == options.security && origin.authority.size() == exchange.authority.size() &&
+                return origin.security == options.security && origin.key_exchange == options.key_exchange &&
+                       origin.authority.size() == exchange.authority.size() &&
                        http_t::equal(text_view(origin.authority), text_view(exchange.authority)) &&
                        std::memcmp(origin.private_key, private_key, sizeof(private_key)) == 0 &&
-                       std::memcmp(origin.peer_key, peer_key, sizeof(peer_key)) == 0;
+                       std::memcmp(origin.peer_key, peer_key, sizeof(peer_key)) == 0 &&
+                       same_pre_shared_key(origin.pre_shared_key, options.noise_pre_shared_key);
             });
         client_origin_t* found = found_index == origin_index_t::absent_k ? nullptr : &client.origins[found_index];
         if (found && found->list == origin_list_t::live_k) {
@@ -749,12 +772,20 @@ struct client : ucall_client_handle_t {
             take_free_origin(client, *origin);
             origin->authority_hash = exchange.authority_hash;
             origin->security = options.security;
+            origin->key_exchange = options.key_exchange;
             origin->port = exchange.port;
             origin->resolution = resolution_t::unresolved_k;
             origin->ipv6_count = origin->ipv4_count = 0;
             if (!resolving_t::resolve_numeric(*origin)) origin->expires = 0;
             std::memcpy(origin->private_key, private_key, sizeof(private_key));
             std::memcpy(origin->peer_key, peer_key, sizeof(peer_key));
+            origin->pre_shared_key = nullptr;
+            crypto_t::secure_zero(origin->pre_shared_key_bytes);
+            if (options.noise_pre_shared_key) {
+                std::memcpy(origin->pre_shared_key_bytes, *options.noise_pre_shared_key,
+                            sizeof(origin->pre_shared_key_bytes));
+                origin->pre_shared_key = &origin->pre_shared_key_bytes;
+            }
             if (options.security != ucall_security_none_k)
                 x25519_derive_public<typename crypto_t::x25519_kit_t>(
                     origin->public_key, std::as_bytes(std::span {private_key}), &client.fixed_base);
@@ -783,8 +814,9 @@ struct client : ucall_client_handle_t {
             }
             auto& options = exchange.arguments.options;
             auto* key = options.noise_private_key ? options.noise_private_key : client.config.noise_private_key;
-            auto config = formatting_t::tunnel_config(options.security, secure_tunnel_role_t::initiator_k, key,
-                                                      origin.public_key, options.noise_peer_key);
+            auto config = formatting_t::tunnel_config(options.security, options.key_exchange,
+                                                      secure_tunnel_role_t::initiator_k, key, origin.public_key,
+                                                      options.noise_peer_key, options.noise_pre_shared_key);
             auto result = transport.configure(config, &connection);
             if (result != ucall_status_success_k) {
                 client.queue->close_socket(descriptor);
@@ -1897,6 +1929,7 @@ struct client : ucall_client_handle_t {
     static void client_call(ucall_client_call_t* arguments) noexcept {
         if (!arguments->outcome || !http_t::valid_view(arguments->url) || !http_t::valid_view(arguments->body) ||
             !http_t::http_verb_name(arguments->verb) || !formatting_t::security_valid(arguments->options.security) ||
+            !formatting_t::key_exchange_valid(arguments->options.key_exchange) ||
             (arguments->options.body_delivery != ucall_body_delivery_buffered_k &&
              arguments->options.body_delivery != ucall_body_delivery_streamed_k) ||
             (arguments->headers_count && !arguments->headers)) {
@@ -1909,6 +1942,7 @@ struct client : ucall_client_handle_t {
         if (text_view(arguments->url).starts_with("http+noise://") && security == ucall_security_none_k)
             security = ucall_security_noise_xx_k;
         if ((security != ucall_security_none_k && !options.noise_private_key && !client.config.noise_private_key) ||
+            (security == ucall_security_none_k && options.noise_pre_shared_key) ||
             (security == ucall_security_noise_xx_k && !client.config.peer_authorizer) ||
             ((security == ucall_security_noise_ik_k || security == ucall_security_noise_kk_k) &&
              !options.noise_peer_key)) {

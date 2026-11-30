@@ -104,7 +104,7 @@ int ucall_py_text_from_object(PyObject* object, char const* field, ucall_bytes_v
 
 int ucall_py_key_from_object(PyObject* object, char const* field, ucall_noise_key_t key) {
     if (!PyBytes_Check(object) || PyBytes_GET_SIZE(object) != (Py_ssize_t)sizeof(ucall_noise_key_t)) {
-        PyErr_Format(PyExc_ValueError, "'%s' must be %zu bytes, got %R", field, sizeof(ucall_noise_key_t), object);
+        PyErr_Format(PyExc_ValueError, "'%s' must be %zu bytes", field, sizeof(ucall_noise_key_t));
         return -1;
     }
     memcpy(key, PyBytes_AS_STRING(object), sizeof(ucall_noise_key_t));
@@ -196,9 +196,9 @@ static int enum_register(PyObject* module, PyObject* int_enum, PyObject* keyword
 
 int ucall_py_enums_register(PyObject* module) {
     ucall_py_enum_mirror_t* const mirrors[] = {
-        &ucall_py_status_enum,        &ucall_py_backend_enum,     &ucall_py_cpu_class_enum,
-        &ucall_py_security_enum,      &ucall_py_send_policy_enum, &ucall_py_verb_enum,
-        &ucall_py_body_delivery_enum, &ucall_py_log_level_enum,   &ucall_py_log_format_enum};
+        &ucall_py_status_enum,       &ucall_py_backend_enum,     &ucall_py_cpu_class_enum, &ucall_py_security_enum,
+        &ucall_py_key_exchange_enum, &ucall_py_send_policy_enum, &ucall_py_verb_enum,      &ucall_py_body_delivery_enum,
+        &ucall_py_log_level_enum,    &ucall_py_log_format_enum};
     PyObject* const enum_module = PyImport_ImportModule("enum");
     PyObject* const int_enum = enum_module ? PyObject_GetAttrString(enum_module, "IntEnum") : NULL;
     PyObject* const keywords = int_enum ? Py_BuildValue("{ss}", "module", "ucall") : NULL;

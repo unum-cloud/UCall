@@ -260,6 +260,7 @@ client.submit(ClientCall.get(String("http+noise://", server.address(0).value(), 
 
 `generate_noise_keypair` draws a private and public key from the operating system's entropy, and `derive_noise_public_key` recovers the public half of a stored private key, which is what a peer's authorizer compares.
 Noise IK has the client name the server's key in advance through the call's options, and Noise KK has both sides name each other, the interface through `noise_peer_key`.
+Both sides may also hold a 32-byte `noise_pre_shared_key`, and must match their `key_exchange`, which defaults to the post-quantum `KeyExchange.X25519_MLKEM768`.
 
 The authorizer returns a value through the C calling convention, which Mojo 1.2 was confirmed to lower correctly on Linux x86-64; the CI matrix confirms Linux AArch64 and macOS.
 

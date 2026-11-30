@@ -73,8 +73,9 @@ static bool interface_valid(ucall_network_interface_t const& network_interface) 
         http_t::find(text_view(settings.device_name), '\0') != std::string_view::npos)
         return false;
     if ((!settings.address.length && !settings.listen_descriptor) || !security_valid(settings.security) ||
-        !send_policy_valid(settings.send_policy) ||
+        !key_exchange_valid(settings.key_exchange) || !send_policy_valid(settings.send_policy) ||
         (settings.security != ucall_security_none_k && !settings.noise_private_key) ||
+        (settings.security == ucall_security_none_k && settings.noise_pre_shared_key) ||
         (settings.security == ucall_security_noise_xx_k && !settings.peer_authorizer) ||
         (settings.security == ucall_security_noise_kk_k && !settings.noise_peer_key))
         return false;
@@ -183,6 +184,7 @@ static ucall_status_t resolve(ucall_server_handle_t& server, ucall_server_option
             std::memcpy(server.keys[i].peer_key, *network_interface.noise_peer_key, sizeof(ucall_noise_key_t));
             network_interface.noise_peer_key = &server.keys[i].peer_key;
         }
+        network_interface.noise_pre_shared_key = nullptr;
         ucall_bytes_view_t* directories = network_interface.reply_directories_count ? &server.views[view] : nullptr;
         for (std::size_t j = 0; j != network_interface.reply_directories_count; ++j) {
             server.views[view++] = keep_text(server, offset, text_view(network_interface.reply_directories[j]), true);

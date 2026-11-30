@@ -17,6 +17,7 @@
 #include "ucall/dns/types.hpp"         // `record_type_t`, `answer_t`, RFC constants
 #include "ucall/io/types.hpp"          // `io_request_t`, `io_completion_t`, `io_operation_t`
 #include "ucall/network/types.hpp"     // `operation_state_t`
+#include "ucall/tunnel/crypto.hpp"     // `system_entropy_kit_t`
 #include "ucall/utilities/sockets.hpp" // `datagram_open`, `deadline_after`, `socket_length_t`
 #include "ucall/utilities/types.hpp"   // `byte_t`, `span`, `text_view`
 
@@ -340,7 +341,7 @@ struct resolving {
         if (question.descriptor < 0) return retry(client, lookup, question);
         byte_t id[2] {};
         // An ID nobody can guess is what tells the nameserver's answer from a forged one.
-        if (crypto_t::secure_random_bytes(id) != tunnel::secure_tunnel_fault_t::none_k) {
+        if (tunnel::system_entropy_kit_t::fill(id) != tunnel::secure_tunnel_fault_t::none_k) {
             question.attempt = settings.attempts;
             return retry(client, lookup, question);
         }

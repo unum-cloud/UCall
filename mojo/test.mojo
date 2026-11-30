@@ -24,6 +24,7 @@ from ucall import (
     Completed,
     HTTPStatus,
     Interface,
+    KeyExchange,
     Library,
     Log,
     LogLevel,
@@ -82,6 +83,8 @@ def test_names_come_from_the_library() raises:
     assert_equal(library.cpu_class_name(CPUClass.AWS_G5), "aws-g5")
     assert_equal(library.cpu_class_name(CPUClass.APPLE_M4), "apple-m4")
     assert_true(library.cpu_class_from_name("serial") == CPUClass.SERIAL, "a CPU class reads back")
+    assert_equal(library.key_exchange_name(KeyExchange.X25519_MLKEM768), "x25519-mlkem768")
+    assert_true(library.key_exchange_from_name("x25519") == KeyExchange.X25519, "a key exchange reads back")
     assert_equal(library.version()[0], 1, "the binding loads only its own major")
     assert_true(library.version_name().startswith("1."), "the version name starts with the major")
 
@@ -430,6 +433,73 @@ def test_noise_authorizers_admit_and_reject() raises:
     server.stop()
 
 
+def test_pre_shared_key_admits_only_its_holders() raises:
+    """Over hybrid Noise IK, an interface with a pre-shared key answers the call holding it, refuses
+    another key or key exchange at the handshake, and a plaintext psk is refused outright."""
+    var library = Library()
+    var server_keys = library.generate_noise_keypair()
+    var client_keys = library.generate_noise_keypair()
+    var pre_shared_key = NoiseKey(0xA5)
+    var sealed = Interface("127.0.0.1:0", connections=4)
+    sealed.security = Security.NOISE_IK
+    sealed.noise_private_key = server_keys[0]
+    sealed.noise_pre_shared_key = pre_shared_key
+    var server = Server(library, [sealed^])
+    server.get["/hello", hello]()
+
+    var options = ClientOptions(connections=4)
+    options.calls = 4
+    options.noise_private_key = client_keys[0]
+    var client = Client(server, options, event_loop=0)
+    var url = String("http://", server.address(0).value(), "/hello")
+    for context in range(3):
+        var call = ClientCall.get(url)
+        call.options.security = Security.NOISE_IK
+        call.options.noise_peer_key = server_keys[1]
+        call.options.noise_pre_shared_key = NoiseKey(0x5A) if context == 1 else pre_shared_key
+        call.options.key_exchange = KeyExchange.X25519 if context == 2 else KeyExchange.X25519_MLKEM768
+        client.submit(call^, UInt64(context))
+
+    var remaining = 3
+    var completed = List[Completed]()
+    var rounds = 0
+    while remaining > 0 and rounds < 500:
+        rounds += 1
+        _ = server.take_call(0, 10_000)
+        client.take_completed(completed)
+        for position in range(len(completed)):
+            ref done = completed[position]
+            remaining -= 1
+            if done.context == 0:
+                assert_false(Bool(done.error), "the holder of the key is answered")
+                assert_equal(_text(done.response.value().body()), "Hello!")
+            else:
+                assert_true(Bool(done.error), "a mismatched key or key exchange fails the handshake")
+    assert_equal(remaining, 0, "every call completed within the rounds allowed")
+    assert_equal(Int(server.event_loop_statistics(0).requests), 1, "no mismatched call reached a route")
+
+    var plain = ClientCall.get(url)
+    plain.options.noise_pre_shared_key = pre_shared_key
+    var refusal = Status.SUCCESS
+    try:
+        client.submit(plain^, 3)
+    except error:
+        refusal = error.status
+    assert_true(refusal == Status.INVALID_ARGUMENT, "a plaintext call with a pre-shared key is refused")
+    _ = completed^
+    _ = client^
+    server.stop()
+
+    var unsealed = Interface("127.0.0.1:0", connections=1)
+    unsealed.noise_pre_shared_key = pre_shared_key
+    refusal = Status.SUCCESS
+    try:
+        _ = Server(library, [unsealed^])
+    except error:
+        refusal = error.status
+    assert_true(refusal == Status.INVALID_ARGUMENT, "a plaintext interface with a pre-shared key is refused")
+
+
 # endregion Server and Client
 
 
@@ -479,5 +549,6 @@ def main() raises:
     suite.test[test_server_answers_a_bound_client]()
     suite.test[test_streamed_bodies_download_past_the_response_cap]()
     suite.test[test_noise_authorizers_admit_and_reject]()
+    suite.test[test_pre_shared_key_admits_only_its_holders]()
     suite.test[test_readme_quickstart]()
     suite^.run()

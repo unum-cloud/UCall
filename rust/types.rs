@@ -29,6 +29,7 @@ pub(crate) type ucall_http_status_t = u32;
 pub(crate) type ucall_io_backend_t = c_int;
 pub(crate) type ucall_cpu_class_t = c_int;
 pub(crate) type ucall_security_t = c_int;
+pub(crate) type ucall_key_exchange_t = c_int;
 pub(crate) type ucall_verb_t = c_int;
 pub(crate) type ucall_log_level_t = c_int;
 pub(crate) type ucall_log_format_t = c_int;
@@ -118,6 +119,11 @@ unsafe extern "C" {
     fn ucall_cpu_class_name(cpu_class: ucall_cpu_class_t) -> *const c_char;
     fn ucall_io_backend_from_name(name: ucall_bytes_view_t, backend: *mut ucall_io_backend_t) -> ucall_status_t;
     fn ucall_cpu_class_from_name(name: ucall_bytes_view_t, cpu_class: *mut ucall_cpu_class_t) -> ucall_status_t;
+    fn ucall_key_exchange_name(key_exchange: ucall_key_exchange_t) -> *const c_char;
+    fn ucall_key_exchange_from_name(
+        name: ucall_bytes_view_t,
+        key_exchange: *mut ucall_key_exchange_t,
+    ) -> ucall_status_t;
     fn ucall_status_name(status: ucall_status_t) -> *const c_char;
     fn ucall_status_from_name(name: ucall_bytes_view_t, status: *mut ucall_status_t) -> ucall_status_t;
     fn ucall_version_name() -> *const c_char;
@@ -825,6 +831,44 @@ impl Security {
     }
 }
 
+/// The key exchange of a Noise handshake, which both sides must match.
+///
+/// Prints and parses its stable name, like "x25519-mlkem768".
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub enum KeyExchange {
+    /// X25519 and ML-KEM-768 together: recorded traffic stays private unless both break.
+    #[default]
+    X25519MLKEM768,
+    /// X25519 alone, for standard Noise peers: recorded traffic falls to a quantum computer.
+    X25519,
+}
+
+impl KeyExchange {
+    pub(crate) fn to_raw(self) -> ucall_key_exchange_t {
+        self as ucall_key_exchange_t
+    }
+}
+
+impl fmt::Display for KeyExchange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(unsafe { static_string(ucall_key_exchange_name(self.to_raw())) })
+    }
+}
+
+impl FromStr for KeyExchange {
+    type Err = Error;
+
+    /// Reads a stable name back, failing with [`Status::InvalidArgument`] on one no exchange has.
+    fn from_str(name: &str) -> Result<Self> {
+        let mut raw: ucall_key_exchange_t = 0;
+        match unsafe { ucall_key_exchange_from_name(view(name.as_bytes()), &mut raw) } {
+            0 if raw == KeyExchange::X25519.to_raw() => Ok(KeyExchange::X25519),
+            0 if raw == KeyExchange::X25519MLKEM768.to_raw() => Ok(KeyExchange::X25519MLKEM768),
+            _ => Err(fail(Status::InvalidArgument, "no key exchange has that name")),
+        }
+    }
+}
+
 /// Decides whether a peer presenting an authenticated static key may proceed past the handshake:
 /// a handler the caller keeps for `'handler`, which the library calls through its C callback and
 /// context.
@@ -987,6 +1031,9 @@ mod tests {
         assert_eq!("linux-epollaio".parse::<Backend>(), Ok(Backend::LinuxEpollAIO));
         assert_eq!("automatic".parse::<Backend>(), Ok(Backend::Automatic));
         assert_eq!("serial".parse::<CPUClass>(), Ok(CPUClass::Serial));
+        assert_eq!("x25519".parse::<KeyExchange>(), Ok(KeyExchange::X25519));
+        assert_eq!(KeyExchange::default().to_string(), "x25519-mlkem768");
+        assert!("mlkem768".parse::<KeyExchange>().is_err());
         let unknown = "linux-epol".parse::<Backend>().unwrap_err();
         assert_eq!(unknown.status, Status::InvalidArgument);
         assert!("".parse::<CPUClass>().is_err());

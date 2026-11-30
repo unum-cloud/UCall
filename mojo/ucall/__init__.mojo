@@ -66,6 +66,7 @@ from ucall.types import (
     Deferred,
     Error,
     HTTPStatus,
+    KeyExchange,
     Log,
     LogFormat,
     LogLevel,

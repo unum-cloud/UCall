@@ -68,6 +68,27 @@ target_link_libraries(
 )
 add_test(NAME ucall_test_header_only COMMAND ucall_test_header_only)
 
+# Every handshake pattern over the serial kits and the newest compiled ones under Memcheck, its secrets tagged, so a
+# branch or a table index on one fails; native, unsanitized builds only, as Memcheck runs host binaries uninstrumented.
+find_program(UCALL_VALGRIND_EXECUTABLE valgrind)
+if (NOT CMAKE_CROSSCOMPILING AND UCALL_BUILD_SANITIZERS STREQUAL "off" AND UCALL_VALGRIND_MEMCHECK_FOUND
+    AND UCALL_VALGRIND_EXECUTABLE)
+    add_executable(ucall_test_constant_time tunnel/constant_time.cpp ${ucall_serial_x25519_sources_})
+    target_include_directories(
+        ucall_test_constant_time PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} "${PROJECT_SOURCE_DIR}/src"
+                                         "${PROJECT_SOURCE_DIR}/tools"
+    )
+    target_link_libraries(
+        ucall_test_constant_time PRIVATE ucall_static ucall_header ucall_warnings fmt::fmt stringzilla::header
+                                         stringzilla::cpu_capabilities_compiled
+    )
+    add_test(NAME ucall_test_constant_time
+             COMMAND ${UCALL_VALGRIND_EXECUTABLE} --error-exitcode=1 --vex-guest-chase=no
+                     --suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tunnel/constant_time.supp
+                     $<TARGET_FILE:ucall_test_constant_time>
+    )
+endif ()
+
 if (UNIX AND TARGET ucall_cli)
     add_executable(ucall_test_tools tools.cpp)
     target_include_directories(

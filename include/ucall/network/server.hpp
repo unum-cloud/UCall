@@ -7,7 +7,7 @@
 #pragma once
 
 #include <bit>     // `std::bit_ceil`, `std::bit_cast`
-#include <utility> // `std::to_underlying`
+#include <utility> // `std::exchange`, `std::to_underlying`
 
 #include "ucall/http/multipart.hpp" // `split_multipart`, `header_parameter`, `part_header`
 #include "ucall/http/routes.hpp" // `count_path_segments`, `extract_path_component`, `parse_segment`, `parsed_segment_t`
@@ -159,6 +159,7 @@ struct server : ucall_server_handle_t {
         event_loops.clear();
         for (auto& network_interface : network_interfaces) {
             crypto_t::secure_zero(network_interface.private_key);
+            crypto_t::secure_zero(network_interface.pre_shared_key_bytes);
             std::destroy_at(&network_interface);
         }
         if (!network_interfaces.empty())
@@ -335,6 +336,10 @@ struct server : ucall_server_handle_t {
                 std::memcpy(network_interface.peer_key, *settings.noise_peer_key, sizeof(network_interface.peer_key));
                 settings.noise_peer_key = &network_interface.peer_key;
             }
+            if (auto const* key = std::exchange(settings.noise_pre_shared_key, nullptr)) {
+                std::memcpy(network_interface.pre_shared_key_bytes, *key, sizeof(*key));
+                network_interface.pre_shared_key = &network_interface.pre_shared_key_bytes;
+            }
             std::string_view const device = text_view(settings.device_name);
             if (!http_t::valid_view(settings.address) || !http_t::valid_view(settings.device_name) ||
                 http_t::find(device, '\0') != std::string_view::npos) {
@@ -351,8 +356,10 @@ struct server : ucall_server_handle_t {
             }
             if ((!settings.address.length && !settings.listen_descriptor) ||
                 !formatting_t::security_valid(settings.security) ||
+                !formatting_t::key_exchange_valid(settings.key_exchange) ||
                 !formatting_t::send_policy_valid(settings.send_policy) ||
                 (settings.security != ucall_security_none_k && !settings.noise_private_key) ||
+                (settings.security == ucall_security_none_k && network_interface.pre_shared_key) ||
                 (settings.security == ucall_security_noise_xx_k && !settings.peer_authorizer) ||
                 (settings.security == ucall_security_noise_kk_k && !settings.noise_peer_key)) {
                 publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);

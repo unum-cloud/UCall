@@ -142,6 +142,13 @@ typedef struct ucall_client_call_options_t {
     /** The server's expected key; needed for IK and KK. */
     ucall_noise_key_t const* noise_peer_key;
 
+    /** The secret the server's interface also holds, mixed first into the handshake. Refused on a
+     *  plaintext call. Default: NULL. */
+    ucall_noise_key_t const* noise_pre_shared_key;
+
+    /** Noise key exchange, matched by both sides. Default: X25519 with ML-KEM-768. */
+    ucall_key_exchange_t key_exchange;
+
     /** When the call completes: once the whole response is buffered, or once its head arrived, with
      *  the body pulled through @c ucall_client_response_body_chunk(). Redirects stay buffered, and
      *  only the final response streams. A streamed body has no deadline once its head arrived;
@@ -196,9 +203,9 @@ typedef struct ucall_client_call_t {
  *  @par Statuses:
  *  - @c ucall_status_uninitialized_k The @c client is @c NULL.
  *  - @c ucall_status_unsupported_k The @c url names a scheme other than @c http and @c http+noise.
- *  - @c ucall_status_invalid_argument_k A view, the @c verb, the security mode or the body delivery
- *    is invalid, the mode lacks the key or authorizer it needs, or the @c url has no scheme or a
- *    malformed authority.
+ *  - @c ucall_status_invalid_argument_k A view, the @c verb, the security mode, the key exchange or
+ *    the body delivery is invalid, the mode lacks the key or authorizer it needs, a plaintext call
+ *    carries a pre-shared key, or the @c url has no scheme or a malformed authority.
  *  - @c ucall_status_contended_k Every call the client admits is taken.
  *  - @c ucall_status_overflow_k The @c url's length overflows its counter.
  */

@@ -263,7 +263,7 @@ Examples of primitive combinations are:
 | `25519_ChaChaPoly_BLAKE2s` |   Curve25519 | ChaCha20-Poly1305 | BLAKE2s |
 | `448_ChaChaPoly_SHA512`    |     Curve448 | ChaCha20-Poly1305 | SHA-512 |
 
-UCall implements exclusively the `25519_AESGCM_SHA256`.
+UCall implements exclusively the `25519_AESGCM_SHA256`, with `25519+MLKEM768_AESGCM_SHA256` for its hybrid handshakes.
 First, it uses the [Curve25519](https://en.wikipedia.org/wiki/Curve25519) elliptic curve for the DH asymmetric key exchange to produce a shared secret.
 Then, it uses the [AES-256-GCM](https://en.wikipedia.org/wiki/Advanced_Encryption_Standard) authenticated symmetric cipher for encrypting and decrypting the data.
 Finally, it uses the [SHA-256](https://en.wikipedia.org/wiki/SHA-2) hash function for hashing operations during the handshake and key derivation.
@@ -276,6 +276,36 @@ The implemented x86 and Arm kernels use the available cryptographic instruction 
 Noise itself sits __beneath__ HTTP, independently of the socket backend.
 Payloads split into independently authenticated records, invisible to the protocol above.
 The record bound comes from its two-byte length prefix and authentication overhead; it does not become an application message-size limit.
+
+### Post-Quantum: Hybrid ML-KEM and Pre-Shared Keys
+
+An attacker can record handshakes today and decrypt them once a quantum computer breaks X25519.
+Two independent settings guard against that, on every interface and every call:
+
+- __`key_exchange`__ picks the key exchange, and both sides must match.
+  The default, `ucall_key_exchange_x25519_mlkem768_k`, adds ML-KEM-768 to every X25519 exchange through Noise HFS, as TLS does with `X25519MLKEM768`.
+  `ucall_key_exchange_x25519_k` speaks to standard Noise peers.
+- __`noise_pre_shared_key`__ is a 32-byte secret both sides hold, mixed first into the handshake as `psk0`.
+  A peer without it is refused at the first message, and a plaintext interface or call carrying one is refused with `ucall_status_invalid_argument_k`.
+
+| Against an attacker who records today and owns a quantum computer later | Classical | + psk0                           | + hybrid                         | Both                    |
+| :---------------------------------------------------------------------- | :-------- | :------------------------------- | :------------------------------- | :---------------------- |
+| Session confidentiality                                                 | broken    | holds while the psk stays secret | holds unless ML-KEM breaks       | holds unless both fail  |
+| Session confidentiality after a later psk theft                         | n/a       | broken                           | n/a                              | holds                   |
+| Session confidentiality after a later static key theft                  | broken    | holds while the psk stays secret | holds                            | holds                   |
+| XX identities hidden                                                    | no        | yes, sealed under the psk        | yes, both statics follow the KEM | yes                     |
+| IK initiator identity hidden                                            | no        | yes                              | no, its static precedes the KEM  | yes                     |
+| KK identities                                                           | none sent | none sent                        | none sent                        | none sent               |
+| Impersonation with a quantum computer during the handshake              | possible  | blocked for non-holders          | possible, as statics stay X25519 | blocked for non-holders |
+
+What holds regardless of the setting:
+
+- __Symmetric primitives.__ AES-256-GCM and HMAC-SHA-256 keep about 128-bit security under Grover's algorithm.
+- __Combined secrets.__ The X25519 secrets, the ML-KEM secret and the psk each enter the chaining key through HKDF, and every public value enters the transcript hash, so breaking one input alone yields nothing.
+- __No downgrade.__ The full pattern name, such as `Noise_IKhfs+psk0_25519+MLKEM768_AESGCM_SHA256`, is hashed first, and nothing negotiates the exchange, so a man in the middle stripping ML-KEM fails the first tag.
+- __Fresh coins.__ ML-KEM seeds and coins come from the operating system and are never reused.
+
+Static identities stay X25519, so `ucall_noise_key_t`, authorizers and key files keep their 32-byte shape.
 
 ### Authentication: Macaroons, Biscuits, and Other Pastries
 

@@ -108,6 +108,10 @@ inline bool security_valid(ucall_security_t security) noexcept {
     return security >= ucall_security_none_k && security <= ucall_security_noise_kk_k;
 }
 
+inline bool key_exchange_valid(ucall_key_exchange_t key_exchange) noexcept {
+    return key_exchange >= ucall_key_exchange_x25519_mlkem768_k && key_exchange <= ucall_key_exchange_x25519_k;
+}
+
 inline bool send_policy_valid(ucall_send_policy_t send_policy) noexcept {
     return send_policy >= ucall_send_policy_automatic_k && send_policy <= ucall_send_policy_copying_k;
 }

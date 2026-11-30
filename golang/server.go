@@ -90,6 +90,11 @@ type Interface struct {
 	NoisePrivateKey *NoiseKey
 	// NoisePeerKey is the one initiator's static public key Noise KK admits.
 	NoisePeerKey *NoiseKey
+	// NoisePreSharedKey is a secret every client also holds, mixed first into every handshake;
+	// refused on a plaintext interface.
+	NoisePreSharedKey *NoiseKey
+	// KeyExchange is the key exchange of Noise handshakes, which clients must match.
+	KeyExchange KeyExchange
 	// PeerAuthorizer vets each client's authenticated static key; Noise XX needs one.
 	PeerAuthorizer PeerAuthorizer
 	// EventLoops accepting here; zero means one, or a named device's receive queues.
@@ -216,6 +221,8 @@ func (server *Server) lower(call *call, network *Interface) C.ucall_network_inte
 		security:                   C.ucall_security_t(network.Security),
 		noise_private_key:          C.ucall_go_key(call.key(network.NoisePrivateKey)),
 		noise_peer_key:             C.ucall_go_key(call.key(network.NoisePeerKey)),
+		noise_pre_shared_key:       C.ucall_go_key(call.key(network.NoisePreSharedKey)),
+		key_exchange:               C.ucall_key_exchange_t(network.KeyExchange),
 		peer_authorizer:            authorize,
 		peer_authorizer_context:    authorizeContext,
 		event_loops:                C.size_t(network.EventLoops),

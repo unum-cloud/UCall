@@ -36,6 +36,7 @@ from ucall.types import (
     Outcome,
     PeerAddress,
     PeerAuthorizer,
+    KeyExchange,
     Security,
     Status,
     Verb,
@@ -111,6 +112,8 @@ struct NetworkInterfaceArguments(ImplicitlyCopyable):
     var memory_domain: Int32
     var noise_private_key: Optional[Pointer[NoiseKey, ImmUntrackedOrigin]]
     var noise_peer_key: Optional[Pointer[NoiseKey, ImmUntrackedOrigin]]
+    var noise_pre_shared_key: Optional[Pointer[NoiseKey, ImmUntrackedOrigin]]
+    var key_exchange: KeyExchange
     var peer_authorizer: Address
     var peer_authorizer_context: Address
     var event_loops: c_size_t
@@ -431,6 +434,10 @@ struct Interface(Copyable, Movable):
     """The server identity for handshakes, required unless `security` is `NONE`."""
     var noise_peer_key: Optional[NoiseKey]
     """The one initiator's static public key a `NOISE_KK` interface admits."""
+    var noise_pre_shared_key: Optional[NoiseKey]
+    """A secret every client also holds, mixed first into every handshake; refused when `security` is `NONE`."""
+    var key_exchange: KeyExchange
+    """The key exchange of Noise handshakes, which clients must match; X25519 with ML-KEM-768 by default."""
     var peer_authorizer: PeerAuthorizer
     """Vets each client's authenticated static key before any of its requests is read."""
     var event_loops: Int
@@ -458,6 +465,8 @@ struct Interface(Copyable, Movable):
         self.security = Security.NONE
         self.noise_private_key = None
         self.noise_peer_key = None
+        self.noise_pre_shared_key = None
+        self.key_exchange = KeyExchange.X25519_MLKEM768
         self.peer_authorizer = PeerAuthorizer()
         self.event_loops = event_loops
         self.connections = connections
@@ -751,6 +760,8 @@ struct Server:
                     Int32(-1),
                     _pointer_in(interface.noise_private_key),
                     _pointer_in(interface.noise_peer_key),
+                    _pointer_in(interface.noise_pre_shared_key),
+                    interface.key_exchange,
                     interface.peer_authorizer.callback,
                     interface.peer_authorizer.context,
                     c_size_t(interface.event_loops),

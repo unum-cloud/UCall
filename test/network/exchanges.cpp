@@ -66,7 +66,11 @@ static void test_exchanges(sweep_cell_t const& cell) {
     // The reply copies the echoed body once, and a pool at most what it took of the request, which
     // a 6.18 stream that outruns its receive copies into the backlog as well.
     std::uint64_t const pool_copies = backend == ucall_io_backend_linux_uring618_k ? 2 : pooled ? 1 : 0;
-    std::uint64_t const copied_limit = payload.size() + pool_copies * received;
+    // A receive that splits a sealed record moves the record's tail to the front before opening it.
+    std::uint64_t const compaction_limit = cell.security != ucall_security_none_k
+                                               ? ucall::tunnel::secure_tunnel_max_record_k
+                                               : 0;
+    std::uint64_t const copied_limit = payload.size() + pool_copies * received + compaction_limit;
     expect_true(copied >= payload.size() && copied <= copied_limit,
                 "{} bytes copied for a {}-byte echo of {} received bytes", copied, payload.size(), received);
     // Only a socket accepted in Registered I/O sends unregistered bytes through a slice.
@@ -164,6 +168,73 @@ static void test_server_kk_wrong_initiator(sweep_cell_t const& cell) {
     expect_true(completed.outcome.status != ucall_status_success_k, "a stranger's KK call answered {}",
                 ucall_status_name(completed.outcome.status));
     expect_true(!fixture.dispatched, "{} requests reached a route", fixture.dispatched.load());
+    fixture.stop();
+}
+
+/** An interface holding a pre-shared key answers only calls under that key and its key exchange, a
+ *  pooled connection never carries a call under another key, not even no key against an all-zero
+ *  one, the resolved options never echo the key, and a plaintext psk is refused. */
+static void test_server_pre_shared_key(sweep_cell_t const& cell) {
+    ucall_noise_key_t const pre_shared_key {}, other_key {0x5A};
+    fixture_t fixture {cell, {.pre_shared_key = &pre_shared_key}};
+    if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
+    expect_true(!fixture.resolved.interfaces[0].noise_pre_shared_key, "the resolved options echo the key");
+    auto const url = fmt::format("{}/echo/1", fixture.url);
+    auto call = [&](ucall_noise_key_t const* key, ucall_key_exchange_t key_exchange) {
+        ucall_outcome_t outcome {};
+        ucall_client_call_t arguments {};
+        arguments.client = fixture.client;
+        arguments.outcome = &outcome;
+        arguments.url = bytes_view(url);
+        arguments.verb = ucall_verb_get_k;
+        arguments.options.security = cell.security;
+        arguments.options.noise_peer_key = &fixture.server_public;
+        arguments.options.noise_pre_shared_key = key;
+        arguments.options.key_exchange = key_exchange;
+        arguments.context = &outcome;
+        ucall_client_call(&arguments);
+        expect_true(outcome.status == ucall_status_success_k, "submission: {}", ucall_status_name(outcome.status));
+        auto completed = fixture.wait();
+        expect_true(completed.context == &outcome, "the submitted call completed");
+        if (completed.response) ucall_client_response_free(completed.response);
+        return completed.outcome.status;
+    };
+    ucall_status_t const matched = call(&pre_shared_key, ucall_key_exchange_x25519_mlkem768_k);
+    expect_true(matched == ucall_status_success_k, "the shared key answered {}", ucall_status_name(matched));
+    std::size_t const dispatched = fixture.dispatched;
+    for (ucall_status_t const refused :
+         {call(&other_key, ucall_key_exchange_x25519_mlkem768_k), call(nullptr, ucall_key_exchange_x25519_mlkem768_k),
+          call(&pre_shared_key, ucall_key_exchange_x25519_k)})
+        expect_true(refused != ucall_status_success_k, "a mismatched call answered {}", ucall_status_name(refused));
+    expect_true(fixture.dispatched == dispatched, "{} mismatched calls reached a route",
+                fixture.dispatched - dispatched);
+
+    auto const plain_url = fmt::format("http://{}/echo/1", fixture.address);
+    ucall_outcome_t outcome {};
+    ucall_client_call_t plain {};
+    plain.client = fixture.client;
+    plain.outcome = &outcome;
+    plain.url = bytes_view(plain_url);
+    plain.verb = ucall_verb_get_k;
+    plain.options.noise_pre_shared_key = &pre_shared_key;
+    ucall_client_call(&plain);
+    expect_true(outcome.status == ucall_status_invalid_argument_k, "a plaintext psk call answered {}",
+                ucall_status_name(outcome.status));
+
+    ucall_network_interface_t network_interface {};
+    network_interface.address = bytes_view("127.0.0.1:0");
+    network_interface.max_concurrent_connections = 1;
+    network_interface.noise_pre_shared_key = &pre_shared_key;
+    ucall_server_options_t config {};
+    config.interfaces = &network_interface;
+    config.interfaces_count = 1;
+    config.backend = cell.backend;
+    ucall_server_t server {};
+    ucall_server_init_t init {&server, &outcome, &config, nullptr};
+    ucall_server_init(&init);
+    expect_true(outcome.status == ucall_status_invalid_argument_k, "a plaintext psk interface answered {}",
+                ucall_status_name(outcome.status));
+    ucall_server_free(server);
     fixture.stop();
 }
 
@@ -2610,6 +2681,7 @@ void test_exchanges_cell(sweep_cell_t const& cell, split_mix_generator_t& genera
     test_streamed_reply(cell);
     test_pipelined_streams(cell);
     if (cell.security == ucall_security_noise_kk_k) test_server_kk_wrong_initiator(cell);
+    if (cell.security != ucall_security_none_k) test_server_pre_shared_key(cell);
 #if UCALL_OS_POSIX_
     if (cell.security == ucall_security_noise_xx_k) test_streamed_body_noise(cell);
 #endif

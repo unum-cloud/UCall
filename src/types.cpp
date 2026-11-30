@@ -2,7 +2,7 @@
  *  @file src/types.cpp
  *  @author Ash Vardanian
  *  @date October 19, 2026
- *  @brief Status, backend and CPU class names, and the linked version.
+ *  @brief Status, backend, CPU class and key exchange names, and the linked version.
  */
 #include <cstddef> // `std::size_t`
 
@@ -49,6 +49,9 @@ constexpr ucall_io_backend_t backends_k[] {
     ucall_io_backend_linux_uring612_k, ucall_io_backend_linux_uring618_k, ucall_io_backend_bsd_kqueue_k,
     ucall_io_backend_windows_iocp_k,   ucall_io_backend_windows_rio_k,
 };
+
+/** Every key exchange the C enum names. */
+constexpr ucall_key_exchange_t key_exchanges_k[] {ucall_key_exchange_x25519_mlkem768_k, ucall_key_exchange_x25519_k};
 
 extern "C" {
 
@@ -113,6 +116,14 @@ char const* ucall_cpu_class_name(ucall_cpu_class_t cpu_class) {
     return "unrecognized";
 }
 
+char const* ucall_key_exchange_name(ucall_key_exchange_t key_exchange) {
+    switch (key_exchange) {
+    case ucall_key_exchange_x25519_mlkem768_k: return "x25519-mlkem768";
+    case ucall_key_exchange_x25519_k: return "x25519";
+    }
+    return "unrecognized";
+}
+
 ucall_status_t ucall_io_backend_from_name(ucall_bytes_view_t name, ucall_io_backend_t* backend) {
     return read_name(name, backends_k, ucall_io_backend_name, backend);
 }
@@ -121,6 +132,10 @@ ucall_status_t ucall_cpu_class_from_name(ucall_bytes_view_t name, ucall_cpu_clas
     if (named(ucall_cpu_class_name(ucall_cpu_class_unknown_k), name))
         return *cpu_class = ucall_cpu_class_unknown_k, ucall_status_success_k;
     return read_name(name, cpu_classes_k, ucall_cpu_class_name, cpu_class);
+}
+
+ucall_status_t ucall_key_exchange_from_name(ucall_bytes_view_t name, ucall_key_exchange_t* key_exchange) {
+    return read_name(name, key_exchanges_k, ucall_key_exchange_name, key_exchange);
 }
 
 void ucall_version(int* major, int* minor, int* patch) {

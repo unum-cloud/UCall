@@ -11,6 +11,7 @@
 static char const* spell_status(int value) { return ucall_status_name((ucall_status_t)value); }
 static char const* spell_backend(int value) { return ucall_io_backend_name((ucall_io_backend_t)value); }
 static char const* spell_cpu_class(int value) { return ucall_cpu_class_name((ucall_cpu_class_t)value); }
+static char const* spell_key_exchange(int value) { return ucall_key_exchange_name((ucall_key_exchange_t)value); }
 
 /** The C interface spells neither security modes nor verbs, so this module does, in value order. */
 static char const* spell_security(int value) {
@@ -79,6 +80,17 @@ static char const doc_Security[] =                                              
     "  >>> ucall.Security[\"NOISE_XX\"]\n"                                                     //
     "  <Security.NOISE_XX: 1>";
 
+static char const doc_KeyExchange[] =                                                       //
+    "KeyExchange(value)\n"                                                                  //
+    "\n"                                                                                    //
+    "The key exchange of a Noise handshake, which both sides must match. The default,\n"    //
+    "`X25519_MLKEM768`, keeps recorded traffic private unless both X25519 and ML-KEM-768\n" //
+    "break; `X25519` alone speaks to standard Noise peers.\n"                               //
+    "\n"                                                                                    //
+    "Example:\n"                                                                            //
+    "  >>> ucall.KeyExchange[\"X25519\"]\n"                                                 //
+    "  <KeyExchange.X25519: 1>";
+
 static char const doc_SendPolicy[] =                                                               //
     "SendPolicy(value)\n"                                                                          //
     "\n"                                                                                           //
@@ -138,6 +150,14 @@ ucall_py_enum_mirror_t ucall_py_cpu_class_enum = {
 };
 ucall_py_enum_mirror_t ucall_py_security_enum = {
     "Security", doc_Security, ucall_security_none_k, ucall_security_noise_kk_k, spell_security, NULL,
+};
+ucall_py_enum_mirror_t ucall_py_key_exchange_enum = {
+    "KeyExchange",
+    doc_KeyExchange,
+    ucall_key_exchange_x25519_mlkem768_k,
+    ucall_key_exchange_x25519_k,
+    spell_key_exchange,
+    NULL,
 };
 ucall_py_enum_mirror_t ucall_py_send_policy_enum = {
     "SendPolicy", doc_SendPolicy, ucall_send_policy_automatic_k, ucall_send_policy_copying_k, spell_send_policy, NULL,

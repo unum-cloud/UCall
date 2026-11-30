@@ -587,6 +587,12 @@ struct interface_t {
     /** The one initiator's static public key Noise KK admits. */
     ucall_noise_key_t const* noise_peer_key = nullptr;
 
+    /** A secret every client also holds, mixed first into every handshake; refused on plaintext. */
+    ucall_noise_key_t const* noise_pre_shared_key = nullptr;
+
+    /** The key exchange of Noise handshakes, which clients must match. */
+    ucall_key_exchange_t key_exchange = ucall_key_exchange_x25519_mlkem768_k;
+
     /** Vets each client's authenticated key, needed by Noise XX. */
     peer_authorizer_t peer_authorizer {};
 
@@ -615,6 +621,8 @@ struct interface_t {
                 .security = security,
                 .noise_private_key = noise_private_key,
                 .noise_peer_key = noise_peer_key,
+                .noise_pre_shared_key = noise_pre_shared_key,
+                .key_exchange = key_exchange,
                 .peer_authorizer = peer_authorizer.callback(),
                 .peer_authorizer_context = peer_authorizer.context(),
                 .event_loops = event_loops,

@@ -17,6 +17,7 @@ find_program(CMAKE_CXX_COMPILER clang++ REQUIRED)
 
 set(CMAKE_C_COMPILER_TARGET aarch64-linux-gnu)
 set(CMAKE_CXX_COMPILER_TARGET aarch64-linux-gnu)
+set(CMAKE_ASM_COMPILER_TARGET aarch64-linux-gnu)
 
 # NumKong's SME kernels use `__arm_new("za")`, whose lazy saves call `__arm_tpidr2_save` and `__arm_tpidr2_restore`.
 # Only GCC's `libgcc_eh.a` defines them, and the references are hidden, so `-u` pulls those members in statically; LLD

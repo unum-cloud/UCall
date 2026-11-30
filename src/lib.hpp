@@ -272,6 +272,7 @@ struct cpu_traits {
     using sha256_kit_t = tunnel::sha256_kit<stringzilla_capabilities_k>;
     using aes256_gcm_kit_t = tunnel::aes256_gcm_kit<stringzilla_capabilities_k>;
     using x25519_kit_t = tunnel::x25519_kit<stringzilla_capabilities_k>;
+    using mlkem768_kit_t = tunnel::mlkem768_kit<stringzilla_capabilities_k>;
     using row_search_kit_t = typename row_kit_for_cpu_class<cpu_class_>::type;
     using waiter_t = typename waiter_for_cpu_class<cpu_class_>::type;
 
@@ -337,6 +338,7 @@ consteval bool class_advances() noexcept {
            !std::is_same_v<typename own_t::sha256_kit_t, typename parent_t::sha256_kit_t> ||
            !std::is_same_v<typename own_t::aes256_gcm_kit_t, typename parent_t::aes256_gcm_kit_t> ||
            !std::is_same_v<typename own_t::x25519_kit_t, typename parent_t::x25519_kit_t> ||
+           !std::is_same_v<typename own_t::mlkem768_kit_t, typename parent_t::mlkem768_kit_t> ||
            !std::is_same_v<typename own_t::row_search_kit_t, typename parent_t::row_search_kit_t> ||
            !std::is_same_v<typename own_t::waiter_t, typename parent_t::waiter_t> ||
            !std::is_same_v<typename own_t::template atomic_ref<std::uint32_t>,

@@ -38,9 +38,11 @@ using utilities::span;
  *  place, so a returned payload can alias the buffer it came from. Overlap corrupts a record
  *  pipelined behind a handshake message, silently, inside one live allocation no sanitizer sees.
  */
-template <typename sha256_kit_type_, typename aes256_gcm_kit_type_, typename x25519_kit_type_>
+template <typename sha256_kit_type_, typename aes256_gcm_kit_type_, typename x25519_kit_type_,
+          typename mlkem768_kit_type_, typename entropy_kit_type_ = system_entropy_kit_t>
 class secure_tunnel {
-    using crypto_t = secure_tunnel_crypto<sha256_kit_type_, aes256_gcm_kit_type_, x25519_kit_type_>;
+    using crypto_t = secure_tunnel_crypto<sha256_kit_type_, aes256_gcm_kit_type_, x25519_kit_type_, mlkem768_kit_type_,
+                                          entropy_kit_type_>;
     using remote_static_t = typename crypto_t::remote_static_t;
     using secure_tunnel_noise_t = typename crypto_t::secure_tunnel_noise_t;
     using secure_tunnel_pattern_t = typename crypto_t::secure_tunnel_pattern_t;
@@ -94,14 +96,12 @@ class secure_tunnel {
      */
     alignas(secure_tunnel_noise_t) byte_t storage_[sizeof(secure_tunnel_noise_t)];
 
-    /** Seals a close record as @p noise's outbound bytes and shuts the sending side, or answers
-     *  false once the keys are exhausted. */
-    bool seal_close_record(secure_tunnel_noise_t& noise) noexcept {
-        std::size_t const written = crypto_t::seal_record(noise, noise.outbound, 0, secure_tunnel_record_t::close_k);
-        if (!written) return false;
-        noise.outbound_length = written;
-        sending_ = direction_t::shut_k;
-        return true;
+    /** Seals a close record into @p outbound and shuts the sending side, answering its width, or
+     *  zero once the keys are exhausted. */
+    std::size_t seal_close_record(secure_tunnel_noise_t& noise, span<byte_t> outbound) noexcept {
+        std::size_t const written = crypto_t::seal_record(noise, outbound, 0, secure_tunnel_record_t::close_k);
+        if (written) sending_ = direction_t::shut_k;
+        return written;
     }
 
   public:
@@ -135,9 +135,12 @@ class secure_tunnel {
         max_payload_ = requested < secure_tunnel_payload_ceiling_k ? requested : secure_tunnel_payload_ceiling_k;
         role_ = config.role;
 
-        if (config.mode == secure_tunnel_mode_t::plain_k) return secure_tunnel_fault_t::none_k;
+        // A pre-shared key on plaintext would advertise protection that is absent.
+        if (config.mode == secure_tunnel_mode_t::plain_k)
+            return config.pre_shared_key.empty() ? secure_tunnel_fault_t::none_k
+                                                 : fault_ = secure_tunnel_fault_t::misconfigured_k;
 
-        secure_tunnel_pattern_t const* const pattern = crypto_t::pattern_for(config.mode);
+        secure_tunnel_pattern_t const* const pattern = crypto_t::pattern_for(config);
         if (!pattern) return fault_ = secure_tunnel_fault_t::misconfigured_k;
 
         // Every supported pattern either transmits this side's static key or performs a
@@ -148,6 +151,8 @@ class secure_tunnel {
         if (config.local_public.size() && config.local_public.size() != secure_tunnel_key_size_k)
             return fault_ = secure_tunnel_fault_t::misconfigured_k;
         if (config.peer_public.size() && config.peer_public.size() != secure_tunnel_key_size_k)
+            return fault_ = secure_tunnel_fault_t::misconfigured_k;
+        if (config.pre_shared_key.size() && config.pre_shared_key.size() != secure_tunnel_key_size_k)
             return fault_ = secure_tunnel_fault_t::misconfigured_k;
 
         // A pre-message key this side is supposed to already know, and does not, cannot be
@@ -171,19 +176,10 @@ class secure_tunnel {
             std::memcpy(noise.remote_static, config.peer_public.data(), secure_tunnel_key_size_k);
             noise.remote_static_state = remote_static_t::configured_k;
         }
+        if (config.pre_shared_key.size())
+            std::memcpy(noise.pre_shared_key, config.pre_shared_key.data(), secure_tunnel_key_size_k);
 
-        noise.transcript.initialize(pattern->name);
-        noise.transcript.mix_hash({}); // an empty prologue
-
-        // Pre-message keys enter the transcript before any message, the initiator's first.
-        if (pattern->shares_initiator_static()) {
-            byte_t const* const key = initiator ? noise.local_static_public : noise.remote_static;
-            noise.transcript.mix_hash({key, key + secure_tunnel_key_size_k});
-        }
-        if (pattern->shares_responder_static()) {
-            byte_t const* const key = initiator ? noise.remote_static : noise.local_static_public;
-            noise.transcript.mix_hash({key, key + secure_tunnel_key_size_k});
-        }
+        crypto_t::start_handshake(noise, {}); // an empty prologue
 
         // Assigned last: until here the tunnel is still plaintext, so a configuration rejected
         // above leaves nothing constructed for `reset` to find and nothing for a driver to misread.
@@ -252,6 +248,17 @@ class secure_tunnel {
         return encrypts() ? crypto_t::noise_of(storage_).records_opened : 0;
     }
 
+    /**
+     *  @brief Bytes the widest handshake message of this connection occupies, prefix included,
+     *      which is the least an @c advance buffer may hold. Zero for plaintext, which writes none.
+     *
+     *  Asked of the connection rather than fixed per build, so a classical handshake never reserves
+     *  room for a post-quantum one.
+     */
+    [[nodiscard]] std::size_t handshake_size() const noexcept {
+        return encrypts() ? crypto_t::message_bound(*crypto_t::noise_of(storage_).pattern) : 0;
+    }
+
     /** Framing widths and payload cap for this connection. */
     [[nodiscard]] secure_tunnel_geometry_t geometry() const noexcept {
         secure_tunnel_geometry_t result;
@@ -289,8 +296,10 @@ class secure_tunnel {
      *  @brief Advances the tunnel by exactly one IO operation's worth of work.
      *
      *  @param[in] inbound Bytes buffered from the peer.
+     *  @param[out] outbound Storage disjoint from @p inbound, at least @c handshake_size wide,
+     *      where handshake and close bytes are written; the caller keeps them until sent.
      *  @param[in] request What the caller wants. Defaulted, so the hot call site stays at one.
-     *  @return @c outbound points into the tunnel and is valid until the next call on it.
+     *  @return @c outbound is the written prefix of the caller's buffer.
      *
      *  @warning Absorbs the peer's message and produces whatever reply it owes in @b one call, then
      *      reports @c transmitting_k.
@@ -307,7 +316,7 @@ class secure_tunnel {
      *  Idempotent once the record layer is live, so a driver may call it on every completion
      *  without checking first.
      */
-    [[nodiscard]] secure_tunnel_step_t advance(span<byte_t const> inbound,
+    [[nodiscard]] secure_tunnel_step_t advance(span<byte_t const> inbound, span<byte_t> outbound,
                                                secure_tunnel_request_t request = secure_tunnel_request_t::proceed_k,
                                                x25519_fixed_base_t const* fixed_base = nullptr) noexcept {
 
@@ -330,12 +339,18 @@ class secure_tunnel {
 
         auto& noise = crypto_t::noise_of(storage_);
         auto const fail = [&](secure_tunnel_fault_t reason) noexcept {
+            // A failed handshake wipes its secrets, as its connection may idle in a pool.
+            noise.clear();
             fault_ = reason;
             state_ = secure_tunnel_state_t::broken_k;
             step.outbound = {};
             step.state = state_;
             return step;
         };
+        // Public, read from the peer's first message and consumed by our reply within this call.
+        byte_t peer_kem_public[mlkem768_public_size_k];
+        entropy_kit_type_ entropy {};
+        std::size_t written = 0;
 
         // The loop is internal so that no caller ever needs one: absorbing the peer's message and
         // producing the reply it obliges happen in a single call, and every exit either hands the
@@ -349,7 +364,8 @@ class secure_tunnel {
                     state_ = secure_tunnel_state_t::receiving_k;
                     continue;
                 }
-                if (secure_tunnel_fault_t const reason = crypto_t::write_handshake_message(noise, fixed_base);
+                if (secure_tunnel_fault_t const reason = crypto_t::write_handshake_message(
+                        noise, outbound, written, peer_kem_public, {}, entropy, fixed_base);
                     reason != secure_tunnel_fault_t::none_k)
                     return fail(reason);
                 if (noise.handshake_complete()) {
@@ -357,13 +373,12 @@ class secure_tunnel {
                     receiving_ = direction_t::open_k;
                 }
                 state_ = secure_tunnel_state_t::transmitting_k;
-                step.outbound = {noise.outbound, noise.outbound + noise.outbound_length};
+                step.outbound = outbound.first(written);
                 step.state = state_;
                 return step;
 
             case secure_tunnel_state_t::transmitting_k:
                 // Reaching here means the caller sent what it was handed, which is the contract.
-                noise.outbound_length = 0;
                 state_ = noise.handshake_complete() ? secure_tunnel_state_t::ready_k
                                                     : secure_tunnel_state_t::receiving_k;
                 continue;
@@ -377,8 +392,9 @@ class secure_tunnel {
                 std::size_t const declared = crypto_t::peek_length(pending);
                 if (declared > crypto_t::max_message_k) return fail(secure_tunnel_fault_t::malformed_k);
                 if (secure_tunnel_fault_t const reason = crypto_t::read_handshake_message(
-                        noise, {pending.data() + crypto_t::prefix_size_k,
-                                pending.data() + crypto_t::prefix_size_k + declared});
+                        noise,
+                        {pending.data() + crypto_t::prefix_size_k, pending.data() + crypto_t::prefix_size_k + declared},
+                        peer_kem_public);
                     reason != secure_tunnel_fault_t::none_k)
                     return fail(reason);
                 step.consumed += crypto_t::prefix_size_k + declared;
@@ -392,7 +408,8 @@ class secure_tunnel {
 
                 // The peer's message obliged a reply, so it goes out in this same call rather than
                 // making the caller come back and ask.
-                if (secure_tunnel_fault_t const reason = crypto_t::write_handshake_message(noise, fixed_base);
+                if (secure_tunnel_fault_t const reason = crypto_t::write_handshake_message(
+                        noise, outbound, written, peer_kem_public, {}, entropy, fixed_base);
                     reason != secure_tunnel_fault_t::none_k)
                     return fail(reason);
                 if (noise.handshake_complete()) {
@@ -400,27 +417,28 @@ class secure_tunnel {
                     receiving_ = direction_t::open_k;
                 }
                 state_ = secure_tunnel_state_t::transmitting_k;
-                step.outbound = {noise.outbound, noise.outbound + noise.outbound_length};
+                step.outbound = outbound.first(written);
                 step.state = state_;
                 return step;
             }
 
             case secure_tunnel_state_t::ready_k: {
-                if (request == secure_tunnel_request_t::close_k && sending_ == direction_t::open_k &&
-                    !seal_close_record(noise))
-                    return fail(secure_tunnel_fault_t::keys_exhausted_k);
+                bool const closing = request == secure_tunnel_request_t::close_k && sending_ == direction_t::open_k;
+                if (closing && outbound.size() < secure_tunnel_overhead_k)
+                    return fail(secure_tunnel_fault_t::misconfigured_k);
+                if (closing) written = seal_close_record(noise, outbound);
+                if (closing && !written) return fail(secure_tunnel_fault_t::keys_exhausted_k);
                 if (sending_ == direction_t::shut_k && receiving_ == direction_t::shut_k)
                     state_ = secure_tunnel_state_t::closed_k;
-                else if (noise.outbound_length) state_ = secure_tunnel_state_t::transmitting_k;
-                step.outbound = {noise.outbound, noise.outbound + noise.outbound_length};
+                else if (written) state_ = secure_tunnel_state_t::transmitting_k;
+                step.outbound = outbound.first(written);
                 step.state = state_;
                 return step;
             }
 
             case secure_tunnel_state_t::closed_k:
-                // Whatever the closing step handed over has been sent by now; handing it back a
-                // second time would put a duplicate close record on the wire.
-                noise.outbound_length = 0;
+                // Whatever the closing step handed over has been sent by now, and nothing is handed
+                // back, so no duplicate close record reaches the wire.
                 step.state = state_;
                 return step;
 
@@ -598,6 +616,7 @@ class secure_tunnel {
 };
 
 /** Portable tunnel specialization for callers without a CPU dispatch point. */
-using secure_tunnel_t = secure_tunnel<serial_sha256_kit_t, serial_aes256_gcm_kit_t, serial_x25519_kit_t>;
+using secure_tunnel_t =
+    secure_tunnel<serial_sha256_kit_t, serial_aes256_gcm_kit_t, serial_x25519_kit_t, serial_mlkem768_kit_t>;
 
 } // namespace unum::ucall::tunnel

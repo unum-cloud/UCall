@@ -224,6 +224,9 @@ extern ucall_py_enum_mirror_t ucall_py_cpu_class_enum;
 /** The transport security modes, as `ucall.Security`. */
 extern ucall_py_enum_mirror_t ucall_py_security_enum;
 
+/** The key exchanges of a Noise handshake, as <tt>ucall.KeyExchange</tt>. */
+extern ucall_py_enum_mirror_t ucall_py_key_exchange_enum;
+
 /** How an interface sends replies of a page or more, as @c ucall.SendPolicy. */
 extern ucall_py_enum_mirror_t ucall_py_send_policy_enum;
 

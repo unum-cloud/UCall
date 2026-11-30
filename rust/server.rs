@@ -28,12 +28,13 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 
 use crate::types::{
-    Backend, BodyDelivery, BytesView, CPUClass, Deferred, Descriptor, HTTPStatus, Log, NoiseKey, PeerAuthorizer,
-    Result, Security, Status, Verb, authorizer_callback, check, descriptor_from_raw, log_callback, microseconds,
-    raw_descriptor, ucall_body_delivery_t, ucall_bytes_view_t, ucall_cpu_class_t, ucall_http_batch_endpoint_t,
-    ucall_http_status_t, ucall_io_backend_t, ucall_log_t, ucall_noise_key_t, ucall_outcome_status, ucall_outcome_t,
-    ucall_outcome_wait, ucall_peer_authorizer_t, ucall_received_http_request_t, ucall_security_t, ucall_server_t,
-    ucall_status_deferred_k, ucall_verb_t, view, viewed,
+    Backend, BodyDelivery, BytesView, CPUClass, Deferred, Descriptor, HTTPStatus, KeyExchange, Log, NoiseKey,
+    PeerAuthorizer, Result, Security, Status, Verb, authorizer_callback, check, descriptor_from_raw, log_callback,
+    microseconds, raw_descriptor, ucall_body_delivery_t, ucall_bytes_view_t, ucall_cpu_class_t,
+    ucall_http_batch_endpoint_t, ucall_http_status_t, ucall_io_backend_t, ucall_key_exchange_t, ucall_log_t,
+    ucall_noise_key_t, ucall_outcome_status, ucall_outcome_t, ucall_outcome_wait, ucall_peer_authorizer_t,
+    ucall_received_http_request_t, ucall_security_t, ucall_server_t, ucall_status_deferred_k, ucall_verb_t, view,
+    viewed,
 };
 
 // region: Raw Declarations
@@ -48,6 +49,8 @@ struct ucall_network_interface_t {
     memory_domain: i32,
     noise_private_key: *const ucall_noise_key_t,
     noise_peer_key: *const ucall_noise_key_t,
+    noise_pre_shared_key: *const ucall_noise_key_t,
+    key_exchange: ucall_key_exchange_t,
     peer_authorizer: ucall_peer_authorizer_t,
     peer_authorizer_context: *mut c_void,
     event_loops: usize,
@@ -433,6 +436,8 @@ pub struct Interface<'server> {
     security: Security,
     noise_private_key: Option<NoiseKey>,
     noise_peer_key: Option<NoiseKey>,
+    noise_pre_shared_key: Option<NoiseKey>,
+    key_exchange: KeyExchange,
     peer_authorizer: Option<PeerAuthorizer<'server>>,
     event_loops: usize,
     connections: usize,
@@ -466,6 +471,8 @@ impl<'server> Interface<'server> {
             security: Security::None,
             noise_private_key: None,
             noise_peer_key: None,
+            noise_pre_shared_key: None,
+            key_exchange: KeyExchange::X25519MLKEM768,
             peer_authorizer: None,
             event_loops: 0,
             connections: 1024,
@@ -515,6 +522,20 @@ impl<'server> Interface<'server> {
     /// The one initiator's static public key a `NoiseKK` interface admits, known in advance.
     pub fn noise_peer_key(mut self, public_key: NoiseKey) -> Self {
         self.noise_peer_key = Some(public_key);
+        self
+    }
+
+    /// A secret every client of this interface also holds, mixed first into every handshake;
+    /// refused on a plaintext interface.
+    pub fn noise_pre_shared_key(mut self, pre_shared_key: NoiseKey) -> Self {
+        self.noise_pre_shared_key = Some(pre_shared_key);
+        self
+    }
+
+    /// The key exchange of Noise handshakes, which clients must match; X25519 with ML-KEM-768 by
+    /// default.
+    pub fn key_exchange(mut self, key_exchange: KeyExchange) -> Self {
+        self.key_exchange = key_exchange;
         self
     }
 
@@ -743,6 +764,8 @@ impl<'server> Server<'server> {
                     memory_domain: -1,
                     noise_private_key: interface.noise_private_key.as_ref().map_or(ptr::null(), ptr::from_ref),
                     noise_peer_key: interface.noise_peer_key.as_ref().map_or(ptr::null(), ptr::from_ref),
+                    noise_pre_shared_key: interface.noise_pre_shared_key.as_ref().map_or(ptr::null(), ptr::from_ref),
+                    key_exchange: interface.key_exchange.to_raw(),
                     peer_authorizer,
                     peer_authorizer_context,
                     event_loops: interface.event_loops,
@@ -2872,6 +2895,50 @@ mod tests {
             assert_eq!(admitted.body().unwrap(), client_public_key.as_slice());
             assert!(client(1).call(call(stranger_key)).is_err());
         });
+    }
+
+    #[test]
+    fn pre_shared_key_admits_only_its_holders() {
+        let (server_private_key, server_public_key) = generate_noise_keypair().unwrap();
+        let (client_private_key, _) = generate_noise_keypair().unwrap();
+        let (pre_shared_key, other_key) = ([0xA5; 32], [0x5A; 32]);
+        let sealed = loopback(2).security(Security::NoiseIK, server_private_key).noise_pre_shared_key(pre_shared_key);
+        let answered = core::sync::atomic::AtomicUsize::new(0);
+        let pong = |request: Request| {
+            answered.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let _ = request.reply(HTTPStatus::OK, &[], b"pong");
+        };
+        let mut server = Server::new(&[sealed]).unwrap();
+        server.get("/ping", &pong).unwrap();
+        let address = server.address(0).unwrap().to_owned();
+        let call = |key, key_exchange| ClientCall {
+            options: ClientCallOptions {
+                security: Security::NoiseIK,
+                noise_private_key: Some(client_private_key),
+                noise_peer_key: Some(server_public_key),
+                noise_pre_shared_key: key,
+                key_exchange,
+                ..Default::default()
+            },
+            ..ClientCall::get(format!("http://{address}/ping"))
+        };
+        serving(&server, || {
+            let admitted = client(1).call(call(Some(pre_shared_key), KeyExchange::X25519MLKEM768)).unwrap();
+            assert_eq!(admitted.body().unwrap(), b"pong");
+            for refused in
+                [call(Some(other_key), KeyExchange::X25519MLKEM768), call(Some(pre_shared_key), KeyExchange::X25519)]
+            {
+                assert!(client(1).call(refused).is_err());
+            }
+            assert_eq!(answered.load(core::sync::atomic::Ordering::Relaxed), 1);
+            let plain = ClientCall {
+                options: ClientCallOptions { noise_pre_shared_key: Some(pre_shared_key), ..Default::default() },
+                ..ClientCall::get(format!("http://{address}/ping"))
+            };
+            assert_eq!(client(1).call(plain).err().map(|error| error.status), Some(Status::InvalidArgument));
+        });
+        let plain = loopback(1).noise_pre_shared_key(pre_shared_key);
+        assert_eq!(Server::new(&[plain]).err().map(|error| error.status), Some(Status::InvalidArgument));
     }
 
     #[test]

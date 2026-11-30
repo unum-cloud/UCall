@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include <string_view> // `std::string_view`
+#include <utility>     // `std::to_underlying`
 
 #include <stringzilla/capabilities.h>
 #include <stringzilla/hash/serial.h>
@@ -38,6 +39,7 @@
 #endif
 
 #include "ucall/tunnel/curve25519.hpp" // `x25519_multiply_serial`, `x25519_derive_public`
+#include "ucall/tunnel/mlkem768.hpp"   // `mlkem768_generate_serial`, `mlkem768_public_size_k`
 #include "ucall/tunnel/types.hpp"      // `secure_tunnel_fault_t`, `secure_tunnel_key_size_k`, `secure_tunnel_mode_t`
 #include "ucall/utilities/types.hpp"   // `highest_kit`, `span`, `byte_t`
 
@@ -260,15 +262,152 @@ using aes256_gcm_kit =
 template <sz_capability_t caps_>
 using x25519_kit = typename highest_kit<caps_, serial_x25519_kit_t, haswell_x25519_kit_t, neon_x25519_kit_t>::type;
 
+/** Portable ML-KEM-768 over mlkem-native's C arithmetic and Keccak, the floor of its ladder. */
+struct serial_mlkem768_kit_t {
+    static constexpr sz_capability_t capability_k = sz_cap_serial_k;
+    static constexpr bool compiled_k = true;
+    static constexpr auto generate = mlkem768_generate_serial;
+    static constexpr auto encapsulate = mlkem768_encapsulate_serial;
+    static constexpr auto decapsulate = mlkem768_decapsulate_serial;
+};
+
+#if STRINGZILLA_TARGET_HASWELL
+
+/** ML-KEM-768 over mlkem-native's AVX2 assembly, proven constant-time. */
+struct haswell_mlkem768_kit_t {
+    static constexpr sz_capability_t capability_k = sz_cap_haswell_k;
+    static constexpr bool compiled_k = true;
+    static constexpr auto generate = mlkem768_generate_haswell;
+    static constexpr auto encapsulate = mlkem768_encapsulate_haswell;
+    static constexpr auto decapsulate = mlkem768_decapsulate_haswell;
+};
+#else
+
+/** The kit this build lacks, kept so the ladder stays one list. */
+struct haswell_mlkem768_kit_t {
+    static constexpr sz_capability_t capability_k = sz_cap_haswell_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // STRINGZILLA_TARGET_HASWELL
+
+#if STRINGZILLA_TARGET_NEON
+
+/** ML-KEM-768 over mlkem-native's AArch64 assembly, proven constant-time, or its C under MSVC. */
+struct neon_mlkem768_kit_t {
+    static constexpr sz_capability_t capability_k = sz_cap_neon_k;
+    static constexpr bool compiled_k = true;
+    static constexpr auto generate = mlkem768_generate_neon;
+    static constexpr auto encapsulate = mlkem768_encapsulate_neon;
+    static constexpr auto decapsulate = mlkem768_decapsulate_neon;
+};
+#else
+
+/** The kit this build lacks, kept so the ladder stays one list. */
+struct neon_mlkem768_kit_t {
+    static constexpr sz_capability_t capability_k = sz_cap_neon_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // STRINGZILLA_TARGET_NEON
+
+#if STRINGZILLA_TARGET_POWERVSX
+
+/** ML-KEM-768 over mlkem-native's POWER8 VSX arithmetic. */
+struct powervsx_mlkem768_kit_t {
+    static constexpr sz_capability_t capability_k = sz_cap_powervsx_k;
+    static constexpr bool compiled_k = true;
+    static constexpr auto generate = mlkem768_generate_powervsx;
+    static constexpr auto encapsulate = mlkem768_encapsulate_powervsx;
+    static constexpr auto decapsulate = mlkem768_decapsulate_powervsx;
+};
+#else
+
+/** The kit this build lacks, kept so the ladder stays one list. */
+struct powervsx_mlkem768_kit_t {
+    static constexpr sz_capability_t capability_k = sz_cap_powervsx_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // STRINGZILLA_TARGET_POWERVSX
+
+#if STRINGZILLA_TARGET_RVV
+
+/** ML-KEM-768 over mlkem-native's RVV 1.0 arithmetic. */
+struct rvv_mlkem768_kit_t {
+    static constexpr sz_capability_t capability_k = sz_cap_rvv_k;
+    static constexpr bool compiled_k = true;
+    static constexpr auto generate = mlkem768_generate_rvv;
+    static constexpr auto encapsulate = mlkem768_encapsulate_rvv;
+    static constexpr auto decapsulate = mlkem768_decapsulate_rvv;
+};
+#else
+
+/** The kit this build lacks, kept so the ladder stays one list. */
+struct rvv_mlkem768_kit_t {
+    static constexpr sz_capability_t capability_k = sz_cap_rvv_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // STRINGZILLA_TARGET_RVV
+
+/** The ML-KEM-768 kit among the backends @p caps_ admits. */
+template <sz_capability_t caps_>
+using mlkem768_kit = typename highest_kit<caps_, serial_mlkem768_kit_t, haswell_mlkem768_kit_t, neon_mlkem768_kit_t,
+                                          powervsx_mlkem768_kit_t, rvv_mlkem768_kit_t>::type;
+
+/**
+ *  @brief The operating system's cryptographic generator, the only source a production tunnel
+ *      draws keys, KEM seeds and encapsulation coins from.
+ *
+ *  Handed to the handshake steps as an object, so a test can pass one replaying the exact bytes an
+ *  outside vector fixed, while this one carries no state at all.
+ */
+struct system_entropy_kit_t {
+
+    /**
+     *  @brief Fills @p output from the operating system.
+     *  @return @c secure_tunnel_fault_t::entropy_unavailable_k when the platform refused, which
+     *      must abort key generation rather than continue.
+     *
+     *  @warning Never substitute a fast pseudo-random generator here. StringZilla's
+     *      @c sz_fill_random is an AES-based hash - excellent for buffers, and fatal for keys.
+     */
+    [[nodiscard]] static secure_tunnel_fault_t fill(span<byte_t> output) noexcept;
+};
+
+#if UCALL_OS_LINUX_
+inline secure_tunnel_fault_t system_entropy_kit_t::fill(span<byte_t> output) noexcept {
+    while (!output.empty()) {
+        ssize_t const taken = ::getrandom(output.data(), output.size(), 0);
+        if (taken < 0 && errno == EINTR) continue;
+        if (taken <= 0) return secure_tunnel_fault_t::entropy_unavailable_k;
+        output = output.subspan(static_cast<std::size_t>(taken));
+    }
+    return secure_tunnel_fault_t::none_k;
+}
+#elif UCALL_OS_WINDOWS_
+inline secure_tunnel_fault_t system_entropy_kit_t::fill(span<byte_t> output) noexcept {
+    return BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(output.data()), static_cast<ULONG>(output.size()),
+                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0
+               ? secure_tunnel_fault_t::none_k
+               : secure_tunnel_fault_t::entropy_unavailable_k;
+}
+#else
+inline secure_tunnel_fault_t system_entropy_kit_t::fill(span<byte_t> output) noexcept {
+    arc4random_buf(output.data(), output.size());
+    return secure_tunnel_fault_t::none_k;
+}
+#endif
+
 #pragma endregion Cipher Kits
 
-/** Cryptographic primitives and pattern state over the hashing, cipher and X25519 kits it is
- *  handed. */
-template <typename sha256_kit_type_, typename aes256_gcm_kit_type_, typename x25519_kit_type_>
+/** Cryptographic primitives and pattern state over the hashing, cipher, X25519, ML-KEM-768 and
+ *  entropy kits it is handed. */
+template <typename sha256_kit_type_, typename aes256_gcm_kit_type_, typename x25519_kit_type_,
+          typename mlkem768_kit_type_, typename entropy_kit_type_ = system_entropy_kit_t>
 struct secure_tunnel_crypto {
     using sha256_kit_t = sha256_kit_type_;
     using aes256_gcm_kit_t = aes256_gcm_kit_type_;
     using x25519_kit_t = x25519_kit_type_;
+    using mlkem768_kit_t = mlkem768_kit_type_;
+    using entropy_kit_t = entropy_kit_type_;
 
     static constexpr auto sha_init = sha256_kit_t::init;
     static constexpr auto sha_update = sha256_kit_t::update;
@@ -277,7 +416,7 @@ struct secure_tunnel_crypto {
     static constexpr auto aes_encrypt = aes256_gcm_kit_t::encrypt;
     static constexpr auto aes_decrypt = aes256_gcm_kit_t::decrypt;
 
-#pragma region Wire Constants
+#pragma region Constants and Secrets
 
     /**
      *  @brief Output width of SHA-256, and therefore of every chaining value and derived key.
@@ -339,21 +478,6 @@ struct secure_tunnel_crypto {
     static constexpr std::size_t max_handshake_payload_k = max_message_k;
 
     /**
-     *  @brief Bytes reserved inside the connection's storage for what @c advance generates.
-     *
-     *  The widest handshake message any supported pattern writes contains an ephemeral in the
-     *  clear, a static under the AEAD, and the empty payload's tag - ninety-eight bytes with its
-     *  prefix. A close record's nineteen fit easily inside the same buffer, and the two are never
-     *  live at once because a close cannot be requested before the handshake completes.
-     *
-     */
-    static constexpr std::size_t outbound_capacity_k = prefix_size_k + 2 * secure_tunnel_key_size_k + 2 * tag_size_k;
-
-#pragma endregion Wire Constants
-
-#pragma region Secrets
-
-    /**
      *  @brief Overwrites secret bytes so that dead-store elimination cannot remove the write.
      *
      *  Every key, chaining value, and shared secret below is wiped on storage that dies immediately
@@ -378,35 +502,7 @@ struct secure_tunnel_crypto {
         else secure_zero(std::as_writable_bytes(span<secret_type_, 1> {&secret, 1}));
     }
 
-    /**
-     *  @brief Fills @p output with bytes from the operating system's cryptographic generator.
-     *  @return @c secure_tunnel_fault_t::entropy_unavailable_k when the platform refused, which
-     *      must abort key generation rather than continue.
-     *
-     *  @warning Never substitute a fast pseudo-random generator here. StringZilla's
-     *      @c sz_fill_random is an AES-based hash - excellent for buffers, and fatal for keys.
-     */
-    [[nodiscard]] static secure_tunnel_fault_t secure_random_bytes(span<byte_t> output) noexcept {
-#if UCALL_OS_LINUX_
-        while (!output.empty()) {
-            ssize_t const taken = ::getrandom(output.data(), output.size(), 0);
-            if (taken < 0 && errno == EINTR) continue;
-            if (taken <= 0) return secure_tunnel_fault_t::entropy_unavailable_k;
-            output = output.subspan(static_cast<std::size_t>(taken));
-        }
-        return secure_tunnel_fault_t::none_k;
-#elif UCALL_OS_WINDOWS_
-        return BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(output.data()), static_cast<ULONG>(output.size()),
-                               BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0
-                   ? secure_tunnel_fault_t::none_k
-                   : secure_tunnel_fault_t::entropy_unavailable_k;
-#else
-        arc4random_buf(output.data(), output.size());
-        return secure_tunnel_fault_t::none_k;
-#endif
-    }
-
-#pragma endregion Secrets
+#pragma endregion Constants and Secrets
 
     /**
      *  @brief Reads the big-endian length that prefixes every message on the wire.
@@ -718,6 +814,16 @@ struct secure_tunnel_crypto {
             secure_zero(derived);
         }
 
+        /** The specification's @c MixKeyAndHash, which only the @c psk token calls. */
+        void mix_key_and_hash(span<byte_t const, secure_tunnel_key_size_k> material) noexcept {
+            byte_t derived[3][hash_size_k];
+            hkdf_sha256({chaining_key_, chaining_key_ + hash_size_k}, material, 3, derived);
+            std::memcpy(chaining_key_, derived[0], hash_size_k);
+            mix_hash(derived[1]);
+            cipher_.initialize(derived[2]);
+            secure_zero(derived);
+        }
+
         /**
          *  @brief Seals in place with the running hash as associated data, then absorbs the result.
          *  @param[in,out] text The bytes to seal, which the ciphertext replaces.
@@ -792,8 +898,10 @@ struct secure_tunnel_crypto {
 
 #pragma region Patterns
 
-    /** The token vocabulary the three supported patterns are built from. */
+    /** The token vocabulary every supported pattern is built from. */
     enum class secure_tunnel_token_t : std::uint8_t {
+
+        /** Ends a message's tokens. */
         end_k = 0,
 
         /** Ephemeral public key, sent in the clear. */
@@ -813,7 +921,21 @@ struct secure_tunnel_crypto {
 
         /** The two statics. */
         static_static_k,
+
+        /** The pre-shared key, mixed into the chaining key, the hash and the cipher at once. */
+        pre_shared_key_k,
+
+        /** The initiator's ephemeral ML-KEM key, sealed once a key exists, as HFS's @c e1. */
+        kem_ephemeral_k,
+
+        /** HFS's @c ekem1: the responder's ciphertext against @c e1, sealed, then mixed in. */
+        kem_ciphertext_k,
     };
+
+    /** Whether @p token is one of the four Diffie-Hellman operations, adjacent in the enum. */
+    [[nodiscard]] static constexpr bool is_diffie_hellman(secure_tunnel_token_t token) noexcept {
+        return token >= secure_tunnel_token_t::ephemeral_ephemeral_k && token <= secure_tunnel_token_t::static_static_k;
+    }
 
     /**
      *  @brief Which static keys a pattern folds into the transcript before its first message.
@@ -822,7 +944,7 @@ struct secure_tunnel_crypto {
      *  and a pair of booleans can express "the initiator's but not the responder's", which no
      *  pattern here defines and no code below could serve.
      */
-    enum class secure_tunnel_pre_shared_t : std::uint8_t {
+    enum class secure_tunnel_pre_message_t : std::uint8_t {
 
         /** Neither, as @c XX - both sides learn the other's key during the handshake. */
         neither_k,
@@ -836,25 +958,31 @@ struct secure_tunnel_crypto {
 
     struct secure_tunnel_pattern_t {
 
-        /** Tokens one message may contain, which the longest supported message needs all of. */
-        static constexpr std::size_t max_tokens_k = 6;
+        /** Tokens one message may contain, which @c IKhfs+psk0's first message needs all of. */
+        static constexpr std::size_t max_tokens_k = 7;
 
         /** Messages a pattern may define. Three is XX's count, and the largest of the three. */
         static constexpr std::size_t max_messages_k = 3;
 
         char const* name;
-        secure_tunnel_pre_shared_t pre_shared;
+        secure_tunnel_pre_message_t pre_messages;
         std::size_t message_count;
         secure_tunnel_token_t messages[max_messages_k][max_tokens_k];
 
         /** Whether the initiator's static key is in the transcript before any message. */
         [[nodiscard]] bool shares_initiator_static() const noexcept {
-            return pre_shared == secure_tunnel_pre_shared_t::both_statics_k;
+            return pre_messages == secure_tunnel_pre_message_t::both_statics_k;
         }
 
         /** Whether the responder's is. */
         [[nodiscard]] bool shares_responder_static() const noexcept {
-            return pre_shared != secure_tunnel_pre_shared_t::neither_k;
+            return pre_messages != secure_tunnel_pre_message_t::neither_k;
+        }
+
+        /** Whether a @c psk token appears, which makes every @c e token also key the cipher. */
+        [[nodiscard]] constexpr bool mixes_pre_shared_key() const noexcept {
+            // `psk0` is the one placement the modifiers build.
+            return messages[0][0] == secure_tunnel_token_t::pre_shared_key_k;
         }
     };
 
@@ -868,7 +996,7 @@ struct secure_tunnel_crypto {
      */
     static constexpr secure_tunnel_pattern_t pattern_xx_k {
         "Noise_XX_25519_AESGCM_SHA256",
-        secure_tunnel_pre_shared_t::neither_k,
+        secure_tunnel_pre_message_t::neither_k,
         3,
         {
             {secure_tunnel_token_t::ephemeral_k, secure_tunnel_token_t::end_k},
@@ -889,7 +1017,7 @@ struct secure_tunnel_crypto {
      */
     static constexpr secure_tunnel_pattern_t pattern_ik_k {
         "Noise_IK_25519_AESGCM_SHA256",
-        secure_tunnel_pre_shared_t::responder_static_k,
+        secure_tunnel_pre_message_t::responder_static_k,
         2,
         {
             {secure_tunnel_token_t::ephemeral_k, secure_tunnel_token_t::ephemeral_static_k,
@@ -917,7 +1045,7 @@ struct secure_tunnel_crypto {
      */
     static constexpr secure_tunnel_pattern_t pattern_kk_k {
         "Noise_KK_25519_AESGCM_SHA256",
-        secure_tunnel_pre_shared_t::both_statics_k,
+        secure_tunnel_pre_message_t::both_statics_k,
         2,
         {
             {secure_tunnel_token_t::ephemeral_k, secure_tunnel_token_t::ephemeral_static_k,
@@ -927,11 +1055,111 @@ struct secure_tunnel_crypto {
         },
     };
 
-    [[nodiscard]] static secure_tunnel_pattern_t const* pattern_for(secure_tunnel_mode_t mode) noexcept {
-        switch (mode) {
-        case secure_tunnel_mode_t::noise_xx_k: return &pattern_xx_k;
-        case secure_tunnel_mode_t::noise_ik_k: return &pattern_ik_k;
-        case secure_tunnel_mode_t::noise_kk_k: return &pattern_kk_k;
+    /** Places @p token at @p position of @p message, shifting the rest towards its terminator. */
+    static consteval void insert_token_(span<secure_tunnel_token_t, secure_tunnel_pattern_t::max_tokens_k> message,
+                                        std::size_t position, secure_tunnel_token_t token) noexcept {
+        for (std::size_t index = secure_tunnel_pattern_t::max_tokens_k - 1; index > position; --index)
+            message[index] = message[index - 1];
+        message[position] = token;
+    }
+
+    /** Noise's @c psk0: the pre-shared key leads the first message, keying it before any static. */
+    static consteval secure_tunnel_pattern_t with_pre_shared_key(secure_tunnel_pattern_t pattern,
+                                                                 char const* name) noexcept {
+        insert_token_(pattern.messages[0], 0, secure_tunnel_token_t::pre_shared_key_k);
+        pattern.name = name;
+        return pattern;
+    }
+
+    /**
+     *  @brief Noise HFS: @c e1 after the first message's first Diffie-Hellman, or after its
+     *      @c e when it has none, and @c ekem1 after the first @c ee.
+     *
+     *  The specification's prose rule, which snow implements, rather than its table, whose @c KKhfs
+     *  row disagrees with the rule. Every base pattern here sends @c e first and @c ee second.
+     */
+    static consteval secure_tunnel_pattern_t with_kem(secure_tunnel_pattern_t pattern, char const* name) noexcept {
+        std::size_t after = 0;
+        while (pattern.messages[0][after] != secure_tunnel_token_t::ephemeral_k) ++after;
+        for (std::size_t index = after + 1; pattern.messages[0][index] != secure_tunnel_token_t::end_k; ++index)
+            if (is_diffie_hellman(pattern.messages[0][index])) {
+                after = index;
+                break;
+            }
+        insert_token_(pattern.messages[0], after + 1, secure_tunnel_token_t::kem_ephemeral_k);
+        std::size_t exchanged = 0;
+        while (pattern.messages[1][exchanged] != secure_tunnel_token_t::ephemeral_ephemeral_k) ++exchanged;
+        insert_token_(pattern.messages[1], exchanged + 1, secure_tunnel_token_t::kem_ciphertext_k);
+        pattern.name = name;
+        return pattern;
+    }
+
+    static constexpr secure_tunnel_pattern_t pattern_xx_psk0_k = with_pre_shared_key(
+        pattern_xx_k, "Noise_XXpsk0_25519_AESGCM_SHA256");
+    static constexpr secure_tunnel_pattern_t pattern_ik_psk0_k = with_pre_shared_key(
+        pattern_ik_k, "Noise_IKpsk0_25519_AESGCM_SHA256");
+    static constexpr secure_tunnel_pattern_t pattern_kk_psk0_k = with_pre_shared_key(
+        pattern_kk_k, "Noise_KKpsk0_25519_AESGCM_SHA256");
+
+    static constexpr secure_tunnel_pattern_t pattern_xx_hfs_k = with_kem(pattern_xx_k,
+                                                                         "Noise_XXhfs_25519+MLKEM768_AESGCM_SHA256");
+    static constexpr secure_tunnel_pattern_t pattern_ik_hfs_k = with_kem(pattern_ik_k,
+                                                                         "Noise_IKhfs_25519+MLKEM768_AESGCM_SHA256");
+    static constexpr secure_tunnel_pattern_t pattern_kk_hfs_k = with_kem(pattern_kk_k,
+                                                                         "Noise_KKhfs_25519+MLKEM768_AESGCM_SHA256");
+
+    static constexpr secure_tunnel_pattern_t pattern_xx_hfs_psk0_k = with_pre_shared_key(
+        pattern_xx_hfs_k, "Noise_XXhfs+psk0_25519+MLKEM768_AESGCM_SHA256");
+    static constexpr secure_tunnel_pattern_t pattern_ik_hfs_psk0_k = with_pre_shared_key(
+        pattern_ik_hfs_k, "Noise_IKhfs+psk0_25519+MLKEM768_AESGCM_SHA256");
+    static constexpr secure_tunnel_pattern_t pattern_kk_hfs_psk0_k = with_pre_shared_key(
+        pattern_kk_hfs_k, "Noise_KKhfs+psk0_25519+MLKEM768_AESGCM_SHA256");
+
+    static_assert(pattern_ik_hfs_psk0_k.messages[0][secure_tunnel_pattern_t::max_tokens_k - 1] ==
+                      secure_tunnel_token_t::end_k,
+                  "the widest message, IKhfs+psk0's first, must still end in its terminator");
+
+    /**
+     *  @brief Bytes the widest message of @p pattern can occupy, prefix included.
+     *
+     *  Charges a tag to every sealed field, which only the first message's fields can lack, so it
+     *  bounds rather than equals: @c IKhfs+psk0's first message meets it exactly at 1298 bytes.
+     */
+    [[nodiscard]] static constexpr std::size_t message_bound(secure_tunnel_pattern_t const& pattern) noexcept {
+        std::size_t widest = 0;
+        for (std::size_t message = 0; message != pattern.message_count; ++message) {
+            std::size_t width = prefix_size_k + tag_size_k;
+            for (secure_tunnel_token_t const token : pattern.messages[message]) {
+                switch (token) {
+                case secure_tunnel_token_t::ephemeral_k: width += secure_tunnel_key_size_k; break;
+                case secure_tunnel_token_t::static_k: width += secure_tunnel_key_size_k + tag_size_k; break;
+                case secure_tunnel_token_t::kem_ephemeral_k: width += mlkem768_public_size_k + tag_size_k; break;
+                case secure_tunnel_token_t::kem_ciphertext_k: width += mlkem768_ciphertext_size_k + tag_size_k; break;
+                default: break;
+                }
+            }
+            widest = width > widest ? width : widest;
+        }
+        return widest;
+    }
+
+    /** The pattern @p config speaks: its mode's row for the exchange, with or without a psk. */
+    [[nodiscard]] static secure_tunnel_pattern_t const* pattern_for(secure_tunnel_config_t const& config) noexcept {
+        // Indexed by the exchange, its zero value first, then by whether a pre-shared key is given.
+        using rows_t = secure_tunnel_pattern_t const* const[2][2];
+        static constexpr rows_t xx_rows {{&pattern_xx_hfs_k, &pattern_xx_hfs_psk0_k},
+                                         {&pattern_xx_k, &pattern_xx_psk0_k}};
+        static constexpr rows_t ik_rows {{&pattern_ik_hfs_k, &pattern_ik_hfs_psk0_k},
+                                         {&pattern_ik_k, &pattern_ik_psk0_k}};
+        static constexpr rows_t kk_rows {{&pattern_kk_hfs_k, &pattern_kk_hfs_psk0_k},
+                                         {&pattern_kk_k, &pattern_kk_psk0_k}};
+        std::size_t const exchange = std::to_underlying(config.exchange);
+        std::size_t const keyed = config.pre_shared_key.empty() ? 0 : 1;
+        if (exchange >= 2) return nullptr;
+        switch (config.mode) {
+        case secure_tunnel_mode_t::noise_xx_k: return xx_rows[exchange][keyed];
+        case secure_tunnel_mode_t::noise_ik_k: return ik_rows[exchange][keyed];
+        case secure_tunnel_mode_t::noise_kk_k: return kk_rows[exchange][keyed];
         case secure_tunnel_mode_t::plain_k: return nullptr;
         }
         return nullptr;
@@ -968,6 +1196,10 @@ struct secure_tunnel_crypto {
      *  three and a union across modes would save nothing. What differs is the message count, the
      *  two pre-message flags, and when the peer's key becomes trustworthy - all kept by @c pattern
      *  and @c remote_static_state.
+     *
+     *  Holds only what crosses a round trip. Handshake output goes to the caller's buffer, and the
+     *  peer's KEM key lives on @c advance's stack, since the responder reads it and replies in one
+     *  call. The initiator keeps its 64-byte KEM seed rather than the 2400-byte key it expands to.
      */
     struct secure_tunnel_noise_t {
 
@@ -979,6 +1211,10 @@ struct secure_tunnel_crypto {
         byte_t local_ephemeral_public[secure_tunnel_key_size_k] {};
         byte_t remote_static[secure_tunnel_key_size_k] {};
         byte_t remote_ephemeral[secure_tunnel_key_size_k] {};
+        byte_t pre_shared_key[secure_tunnel_key_size_k] {};
+
+        /** The initiator's FIPS 203 seed, re-expanded when @c ekem1 arrives. */
+        byte_t local_kem_seed[mlkem768_seed_size_k] {};
         remote_static_t remote_static_state {remote_static_t::unknown_k};
 
         /** Live once the pattern's tokens are exhausted and @c split has run. */
@@ -993,10 +1229,6 @@ struct secure_tunnel_crypto {
 
         std::size_t records_sealed {};
         std::size_t records_opened {};
-
-        /** What @c advance generated and the caller has not yet been told is sent. */
-        byte_t outbound[outbound_capacity_k] {};
-        std::size_t outbound_length {};
 
         /** True on the side that sends the first handshake message. */
         [[nodiscard]] bool initiates() const noexcept { return role == secure_tunnel_role_t::initiator_k; }
@@ -1026,12 +1258,28 @@ struct secure_tunnel_crypto {
         }
 
         /** Draws an ephemeral key, its public half from @p fixed_base when the owner built one. */
-        [[nodiscard]] secure_tunnel_fault_t generate_ephemeral(x25519_fixed_base_t const* fixed_base) noexcept {
-            if (secure_tunnel_fault_t const fault = secure_random_bytes(local_ephemeral_private);
+        [[nodiscard]] secure_tunnel_fault_t generate_ephemeral(entropy_kit_t& entropy,
+                                                               x25519_fixed_base_t const* fixed_base) noexcept {
+            if (secure_tunnel_fault_t const fault = entropy.fill(local_ephemeral_private);
                 fault != secure_tunnel_fault_t::none_k)
                 return fault;
             x25519_derive_public<x25519_kit_t>(local_ephemeral_public, local_ephemeral_private, fixed_base);
             return secure_tunnel_fault_t::none_k;
+        }
+
+        /**
+         *  @brief Re-expands this side's KEM key from its seed and decapsulates @p ciphertext.
+         *  @return False only when the expanded key fails FIPS 203's own hash check, a fault of
+         *      this process, never of the peer: a forged ciphertext yields an unrelated secret.
+         */
+        [[nodiscard]] bool decapsulate_kem(span<byte_t, mlkem768_shared_size_k> shared,
+                                           span<byte_t const, mlkem768_ciphertext_size_k> ciphertext) noexcept {
+            byte_t kem_public[mlkem768_public_size_k], kem_private[mlkem768_private_size_k];
+            mlkem768_kit_t::generate(kem_public, kem_private, local_kem_seed);
+            bool const decapsulated = mlkem768_kit_t::decapsulate(shared, ciphertext, kem_private);
+            secure_zero(kem_private);
+            secure_zero(local_kem_seed);
+            return decapsulated;
         }
 
         void clear() noexcept {
@@ -1044,7 +1292,8 @@ struct secure_tunnel_crypto {
             secure_zero(local_ephemeral_public);
             secure_zero(remote_static);
             secure_zero(remote_ephemeral);
-            secure_zero(outbound);
+            secure_zero(pre_shared_key);
+            secure_zero(local_kem_seed);
         }
     };
 
@@ -1116,10 +1365,38 @@ struct secure_tunnel_crypto {
         secure_zero(noise.local_ephemeral_public);
         secure_zero(noise.remote_ephemeral);
         secure_zero(noise.local_static_private);
+        secure_zero(noise.pre_shared_key);
+        secure_zero(noise.local_kem_seed);
     }
 
     /**
-     *  @brief Writes the pattern message at @c message_index into the tunnel's outbound buffer.
+     *  @brief Starts the transcript with the pattern's name, @p prologue and the pre-message keys.
+     *
+     *  The tunnel passes an empty prologue; tests pass an outside vector's to replay it exactly.
+     */
+    static void start_handshake(secure_tunnel_noise_t& noise, span<byte_t const> prologue) noexcept {
+        noise.transcript.initialize(noise.pattern->name);
+        noise.transcript.mix_hash(prologue);
+
+        // Pre-message keys enter the transcript before any message, the initiator's first.
+        bool const initiator = noise.initiates();
+        if (noise.pattern->shares_initiator_static()) {
+            byte_t const* const key = initiator ? noise.local_static_public : noise.remote_static;
+            noise.transcript.mix_hash({key, key + secure_tunnel_key_size_k});
+        }
+        if (noise.pattern->shares_responder_static()) {
+            byte_t const* const key = initiator ? noise.remote_static : noise.local_static_public;
+            noise.transcript.mix_hash({key, key + secure_tunnel_key_size_k});
+        }
+    }
+
+    /**
+     *  @brief Writes the pattern message at @c message_index, prefix included, into @p outbound.
+     *  @param[out] outbound The caller's buffer, at least @c message_bound of the pattern wide.
+     *  @param[out] written Bytes the message occupies in @p outbound, prefix included.
+     *  @param[in] peer_kem_public The initiator's KEM key, read from its message in this same call.
+     *  @param[in] payload Sealed behind the tokens; the tunnel sends none, outside vectors do.
+     *  @param[in,out] entropy Where ephemerals, KEM seeds and coins come from; tests script it.
      *  @return Why it failed. Never a single code for every cause - an exhausted entropy pool, a
      *      peer forcing a known shared secret, and an outbound buffer this build sized wrongly are
      *      three different problems calling for three different responses.
@@ -1128,25 +1405,30 @@ struct secure_tunnel_crypto {
      *  record layer usable on the write path - a caller may put its first record in the same write
      *  as the final handshake message rather than waiting a round trip to discover it could have.
      */
-    [[nodiscard]] static secure_tunnel_fault_t write_handshake_message(secure_tunnel_noise_t& noise,
-                                                                       x25519_fixed_base_t const* fixed_base) noexcept {
-        if (noise.handshake_complete()) return secure_tunnel_fault_t::misconfigured_k;
+    [[nodiscard]] static secure_tunnel_fault_t write_handshake_message(
+        secure_tunnel_noise_t& noise, span<byte_t> outbound, std::size_t& written,
+        span<byte_t const, mlkem768_public_size_k> peer_kem_public, span<byte_t const> payload, entropy_kit_t& entropy,
+        x25519_fixed_base_t const* fixed_base) noexcept {
+        if (noise.handshake_complete() || outbound.size() < prefix_size_k)
+            return secure_tunnel_fault_t::misconfigured_k;
 
-        byte_t* const body = noise.outbound + prefix_size_k;
-        std::size_t const capacity = outbound_capacity_k - prefix_size_k;
-        std::size_t written = 0;
+        byte_t* const body = outbound.data() + prefix_size_k;
+        std::size_t const capacity = outbound.size() - prefix_size_k;
+        written = 0;
 
         for (secure_tunnel_token_t const token : noise.pattern->messages[noise.message_index]) {
             if (token == secure_tunnel_token_t::end_k) break;
             switch (token) {
             case secure_tunnel_token_t::ephemeral_k: {
-                if (secure_tunnel_fault_t const fault = noise.generate_ephemeral(fixed_base);
+                if (secure_tunnel_fault_t const fault = noise.generate_ephemeral(entropy, fixed_base);
                     fault != secure_tunnel_fault_t::none_k)
                     return fault;
                 if (written + secure_tunnel_key_size_k > capacity) return secure_tunnel_fault_t::misconfigured_k;
                 std::memcpy(body + written, noise.local_ephemeral_public, secure_tunnel_key_size_k);
                 noise.transcript.mix_hash(
                     {noise.local_ephemeral_public, noise.local_ephemeral_public + secure_tunnel_key_size_k});
+                // Keying on `e` too stops a psk-only key from sealing twice under nonce zero.
+                if (noise.pattern->mixes_pre_shared_key()) noise.transcript.mix_key(noise.local_ephemeral_public);
                 written += secure_tunnel_key_size_k;
                 break;
             }
@@ -1162,6 +1444,50 @@ struct secure_tunnel_crypto {
                 written += sealed;
                 break;
             }
+            case secure_tunnel_token_t::pre_shared_key_k:
+                noise.transcript.mix_key_and_hash(noise.pre_shared_key);
+                break;
+            case secure_tunnel_token_t::kem_ephemeral_k: {
+                if (written + mlkem768_public_size_k + tag_size_k > capacity)
+                    return secure_tunnel_fault_t::misconfigured_k;
+                if (secure_tunnel_fault_t const fault = entropy.fill(noise.local_kem_seed);
+                    fault != secure_tunnel_fault_t::none_k)
+                    return fault;
+                byte_t kem_private[mlkem768_private_size_k];
+                mlkem768_kit_t::generate(span<byte_t, mlkem768_public_size_k> {body + written, mlkem768_public_size_k},
+                                         kem_private, noise.local_kem_seed);
+                secure_zero(kem_private);
+                std::size_t sealed = 0;
+                if (secure_tunnel_fault_t const fault = noise.transcript.seal_and_hash(
+                        {body + written, body + written + mlkem768_public_size_k}, sealed);
+                    fault != secure_tunnel_fault_t::none_k)
+                    return fault;
+                written += sealed;
+                break;
+            }
+            case secure_tunnel_token_t::kem_ciphertext_k: {
+                if (written + mlkem768_ciphertext_size_k + tag_size_k > capacity)
+                    return secure_tunnel_fault_t::misconfigured_k;
+                byte_t coins[mlkem768_shared_size_k], shared[mlkem768_shared_size_k];
+                if (secure_tunnel_fault_t const fault = entropy.fill(coins); fault != secure_tunnel_fault_t::none_k) {
+                    secure_zero(coins);
+                    return fault;
+                }
+                bool const encapsulated = mlkem768_kit_t::encapsulate(
+                    span<byte_t, mlkem768_ciphertext_size_k> {body + written, mlkem768_ciphertext_size_k}, shared,
+                    peer_kem_public, coins);
+                secure_zero(coins);
+                // FIPS 203's modulus check refused the peer's key: its malformation, not ours.
+                if (!encapsulated) return secure_tunnel_fault_t::malformed_k;
+                std::size_t sealed = 0;
+                secure_tunnel_fault_t const fault = noise.transcript.seal_and_hash(
+                    {body + written, body + written + mlkem768_ciphertext_size_k}, sealed);
+                if (fault == secure_tunnel_fault_t::none_k) noise.transcript.mix_key(shared);
+                secure_zero(shared);
+                if (fault != secure_tunnel_fault_t::none_k) return fault;
+                written += sealed;
+                break;
+            }
             default:
                 if (secure_tunnel_fault_t const fault = apply_diffie_hellman(noise, token);
                     fault != secure_tunnel_fault_t::none_k)
@@ -1170,18 +1496,22 @@ struct secure_tunnel_crypto {
             }
         }
 
-        // Every handshake message ends with a sealed payload. Ours are empty, which still
+        // Every handshake message ends with a sealed payload. The tunnel's are empty, which still
         // contributes a tag once a key exists, and nothing at all before that.
-        if (written + tag_size_k > capacity) return secure_tunnel_fault_t::misconfigured_k;
+        // The two-byte prefix names at most `max_message_k`, however wide the caller's buffer is.
+        std::size_t const body_limit = capacity < max_message_k ? capacity : max_message_k;
+        if (written + tag_size_k > body_limit || payload.size() > body_limit - written - tag_size_k)
+            return secure_tunnel_fault_t::misconfigured_k;
+        if (payload.size()) std::memcpy(body + written, payload.data(), payload.size());
         std::size_t trailer = 0;
-        if (secure_tunnel_fault_t const fault = noise.transcript.seal_and_hash({body + written, body + written},
-                                                                               trailer);
+        if (secure_tunnel_fault_t const fault = noise.transcript.seal_and_hash(
+                {body + written, body + written + payload.size()}, trailer);
             fault != secure_tunnel_fault_t::none_k)
             return fault;
         written += trailer;
 
-        poke_length(span<byte_t> {noise.outbound}.first<prefix_size_k>(), written);
-        noise.outbound_length = prefix_size_k + written;
+        poke_length(outbound.first<prefix_size_k>(), written);
+        written += prefix_size_k;
         ++noise.message_index;
         if (noise.handshake_complete()) finish_handshake(noise);
         return secure_tunnel_fault_t::none_k;
@@ -1201,8 +1531,9 @@ struct secure_tunnel_crypto {
      *  conformant peer; a tampered handshake prefix mis-frames the message and is caught by the
      *  very next tag check regardless.
      */
-    [[nodiscard]] static secure_tunnel_fault_t read_handshake_message(secure_tunnel_noise_t& noise,
-                                                                      span<byte_t const> body) noexcept {
+    [[nodiscard]] static secure_tunnel_fault_t read_handshake_message(
+        secure_tunnel_noise_t& noise, span<byte_t const> body,
+        span<byte_t, mlkem768_public_size_k> peer_kem_public) noexcept {
         if (noise.handshake_complete()) return secure_tunnel_fault_t::misconfigured_k;
 
         std::size_t const length = body.size();
@@ -1215,6 +1546,7 @@ struct secure_tunnel_crypto {
                 if (consumed + secure_tunnel_key_size_k > length) return secure_tunnel_fault_t::malformed_k;
                 std::memcpy(noise.remote_ephemeral, body.data() + consumed, secure_tunnel_key_size_k);
                 noise.transcript.mix_hash({noise.remote_ephemeral, noise.remote_ephemeral + secure_tunnel_key_size_k});
+                if (noise.pattern->mixes_pre_shared_key()) noise.transcript.mix_key(noise.remote_ephemeral);
                 consumed += secure_tunnel_key_size_k;
                 break;
             }
@@ -1238,6 +1570,41 @@ struct secure_tunnel_crypto {
                 // The tag verified against the transcript, so this key is proven rather than
                 // assumed.
                 noise.remote_static_state = remote_static_t::authenticated_k;
+                consumed += expected;
+                break;
+            }
+            case secure_tunnel_token_t::pre_shared_key_k:
+                noise.transcript.mix_key_and_hash(noise.pre_shared_key);
+                break;
+            case secure_tunnel_token_t::kem_ephemeral_k: {
+                std::size_t const expected = noise.transcript.cipher().has_key() ? mlkem768_public_size_k + tag_size_k
+                                                                                 : mlkem768_public_size_k;
+                if (consumed + expected > length) return secure_tunnel_fault_t::malformed_k;
+                std::size_t produced = 0;
+                if (secure_tunnel_fault_t const fault = noise.transcript.open_and_hash(body.subspan(consumed, expected),
+                                                                                       peer_kem_public, produced);
+                    fault != secure_tunnel_fault_t::none_k)
+                    return fault;
+                if (produced != mlkem768_public_size_k) return secure_tunnel_fault_t::malformed_k;
+                consumed += expected;
+                break;
+            }
+            case secure_tunnel_token_t::kem_ciphertext_k: {
+                std::size_t const expected = noise.transcript.cipher().has_key()
+                                                 ? mlkem768_ciphertext_size_k + tag_size_k
+                                                 : mlkem768_ciphertext_size_k;
+                if (consumed + expected > length) return secure_tunnel_fault_t::malformed_k;
+                byte_t ciphertext[mlkem768_ciphertext_size_k], shared[mlkem768_shared_size_k];
+                std::size_t produced = 0;
+                if (secure_tunnel_fault_t const fault = noise.transcript.open_and_hash(body.subspan(consumed, expected),
+                                                                                       ciphertext, produced);
+                    fault != secure_tunnel_fault_t::none_k)
+                    return fault;
+                if (produced != mlkem768_ciphertext_size_k) return secure_tunnel_fault_t::malformed_k;
+                // Implicit rejection: a forged ciphertext derives an unrelated secret.
+                if (!noise.decapsulate_kem(shared, ciphertext)) return secure_tunnel_fault_t::misconfigured_k;
+                noise.transcript.mix_key(shared);
+                secure_zero(shared);
                 consumed += expected;
                 break;
             }

@@ -343,8 +343,18 @@ typedef enum ucall_security_t {
     ucall_security_noise_kk_k
 } ucall_security_t;
 
-/** Noise protocol key (32 bytes for Curve25519). */
+/** Noise protocol key, 32 bytes: a Curve25519 scalar or point, or a pre-shared symmetric key. */
 typedef ucall_byte_t ucall_noise_key_t[32];
+
+/** Key exchanges a Noise handshake runs. Zero-initialized options get the post-quantum hybrid. */
+typedef enum ucall_key_exchange_t {
+
+    /** X25519 and ML-KEM-768 through Noise HFS: recorded traffic stays private if either holds. */
+    ucall_key_exchange_x25519_mlkem768_k = 0,
+
+    /** X25519 alone, for standard Noise peers: recorded traffic falls to a quantum computer. */
+    ucall_key_exchange_x25519_k,
+} ucall_key_exchange_t;
 
 /** HTTP request methods/verbs for endpoint routing. */
 typedef enum ucall_verb_t {
@@ -785,6 +795,21 @@ UCALL_EXPORT ucall_status_t ucall_io_backend_from_name(ucall_bytes_view_t name, 
  *  - @c ucall_status_invalid_argument_k An unrecognized name.
  */
 UCALL_EXPORT ucall_status_t ucall_cpu_class_from_name(ucall_bytes_view_t name, ucall_cpu_class_t* cpu_class);
+
+/** Returns the stable name of a key exchange, or "unrecognized" for a value no exchange takes. */
+UCALL_EXPORT char const* ucall_key_exchange_name(ucall_key_exchange_t key_exchange);
+
+/**
+ *  @brief Reads a key exchange back from its stable name.
+ *  @param[in] name The counted spelling @c ucall_key_exchange_name() returns.
+ *  @param[out] key_exchange The named exchange, untouched on failure.
+ *
+ *  @note @b Thread-safe.
+ *
+ *  @par Statuses:
+ *  - @c ucall_status_invalid_argument_k An unrecognized name.
+ */
+UCALL_EXPORT ucall_status_t ucall_key_exchange_from_name(ucall_bytes_view_t name, ucall_key_exchange_t* key_exchange);
 
 /** Which part of a URL @c ucall_decode_percent() reads, as only a query spells a space '+'. */
 typedef enum ucall_percent_mode_t {

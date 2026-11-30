@@ -789,6 +789,45 @@ def test_kk_interface_admits_its_peer_key(backend, loopback, serving):
     assert admitted == client_public
 
 
+def test_pre_shared_key_admits_only_its_holders(backend, loopback, serving):
+    """A hybrid IK interface with a pre-shared key answers calls holding it and refuses others, and a plaintext psk is refused."""
+    server_private, server_public = ucall.generate_noise_keypair()
+    client_private, _ = ucall.generate_noise_keypair()
+    pre_shared_key, other_key = os.urandom(32), os.urandom(32)
+    secure = loopback(
+        security=ucall.Security.NOISE_IK, noise_private_key=server_private, noise_pre_shared_key=pre_shared_key
+    )
+    assert secure.key_exchange == ucall.KeyExchange.X25519_MLKEM768
+    assert not hasattr(secure, "noise_pre_shared_key")
+    server = ucall.Server(secure, backend=backend)
+    answered = []
+
+    @server.get("/ping")
+    def ping(request: ucall.Request):
+        answered.append(request)
+        return b"pong"
+
+    with serving(server):
+        client = ucall.Client(connections=1, backend=backend, noise_private_key=client_private)
+        url = f"http+noise://{server.addresses[0]}/ping"
+        known = {"security": ucall.Security.NOISE_IK, "noise_peer_key": server_public}
+        assert bytes(client.get(url, noise_pre_shared_key=pre_shared_key, **known).body) == b"pong"
+        with pytest.raises(ucall.Error):
+            client.get(url, noise_pre_shared_key=other_key, max_retries=1, **known)
+        with pytest.raises(ucall.Error):
+            client.get(url, noise_pre_shared_key=pre_shared_key, key_exchange=ucall.KeyExchange.X25519, **known)
+        assert len(answered) == 1
+        with pytest.raises(ucall.InvalidArgumentError):
+            client.get(f"http://{server.addresses[0]}/ping", noise_pre_shared_key=pre_shared_key)
+    with pytest.raises(ucall.InvalidArgumentError):
+        ucall.Server(loopback(noise_pre_shared_key=pre_shared_key), backend=backend)
+    with pytest.raises(ValueError) as refused:
+        loopback(
+            security=ucall.Security.NOISE_IK, noise_private_key=server_private, noise_pre_shared_key=other_key[:31]
+        )
+    assert repr(other_key[:31]) not in str(refused.value), "a refused key never echoes its bytes"
+
+
 def test_four_event_loops_serve_four_client_threads(backend, loopback, serving):
     """Four event loops answer four client threads in order, each on its own thread, and keep a free-threaded GIL off."""
     # The kernel may hash every client to one loop, whose share of sixteen then holds all four.

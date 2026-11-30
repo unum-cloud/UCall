@@ -91,6 +91,11 @@ type ClientCallOptions struct {
 	NoisePrivateKey *NoiseKey
 	// NoisePeerKey is the server's expected key, needed by Noise IK and KK.
 	NoisePeerKey *NoiseKey
+	// NoisePreSharedKey is the secret the server's interface also holds, mixed first into the
+	// handshake; refused on a plaintext call.
+	NoisePreSharedKey *NoiseKey
+	// KeyExchange is the key exchange of the handshake, which the server must match.
+	KeyExchange KeyExchange
 	// BodyDelivery completes the call once the body is buffered, or once the head arrived.
 	BodyDelivery BodyDelivery
 }
@@ -255,6 +260,8 @@ func (client *Client) admit(request ClientCall, context uint64) (int, error) {
 			security:             C.ucall_security_t(options.Security),
 			noise_private_key:    C.ucall_go_key(inputs.key(options.NoisePrivateKey)),
 			noise_peer_key:       C.ucall_go_key(inputs.key(options.NoisePeerKey)),
+			noise_pre_shared_key: C.ucall_go_key(inputs.key(options.NoisePreSharedKey)),
+			key_exchange:         C.ucall_key_exchange_t(options.KeyExchange),
 			body_delivery:        C.ucall_body_delivery_t(options.BodyDelivery),
 		},
 		context: C.ucall_go_context(C.uintptr_t(slot)),

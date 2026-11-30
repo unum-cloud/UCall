@@ -412,6 +412,22 @@ static void test_handle_refusals(void) {
     expect_server_init_(ucall_status_success_k,
                         (interface_.security = ucall_security_noise_xx_k, interface_.noise_private_key = &key,
                          interface_.peer_authorizer = admit_peer));
+    expect_server_init_(ucall_status_invalid_argument_k, interface_.noise_pre_shared_key = &key);
+    {
+        // A pre-shared key is copied and never echoed back through the resolved options.
+        ucall_network_interface_t interface_ = base_interface;
+        ucall_server_options_t options_ = base_options;
+        ucall_server_options_t resolved_;
+        ucall_server_t server_ = NULL;
+        interface_.security = ucall_security_noise_ik_k;
+        interface_.noise_private_key = &key;
+        interface_.noise_pre_shared_key = &key;
+        options_.interfaces = &interface_;
+        expect_call_(ucall_status_success_k, ucall_server_init, .server = &server_, .options = &options_,
+                     .resolved = &resolved_);
+        expect_(resolved_.interfaces[0].noise_pre_shared_key == NULL);
+        ucall_server_free(server_);
+    }
     {
         // A ceiling naming a class this machine lacks intersects with what it runs, not refuses.
         ucall_network_interface_t interface_ = base_interface;

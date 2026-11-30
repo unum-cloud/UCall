@@ -571,6 +571,32 @@ const (
 	SecurityNoiseKK Security = C.ucall_security_noise_kk_k
 )
 
+// KeyExchange is the key exchange of a Noise handshake, which both sides must match.
+type KeyExchange int32
+
+// The key exchanges, the zero value being the post-quantum hybrid.
+const (
+	// KeyExchangeX25519MLKEM768 runs X25519 and ML-KEM-768 together: recorded traffic stays private
+	// unless both break.
+	KeyExchangeX25519MLKEM768 KeyExchange = C.ucall_key_exchange_x25519_mlkem768_k
+	// KeyExchangeX25519 runs X25519 alone, for standard Noise peers: recorded traffic falls to a
+	// quantum computer.
+	KeyExchangeX25519 KeyExchange = C.ucall_key_exchange_x25519_k
+)
+
+func (exchange KeyExchange) String() string {
+	return C.GoString(C.ucall_key_exchange_name(C.ucall_key_exchange_t(exchange)))
+}
+
+// KeyExchangeFromName reads a key exchange back from its stable name.
+func KeyExchangeFromName(name string) (KeyExchange, error) {
+	var exchange C.ucall_key_exchange_t
+	if refusal := C.ucall_key_exchange_from_name(view(name), &exchange); refusal != C.ucall_status_success_k {
+		return KeyExchangeX25519MLKEM768, fail(Status(refusal), "not a key exchange name")
+	}
+	return KeyExchange(exchange), nil
+}
+
 // endregion: Protocol
 
 // region: Noise Keys

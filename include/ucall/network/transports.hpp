@@ -60,7 +60,7 @@ struct transport {
           record(rebound_allocator<byte_t> {allocator}) {
         // Measured on Linux AArch64 LP64 with a stateless allocator; other targets go unmeasured.
         if constexpr (UCALL_OS_LINUX_ && UCALL_ARCH_ARM64_ && std::is_empty_v<allocator_t>)
-            static_assert(sizeof(transport) == 2000);
+            static_assert(sizeof(transport) == 1984);
     }
     transport(transport const&) = delete;
     transport& operator=(transport const&) = delete;
@@ -276,7 +276,12 @@ struct transport {
             secure_tunnel_request_t const tunnel_request = stage == transport_stage_t::lingering_k
                                                                ? secure_tunnel_request_t::close_k
                                                                : secure_tunnel_request_t::proceed_k;
-            auto step = tunnel.advance({encrypted.data(), encrypted.data() + encrypted.size()}, tunnel_request,
+            std::size_t const handshake_size = tunnel.handshake_size();
+            if (record.size() < handshake_size && st::failed(record.resize(st::assume_uninitialized, handshake_size))) {
+                fail(ucall_status_overflow_k);
+                continue;
+            }
+            auto step = tunnel.advance({encrypted.data(), encrypted.data() + encrypted.size()}, record, tunnel_request,
                                        fixed_base);
             drop_front(encrypted, step.consumed);
             if (step.state == secure_tunnel_state_t::broken_k ||
@@ -286,12 +291,6 @@ struct transport {
                 continue;
             }
             if (step.outbound.size()) {
-                if (step.outbound.size() > record.size() && st::failed(record.resize(step.outbound.size()))) {
-                    fail(ucall_status_overflow_k);
-                    continue;
-                }
-                std::memcpy(record.data(), step.outbound.data(), step.outbound.size());
-                if (statistics) tally<atomic_ref>(statistics->bytes_copied, step.outbound.size());
                 sending = record.data();
                 sending_length = step.outbound.size();
                 sending_offset = 0;

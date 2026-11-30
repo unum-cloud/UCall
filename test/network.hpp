@@ -100,6 +100,9 @@ struct fixture_config_t {
 
     /** How the server's replies of a page or more leave, copied to this host's peers by default. */
     ucall_send_policy_t send_policy = ucall_send_policy_automatic_k;
+
+    /** The secret a secure cell's server mixes into every handshake, or none. */
+    ucall_noise_key_t const* pre_shared_key = nullptr;
 };
 
 /** The global tags a fixture reporting metrics attaches to every line. */
@@ -329,6 +332,7 @@ struct fixture_t {
         network_interface.security = cell.security;
         network_interface.noise_private_key = &server_private;
         if (cell.security == ucall_security_noise_kk_k) network_interface.noise_peer_key = &client_public;
+        if (cell.security != ucall_security_none_k) network_interface.noise_pre_shared_key = settings.pre_shared_key;
         network_interface.peer_authorizer = authorize;
         network_interface.peer_authorizer_context = client_public;
         ucall_bytes_view_t const directory = bytes_view(settings.directory);

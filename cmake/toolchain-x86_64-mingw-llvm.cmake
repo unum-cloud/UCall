@@ -18,6 +18,7 @@ find_program(CMAKE_RANLIB x86_64-w64-mingw32-ranlib REQUIRED)
 
 set(CMAKE_C_COMPILER_TARGET x86_64-w64-windows-gnu)
 set(CMAKE_CXX_COMPILER_TARGET x86_64-w64-windows-gnu)
+set(CMAKE_ASM_COMPILER_TARGET x86_64-w64-windows-gnu)
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld -static")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld")
 set(CMAKE_MODULE_LINKER_FLAGS_INIT "-fuse-ld=lld")

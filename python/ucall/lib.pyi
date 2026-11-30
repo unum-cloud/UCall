@@ -171,6 +171,19 @@ class Security(enum.IntEnum):
     NOISE_IK = 2
     NOISE_KK = 3
 
+class KeyExchange(enum.IntEnum):
+    """The key exchange of a Noise handshake, which both sides must match. The default,
+    `X25519_MLKEM768`, keeps recorded traffic private unless both X25519 and ML-KEM-768
+    break; `X25519` alone speaks to standard Noise peers.
+
+    Example:
+      >>> ucall.KeyExchange["X25519"]
+      <KeyExchange.X25519: 1>
+    """
+
+    X25519_MLKEM768 = 0
+    X25519 = 1
+
 class SendPolicy(enum.IntEnum):
     """How an `Interface` sends replies of a page or more: copied to peers on this host, whose
     delivery copies anyway, and pinned for the rest, or pinned or copied for every peer.
@@ -331,6 +344,10 @@ class Interface:
         static key, required under `Security.NOISE_XX`; None admits every peer.
       noise_peer_key (bytes, optional): The one caller's 32-byte static public key, required
         under `Security.NOISE_KK`.
+      noise_pre_shared_key (bytes, optional): A 32-byte secret every client also holds, mixed
+        first into each handshake; refused under `Security.NONE`, and never read back.
+      key_exchange (KeyExchange, optional): The Noise key exchange, which clients must match.
+        Defaults to `KeyExchange.X25519_MLKEM768`.
       event_loops (int, optional): Loops accepting here; 0 takes one for an address and one per
         receive queue for a device.
       connections (int, optional): Connections open at once. Defaults to 1024.
@@ -345,7 +362,8 @@ class Interface:
 
     Raises:
       TypeError: An argument of the wrong type.
-      ValueError: A key other than 32 bytes long, or an unknown `security` or `send_policy`.
+      ValueError: A key other than 32 bytes long, or an unknown `security`, `key_exchange` or
+        `send_policy`.
 
     Example:
       >>> interface = ucall.Interface("127.0.0.1:0", connections=64, pipelined_requests=16)
@@ -363,6 +381,8 @@ class Interface:
         noise_private_key: bytes | None = None,
         peer_authorizer: Callable[[bytes], bool] | None = None,
         noise_peer_key: bytes | None = None,
+        noise_pre_shared_key: bytes | None = None,
+        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         event_loops: int = 0,
         connections: int = 1024,
         pipelined_requests: int = 0,
@@ -379,6 +399,9 @@ class Interface:
     @property
     def security(self) -> Security:
         """Encryption of accepted connections."""
+    @property
+    def key_exchange(self) -> KeyExchange:
+        """The key exchange of Noise handshakes."""
     @property
     def send_policy(self) -> SendPolicy:
         """How replies of a page or more leave."""
@@ -1653,6 +1676,8 @@ class Client:
         connect_timeout_microseconds: int = 0,
         call_timeout_microseconds: int = 0,
         noise_private_key: bytes | None = None,
+        noise_pre_shared_key: bytes | None = None,
+        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         peer_authorizer: Callable[[bytes], bool] | None = None,
         backend: Backend | str = Backend.AUTOMATIC,
         cpu_class_ceiling: CPUClass | str = CPUClass.UNKNOWN,
@@ -1675,6 +1700,8 @@ class Client:
         security: Security | str = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
+        noise_pre_shared_key: bytes | None = None,
+        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
@@ -1697,6 +1724,10 @@ class Client:
             and `Security.NOISE_KK`.
           noise_private_key (bytes, optional): This call's 32-byte Noise private key in place of the
             client's own, as `Security.NOISE_KK` names the caller to the server.
+          noise_pre_shared_key (bytes, optional): The 32-byte secret the server's interface also
+            holds; refused on a plaintext call.
+          key_exchange (KeyExchange, optional): The Noise key exchange, which the server must match.
+            Defaults to `KeyExchange.X25519_MLKEM768`.
           timeout_microseconds (int, optional): The budget of this call, queueing and redirects included;
             0 takes the client's `call_timeout_microseconds`.
           max_retries (int, optional): Connection attempts before sending; 0 takes 3.
@@ -1728,6 +1759,8 @@ class Client:
         security: Security | str = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
+        noise_pre_shared_key: bytes | None = None,
+        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
@@ -1760,6 +1793,8 @@ class Client:
         security: Security | str = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
+        noise_pre_shared_key: bytes | None = None,
+        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
@@ -1793,6 +1828,8 @@ class Client:
         security: Security | str = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
+        noise_pre_shared_key: bytes | None = None,
+        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
@@ -1826,6 +1863,8 @@ class Client:
         security: Security | str = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
+        noise_pre_shared_key: bytes | None = None,
+        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
@@ -1858,6 +1897,8 @@ class Client:
         security: Security | str = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
+        noise_pre_shared_key: bytes | None = None,
+        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
@@ -1891,6 +1932,8 @@ class Client:
         security: Security | str = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
+        noise_pre_shared_key: bytes | None = None,
+        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
@@ -1913,6 +1956,10 @@ class Client:
             `Security.NOISE_IK` and `Security.NOISE_KK`.
           noise_private_key (bytes, optional): This call's 32-byte Noise private key in place of the
             client's own, as `Security.NOISE_KK` names the caller to the server.
+          noise_pre_shared_key (bytes, optional): The 32-byte secret the server's interface also
+            holds; refused on a plaintext call.
+          key_exchange (KeyExchange, optional): The Noise key exchange, which the server must match.
+            Defaults to `KeyExchange.X25519_MLKEM768`.
           timeout_microseconds (int, optional): The budget of this call, queueing and redirects included;
             0 takes the client's `call_timeout_microseconds`.
           max_retries (int, optional): Connection attempts before sending; 0 takes 3.

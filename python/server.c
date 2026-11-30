@@ -28,11 +28,17 @@ typedef struct Interface {
     /** The initiator's 32-byte static public key, a @c bytes, which KK requires, or NULL. */
     PyObject* noise_peer_key;
 
+    /** The 32-byte secret every client also holds, a @c bytes, or NULL. */
+    PyObject* noise_pre_shared_key;
+
     /** The directories path parts resolve beneath, by position: a tuple of @c str or @c bytes. */
     PyObject* reply_directories;
 
     /** The encryption of accepted connections. */
     ucall_security_t security;
+
+    /** The key exchange of Noise handshakes. */
+    ucall_key_exchange_t key_exchange;
 
     /** How replies of a page or more leave. */
     ucall_send_policy_t send_policy;
@@ -55,7 +61,8 @@ typedef struct Interface {
 
 static char const doc_Interface[] =                                                                 //
     "Interface(address=\"\", *, descriptor=None, device_name=None, security=Security.NONE,\n"       //
-    "    noise_private_key=None, peer_authorizer=None, noise_peer_key=None, event_loops=0,\n"       //
+    "    noise_private_key=None, peer_authorizer=None, noise_peer_key=None,\n"                      //
+    "    noise_pre_shared_key=None, key_exchange=KeyExchange.X25519_MLKEM768, event_loops=0,\n"     //
     "    connections=1024, pipelined_requests=0, max_request_bytes=0, reply_directories=(),\n"      //
     "    send_policy=SendPolicy.AUTOMATIC)\n"                                                       //
     "\n"                                                                                            //
@@ -75,6 +82,10 @@ static char const doc_Interface[] =                                             
     "    static key, required under `Security.NOISE_XX`; None admits every peer.\n"                 //
     "  noise_peer_key (bytes, optional): The one caller's 32-byte static public key, required\n"    //
     "    under `Security.NOISE_KK`.\n"                                                              //
+    "  noise_pre_shared_key (bytes, optional): A 32-byte secret every client also holds, mixed\n"   //
+    "    first into each handshake; refused under `Security.NONE`, and never read back.\n"          //
+    "  key_exchange (KeyExchange, optional): The Noise key exchange, which clients must match.\n"   //
+    "    Defaults to `KeyExchange.X25519_MLKEM768`.\n"                                              //
     "  event_loops (int, optional): Loops accepting here; 0 takes one for an address and one per\n" //
     "    receive queue for a device.\n"                                                             //
     "  connections (int, optional): Connections open at once. Defaults to 1024.\n"                  //
@@ -89,7 +100,8 @@ static char const doc_Interface[] =                                             
     "\n"                                                                                            //
     "Raises:\n"                                                                                     //
     "  TypeError: An argument of the wrong type.\n"                                                 //
-    "  ValueError: A key other than 32 bytes long, or an unknown `security` or `send_policy`.\n"    //
+    "  ValueError: A key other than 32 bytes long, or an unknown `security`, `key_exchange` or\n"   //
+    "    `send_policy`.\n"                                                                          //
     "\n"                                                                                            //
     "Example:\n"                                                                                    //
     "  >>> interface = ucall.Interface(\"127.0.0.1:0\", connections=64, pipelined_requests=16)\n"   //
@@ -117,8 +129,9 @@ static PyObject* interface_directories(PyObject* object) {
 
 static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObject* keywords) {
     PyObject *address = NULL, *descriptor = NULL, *device_name = NULL, *security = NULL, *noise_private_key = NULL,
-             *peer_authorizer = NULL, *noise_peer_key = NULL, *event_loops = NULL, *connections = NULL,
-             *pipelined_requests = NULL, *max_request_bytes = NULL, *reply_directories = NULL, *send_policy = NULL;
+             *peer_authorizer = NULL, *noise_peer_key = NULL, *noise_pre_shared_key = NULL, *key_exchange = NULL,
+             *event_loops = NULL, *connections = NULL, *pipelined_requests = NULL, *max_request_bytes = NULL,
+             *reply_directories = NULL, *send_policy = NULL;
     ucall_py_argument_t const arguments[] = {
         {"address", &address},
         {"descriptor", &descriptor},
@@ -127,6 +140,8 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
         {"noise_private_key", &noise_private_key},
         {"peer_authorizer", &peer_authorizer},
         {"noise_peer_key", &noise_peer_key},
+        {"noise_pre_shared_key", &noise_pre_shared_key},
+        {"key_exchange", &key_exchange},
         {"event_loops", &event_loops},
         {"connections", &connections},
         {"pipelined_requests", &pipelined_requests},
@@ -171,13 +186,19 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
         return NULL;
     if (noise_peer_key == Py_None) noise_peer_key = NULL;
     if (noise_peer_key && ucall_py_key_from_object(noise_peer_key, "noise_peer_key", key_check) != 0) return NULL;
+    if (noise_pre_shared_key == Py_None) noise_pre_shared_key = NULL;
+    if (noise_pre_shared_key && ucall_py_key_from_object(noise_pre_shared_key, "noise_pre_shared_key", key_check) != 0)
+        return NULL;
     if (peer_authorizer == Py_None) peer_authorizer = NULL;
     if (peer_authorizer && !PyCallable_Check(peer_authorizer))
         return PyErr_Format(PyExc_TypeError, "'peer_authorizer' must be callable, got %s",
                             Py_TYPE(peer_authorizer)->tp_name);
-    int security_value = ucall_security_none_k, send_policy_value = ucall_send_policy_automatic_k;
+    int security_value = ucall_security_none_k, key_exchange_value = ucall_key_exchange_x25519_mlkem768_k,
+        send_policy_value = ucall_send_policy_automatic_k;
     size_t loops = 0, budget = 1024, pipelined = 0, request_bytes = 0;
     if (ucall_py_enum_from_object(security, "security", &ucall_py_security_enum, &security_value) != 0 ||
+        ucall_py_enum_from_object(key_exchange, "key_exchange", &ucall_py_key_exchange_enum, &key_exchange_value) !=
+            0 ||
         ucall_py_enum_from_object(send_policy, "send_policy", &ucall_py_send_policy_enum, &send_policy_value) != 0 ||
         ucall_py_size_from_object(event_loops, "event_loops", &loops) != 0 ||
         ucall_py_size_from_object(connections, "connections", &budget) != 0 ||
@@ -203,8 +224,10 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
     self->noise_private_key = Py_XNewRef(noise_private_key);
     self->peer_authorizer = Py_XNewRef(peer_authorizer);
     self->noise_peer_key = Py_XNewRef(noise_peer_key);
+    self->noise_pre_shared_key = Py_XNewRef(noise_pre_shared_key);
     self->reply_directories = directories;
     self->security = (ucall_security_t)security_value;
+    self->key_exchange = (ucall_key_exchange_t)key_exchange_value;
     self->send_policy = (ucall_send_policy_t)send_policy_value;
     self->event_loops = (Py_ssize_t)loops;
     self->connections = (Py_ssize_t)budget;
@@ -230,12 +253,17 @@ static void Interface_dealloc(Interface* self) {
     Py_CLEAR(self->device_name);
     Py_CLEAR(self->noise_private_key);
     Py_CLEAR(self->noise_peer_key);
+    Py_CLEAR(self->noise_pre_shared_key);
     Py_CLEAR(self->reply_directories);
     Py_TYPE(self)->tp_free((PyObject*)self);
 }
 
 static PyObject* Interface_get_security(Interface* self, [[maybe_unused]] void* closure) {
     return ucall_py_enum_to_object(&ucall_py_security_enum, self->security);
+}
+
+static PyObject* Interface_get_key_exchange(Interface* self, [[maybe_unused]] void* closure) {
+    return ucall_py_enum_to_object(&ucall_py_key_exchange_enum, self->key_exchange);
 }
 
 static PyObject* Interface_get_send_policy(Interface* self, [[maybe_unused]] void* closure) {
@@ -257,6 +285,7 @@ static PyMemberDef Interface_members[] = {
 
 static PyGetSetDef Interface_getset[] = {
     {"security", (getter)Interface_get_security, NULL, "Encryption of accepted connections.", NULL},
+    {"key_exchange", (getter)Interface_get_key_exchange, NULL, "The key exchange of Noise handshakes.", NULL},
     {"send_policy", (getter)Interface_get_send_policy, NULL, "How replies of a page or more leave.", NULL},
     {"device_name", ucall_py_get_optional, NULL, "The pinned device, or None.",
      (void*)offsetof(Interface, device_name)},
@@ -2945,6 +2974,7 @@ static PyObject* Server_new(PyTypeObject* type, PyObject* positional, PyObject* 
         if (source->descriptor >= 0) target->listen_descriptor = &source->descriptor;
         target->device_name = (ucall_bytes_view_t) {(ucall_byte_t const*)device, (size_t)device_length};
         target->security = source->security;
+        target->key_exchange = source->key_exchange;
         target->send_policy = source->send_policy;
         if (source->noise_private_key) {
             memcpy(keys[index], PyBytes_AS_STRING(source->noise_private_key), sizeof(ucall_noise_key_t));
@@ -2956,6 +2986,8 @@ static PyObject* Server_new(PyTypeObject* type, PyObject* positional, PyObject* 
         }
         if (source->noise_peer_key)
             target->noise_peer_key = (ucall_noise_key_t const*)PyBytes_AS_STRING(source->noise_peer_key);
+        if (source->noise_pre_shared_key)
+            target->noise_pre_shared_key = (ucall_noise_key_t const*)PyBytes_AS_STRING(source->noise_pre_shared_key);
         target->event_loops = (size_t)source->event_loops;
         target->max_concurrent_connections = (size_t)source->connections;
         target->max_pipelined_requests = (size_t)source->pipelined_requests;

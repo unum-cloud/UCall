@@ -105,6 +105,21 @@ static void test_config_hostile() {
     narrow_config.local_private = {keys.secret, keys.secret + 16}; // half a key
     expect_true(narrow.make(narrow_config) == secure_tunnel_fault_t::misconfigured_k);
 
+    // A pre-shared key of any other width would be read past or silently truncated.
+    secure_tunnel_t short_keyed;
+    secure_tunnel_config_t short_keyed_config;
+    short_keyed_config.mode = secure_tunnel_mode_t::noise_xx_k;
+    short_keyed_config.role = secure_tunnel_role_t::initiator_k;
+    short_keyed_config.local_private = keys.private_half();
+    short_keyed_config.pre_shared_key = {keys.shared, keys.shared + secure_tunnel_key_size_k - 1};
+    expect_true(short_keyed.make(short_keyed_config) == secure_tunnel_fault_t::misconfigured_k);
+
+    // A pre-shared key on plaintext would advertise protection that is absent.
+    secure_tunnel_t plain_keyed;
+    secure_tunnel_config_t plain_keyed_config;
+    plain_keyed_config.pre_shared_key = keys.public_half();
+    expect_true(plain_keyed.make(plain_keyed_config) == secure_tunnel_fault_t::misconfigured_k);
+
     // An `IK` initiator hashes the responder's static before message one, so it cannot come from
     // the wire - the transcripts would diverge before anything is sent.
     secure_tunnel_t unshared;
@@ -250,17 +265,18 @@ static void test_handshake() {
     config.mode = secure_tunnel_mode_t::noise_xx_k;
     config.local_private = keys.private_half();
 
+    handshake_stream_t initiator_wire, responder_wire;
     secure_tunnel_t initiator;
     config.role = secure_tunnel_role_t::initiator_k;
     expect_true(initiator.make(config) == secure_tunnel_fault_t::none_k);
-    secure_tunnel_step_t const first = initiator.advance({});
+    secure_tunnel_step_t const first = initiator.advance({}, initiator_wire.tail());
     expect_true(first.state == secure_tunnel_state_t::transmitting_k); // an initiator writes before reading
     expect_true(first.outbound.size() > 0u);
 
     secure_tunnel_t responder;
     config.role = secure_tunnel_role_t::responder_k;
     expect_true(responder.make(config) == secure_tunnel_fault_t::none_k);
-    secure_tunnel_step_t const second = responder.advance({});
+    secure_tunnel_step_t const second = responder.advance({}, responder_wire.tail());
     expect_true(second.state == secure_tunnel_state_t::receiving_k); // a responder has nothing to say first
     expect_true(second.outbound.size() == 0u);
 
@@ -312,17 +328,17 @@ static void test_handshake_hostile() {
         expect_true(initiator.make(client_config) == secure_tunnel_fault_t::none_k);
         expect_true(responder.make(server_config) == secure_tunnel_fault_t::none_k);
 
-        secure_tunnel_step_t const first = initiator.advance({});
+        handshake_stream_t message, reply;
+        secure_tunnel_step_t const first = initiator.advance({}, message.tail());
         expect_true(first.state == secure_tunnel_state_t::transmitting_k);
-        handshake_stream_t message;
-        expect_true(message.append(first.outbound));
+        message.length += first.outbound.size();
 
         // Every pattern's opening message contains one ephemeral in the clear behind the length
         // prefix. All zeros is the canonical small-order point.
         expect_true(message.length >= secure_tunnel_headroom_k + secure_tunnel_key_size_k);
         std::memset(message.bytes + secure_tunnel_headroom_k, 0, secure_tunnel_key_size_k);
 
-        secure_tunnel_step_t const answer = responder.advance(message.pending());
+        secure_tunnel_step_t const answer = responder.advance(message.pending(), reply.tail());
         expect_true(answer.state == secure_tunnel_state_t::broken_k);
         expect_true(responder.fault() == secure_tunnel_fault_t::authentication_failed_k);
 
@@ -331,9 +347,34 @@ static void test_handshake_hostile() {
         expect_true(truncated_responder.make(server_config) == secure_tunnel_fault_t::none_k);
         byte_t const truncated[] = {byte_t {0x00}, byte_t {0x04}, byte_t {0xde},
                                     byte_t {0xad}, byte_t {0xbe}, byte_t {0xef}};
-        secure_tunnel_step_t const refused = truncated_responder.advance(truncated);
+        secure_tunnel_step_t const refused = truncated_responder.advance(truncated, reply.tail());
         expect_true(refused.state == secure_tunnel_state_t::broken_k);
         expect_true(truncated_responder.fault() == secure_tunnel_fault_t::malformed_k);
+    }
+
+    // Ends that disagree on the pre-shared key or the exchange never settle, whichever side
+    // notices: each disagreement changes the pattern name or a key, so the next tag or length.
+    byte_t first_key[secure_tunnel_key_size_k], second_key[secure_tunnel_key_size_k];
+    fill_with(first_key, byte_t {0x11});
+    fill_with(second_key, byte_t {0x22});
+    for (secure_tunnel_mode_t const mode : tunnel_modes_k) {
+        connected_pair_t different_keys;
+        different_keys.client_pre_shared_key = first_key;
+        different_keys.server_pre_shared_key = second_key;
+        expect_true(different_keys.attempt(mode, 0) == handshake_outcome_t::broken_k,
+                    "{} settled under two different pre-shared keys", mode);
+        expect_true(different_keys.server.fault() == secure_tunnel_fault_t::authentication_failed_k,
+                    "{} refused a wrong pre-shared key as {}", mode, different_keys.server.fault());
+
+        connected_pair_t one_keyed;
+        one_keyed.client_pre_shared_key = first_key;
+        expect_true(one_keyed.attempt(mode, 0) == handshake_outcome_t::broken_k,
+                    "{} settled with a pre-shared key on one side only", mode);
+
+        connected_pair_t classical_client;
+        classical_client.client_exchange = secure_tunnel_exchange_t::x25519_k;
+        expect_true(classical_client.attempt(mode, 0) == handshake_outcome_t::broken_k,
+                    "{} settled with a classical client and a hybrid server", mode);
     }
 }
 
@@ -372,7 +413,8 @@ static void test_handshake_delivery() {
         auto trickle = [](secure_tunnel_t& tunnel, handshake_stream_t& inbound, handshake_stream_t& outbound) {
             // Everything but the last byte must be refused as incomplete.
             for (std::size_t fed = 1; fed < inbound.length; ++fed) {
-                secure_tunnel_step_t const partial = tunnel.advance({inbound.bytes, inbound.bytes + fed});
+                secure_tunnel_step_t const partial = tunnel.advance({inbound.bytes, inbound.bytes + fed},
+                                                                    outbound.tail());
                 expect_true(partial.state != secure_tunnel_state_t::broken_k, "{} bytes of a message broke the peer",
                             fed);
                 expect_true(partial.consumed == 0u, "{} of {} bytes were consumed from a partial message",
@@ -380,9 +422,9 @@ static void test_handshake_delivery() {
                 expect_true(partial.outbound.size() == 0u, "a partial message produced {} outbound bytes",
                             partial.outbound.size());
             }
-            secure_tunnel_step_t const step = tunnel.advance(inbound.pending());
-            if (!inbound.consume(step.consumed) || !outbound.append(step.outbound))
-                return secure_tunnel_state_t::broken_k;
+            secure_tunnel_step_t const step = tunnel.advance(inbound.pending(), outbound.tail());
+            if (!inbound.consume(step.consumed)) return secure_tunnel_state_t::broken_k;
+            outbound.length += step.outbound.size();
             return step.state;
         };
 
@@ -764,13 +806,12 @@ static void test_close() {
             seal_into(pair.client, byte_span("before"), wire);
             expect_true(open_from(pair.server, wire).consumed > 0u);
 
-            secure_tunnel_step_t const closing = pair.client.advance({}, secure_tunnel_request_t::close_k);
+            secure_tunnel_step_t const closing = pair.client.advance({}, wire.whole(),
+                                                                     secure_tunnel_request_t::close_k);
             expect_true(closing.state == secure_tunnel_state_t::transmitting_k);
             expect_true(closing.outbound.size() > 0u);
             expect_true(!pair.client.may_seal());
             expect_true(pair.client.may_open());
-
-            std::memcpy(wire.whole().data(), closing.outbound.data(), closing.outbound.size_bytes());
             wire.length = closing.outbound.size();
             secure_tunnel_opened_t const received = open_from(pair.server, wire);
             expect_true(received.consumed > 0u);
@@ -797,19 +838,29 @@ static void test_close() {
             connected_pair_t pair;
             pair.connect(mode);
 
-            secure_tunnel_step_t const server_closing = pair.server.advance({}, secure_tunnel_request_t::close_k);
-            std::memcpy(wire.whole().data(), server_closing.outbound.data(), server_closing.outbound.size_bytes());
+            secure_tunnel_step_t const server_closing = pair.server.advance({}, wire.whole(),
+                                                                            secure_tunnel_request_t::close_k);
             wire.length = server_closing.outbound.size();
             expect_true(open_from(pair.client, wire).consumed > 0u);
             expect_true(!pair.client.may_open());
 
-            secure_tunnel_step_t const client_closing = pair.client.advance({}, secure_tunnel_request_t::close_k);
+            secure_tunnel_step_t const client_closing = pair.client.advance({}, wire.whole(),
+                                                                            secure_tunnel_request_t::close_k);
             expect_true(client_closing.state == secure_tunnel_state_t::closed_k);
             expect_true(client_closing.outbound.size() > 0u); // the close still has to reach the peer
 
-            secure_tunnel_step_t const again = pair.client.advance({});
+            secure_tunnel_step_t const again = pair.client.advance({}, wire.whole());
             expect_true(again.state == secure_tunnel_state_t::closed_k);
             expect_true(again.outbound.size() == 0u);
+        }
+        {
+            // A buffer one byte short of a close record is refused rather than overrun.
+            connected_pair_t pair;
+            pair.connect(mode);
+            secure_tunnel_step_t const cramped = pair.client.advance(
+                {}, wire.whole().first(secure_tunnel_overhead_k - 1), secure_tunnel_request_t::close_k);
+            expect_true(cramped.state == secure_tunnel_state_t::broken_k && cramped.outbound.empty());
+            expect_true(pair.client.fault() == secure_tunnel_fault_t::misconfigured_k);
         }
     }
 }
@@ -826,9 +877,9 @@ static void test_close_delivery() {
         pair.connect(mode);
         seal_into(pair.client, byte_span("last request"), wire);
 
-        secure_tunnel_step_t const closing = pair.client.advance({}, secure_tunnel_request_t::close_k);
+        secure_tunnel_step_t const closing = pair.client.advance({}, wire.whole().subspan(wire.length),
+                                                                 secure_tunnel_request_t::close_k);
         expect_true(closing.outbound.size() > 0u);
-        std::memcpy(wire.whole().subspan(wire.length).data(), closing.outbound.data(), closing.outbound.size_bytes());
         wire.length += closing.outbound.size();
 
         // The data record has to come out first, with the close still untouched behind it.
@@ -871,7 +922,8 @@ static void test_reuse() {
             seal_into(pair.client, byte_span("first session"), wire);
             expect_true(open_from(pair.server, wire).consumed > 0u);
         }
-        [[maybe_unused]] secure_tunnel_step_t const closing = pair.client.advance({}, secure_tunnel_request_t::close_k);
+        [[maybe_unused]] secure_tunnel_step_t const closing = pair.client.advance({}, wire.whole(),
+                                                                                  secure_tunnel_request_t::close_k);
         expect_true(!pair.client.may_seal());
         expect_true(pair.client.records_sealed() > 0u);
 
@@ -963,6 +1015,210 @@ static void test_tunnel_records(split_mix_generator_t& generator) {
     }
 }
 
+#pragma region Vectors
+
+/** Whether a vector mixes the shared pre-shared key, named rather than flagged. */
+enum class pre_shared_key_t : bool { absent_k, present_k };
+
+/**
+ *  @brief One handshake pinned by outside implementations: snow for the classical and @c psk0 rows,
+ *      which also reproduces cacophony's @c XX, @c IK, @c KK and @c KKpsk0, and a reference written
+ *      from the Noise and HFS specifications for the hybrid rows, cross-checked against both.
+ *
+ *  Every row shares cacophony's keys, prologue, payloads and psk; the hybrid rows add one KEM seed
+ *  and one set of coins. Messages are pinned as SHA-256 digests of their bodies, as the hybrid ones
+ *  run past a kilobyte. Regenerate from those implementations, never by hand.
+ */
+struct handshake_vector_t {
+    char const* protocol_name;
+    secure_tunnel_mode_t mode;
+    secure_tunnel_exchange_t exchange;
+    pre_shared_key_t pre_shared_key;
+    char const* message_digests_hex[3];
+};
+
+static handshake_vector_t const handshake_vectors_k[] = {
+    {"Noise_XX_25519_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_xx_k,
+     secure_tunnel_exchange_t::x25519_k,
+     pre_shared_key_t::absent_k,
+     {"6d2fddb2e971ba8ff9bf904892f443ba8df3107fffda69dfffa381556e7f9a97",
+      "b85a7f1531e904eadafd62c076f16b3d8967c32c0247354e83d652b0e30fb90d",
+      "949c662ae7be2edbc3ef6803552d4c914276dcb2a5a897575c36f6b0f2844cc8"}},
+    {"Noise_IK_25519_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_ik_k,
+     secure_tunnel_exchange_t::x25519_k,
+     pre_shared_key_t::absent_k,
+     {"dbbe21db83cd1c04fba4765736625384db5330b64841a8ec3f7d817a40150a40",
+      "cfee70cad6f1b6573f73b4a535381fd7166496b942492b34a93eacd2deb76fb7"}},
+    {"Noise_KK_25519_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_kk_k,
+     secure_tunnel_exchange_t::x25519_k,
+     pre_shared_key_t::absent_k,
+     {"c814251842f4624f53b68d2ad19a7a0350bd185260f0cf3129bf5030c754d312",
+      "8a0379d919ca5d88f6949a726e530fdead68912cd59eb192c4d806303232a77e"}},
+    {"Noise_XXpsk0_25519_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_xx_k,
+     secure_tunnel_exchange_t::x25519_k,
+     pre_shared_key_t::present_k,
+     {"8746621f48c0fbec94126f263d15b747df678ce98c807542b22577f72c221349",
+      "4d9c04c2612dcd36e3c682667d1bea0ed49efd59ba498812cfc62006099a6272",
+      "e90d280a455fdf79f7cfef74956312586fa2d680776a142863196021c05578b9"}},
+    {"Noise_IKpsk0_25519_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_ik_k,
+     secure_tunnel_exchange_t::x25519_k,
+     pre_shared_key_t::present_k,
+     {"d95623f49f85e535df979d73e47978715b268fa9b4f1f4ce6869576a69866c0a",
+      "6febd1286820060d3179f605a97b9e3fd46b0b890c7cb3a73d6e9f6eb8e87cac"}},
+    {"Noise_KKpsk0_25519_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_kk_k,
+     secure_tunnel_exchange_t::x25519_k,
+     pre_shared_key_t::present_k,
+     {"83375fa81506861464b690f3517afaddb7c27c78c06d0bc7f7215164087b5af2",
+      "cfdddb57d91c1c1b0d5ceebc4715e47ceb24b38a484d8788a38f608b358ae487"}},
+    {"Noise_XXhfs_25519+MLKEM768_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_xx_k,
+     secure_tunnel_exchange_t::x25519_mlkem768_k,
+     pre_shared_key_t::absent_k,
+     {"d56b95df1adf134b443b2a74caa38fa67d9eda44dbb2064cffb52206c4294d83",
+      "99e2527f98e6db4de55c80bbabd2170169e54b498a33e7a6570f76914727586e",
+      "af87e581fb4a08a0b17048a1d54e27e7deeab839c67afa6b6c78ee1e33372fc0"}},
+    {"Noise_IKhfs_25519+MLKEM768_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_ik_k,
+     secure_tunnel_exchange_t::x25519_mlkem768_k,
+     pre_shared_key_t::absent_k,
+     {"8a310c35ace35be3f1390866e5699ce3486c332a9de08ca8ad40fd4b306d5ae6",
+      "7d937afb7b44877d3b8c839c3cf9998703942bf9223146b9498d83ddb8839f10"}},
+    {"Noise_KKhfs_25519+MLKEM768_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_kk_k,
+     secure_tunnel_exchange_t::x25519_mlkem768_k,
+     pre_shared_key_t::absent_k,
+     {"cab329ab070100eb0d59718229c5ee2e4f417d4df6d3de91997d7e5088719960",
+      "453f0aa566b6a52a559328234998f5a9d91cad605f0601fab176df70c40150db"}},
+    {"Noise_XXhfs+psk0_25519+MLKEM768_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_xx_k,
+     secure_tunnel_exchange_t::x25519_mlkem768_k,
+     pre_shared_key_t::present_k,
+     {"7ca6b69819a698efe90ad086c894035aff9791cdb8f443e8d41cd5fc67fd0fb5",
+      "e10986849df34a901d8bf045ab77685414a43ce3fe39380a024ae6239a94f573",
+      "b465dbcbe51322cad6b44f0095a9678c2a2a9cb986802cac0902d1979be0d8b4"}},
+    {"Noise_IKhfs+psk0_25519+MLKEM768_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_ik_k,
+     secure_tunnel_exchange_t::x25519_mlkem768_k,
+     pre_shared_key_t::present_k,
+     {"46c7b2e24a16d89ace8ebdb34da73c51d848c793e600551ab49052435b652e28",
+      "4f888ed92b987b0d561707d9e5c039ec97e20aadaa55a8c9a84602300ba5bbb7"}},
+    {"Noise_KKhfs+psk0_25519+MLKEM768_AESGCM_SHA256",
+     secure_tunnel_mode_t::noise_kk_k,
+     secure_tunnel_exchange_t::x25519_mlkem768_k,
+     pre_shared_key_t::present_k,
+     {"409cd3ce6a08d83af4101009d9372e8286ef68d61f3b03227f723355a74df3f8",
+      "ca4895f63d2f944e47956c34ab9ec6d6db6a36e2444f0ae2269a73d952357322"}},
+};
+
+/**
+ *  @brief Replays each outside vector through the real message steps, both ends scripted, checking
+ *      every message body byte for byte through its digest.
+ *
+ *  The final handshake hash is wiped at the split, but the last message's tag already covers every
+ *  earlier transcript byte, so matching all messages pins it short of that last absorption.
+ */
+static void test_handshake_vectors() {
+    byte_t prologue[9], initiator_static[32], responder_static[32], pre_shared_key[32];
+    byte_t initiator_script[secure_tunnel_key_size_k + mlkem768_seed_size_k];
+    byte_t responder_script[secure_tunnel_key_size_k + mlkem768_shared_size_k];
+    byte_t payloads[3][16] {};
+    std::size_t const payload_sizes[3] {16, 15, 11};
+    expect_true(from_hex("4a6f686e2047616c74", prologue));
+    expect_true(from_hex("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1", initiator_static));
+    expect_true(from_hex("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893", responder_static));
+    expect_true(from_hex("54686973206973206d7920417573747269616e20706572737065637469766521", pre_shared_key));
+    expect_true(from_hex("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a" //
+                         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" //
+                         "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+                         initiator_script));
+    expect_true(from_hex("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b" //
+                         "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+                         responder_script));
+    expect_true(from_hex("4c756477696720766f6e204d69736573", span<byte_t> {payloads[0]}.first(payload_sizes[0])));
+    expect_true(from_hex("4d757272617920526f746862617264", span<byte_t> {payloads[1]}.first(payload_sizes[1])));
+    expect_true(from_hex("462e20412e20486179656b", span<byte_t> {payloads[2]}.first(payload_sizes[2])));
+
+    for (handshake_vector_t const& vector : handshake_vectors_k) {
+        secure_tunnel_config_t config;
+        config.mode = vector.mode;
+        config.exchange = vector.exchange;
+        if (vector.pre_shared_key == pre_shared_key_t::present_k) config.pre_shared_key = pre_shared_key;
+        auto const* const pattern = scripted_crypto_t::pattern_for(config);
+        if (!expect_true(pattern != nullptr && std::string_view {pattern->name} == vector.protocol_name,
+                         "{} maps to another pattern", vector.protocol_name))
+            continue;
+
+        scripted_handshake<scripted_crypto_t> handshake;
+        handshake.initiator_entropy.script = initiator_script;
+        handshake.responder_entropy.script = responder_script;
+        handshake.start(pattern, initiator_static, responder_static, config.pre_shared_key, prologue);
+
+        byte_t wire[secure_tunnel_max_record_k];
+        for (std::size_t message = 0; message != pattern->message_count; ++message) {
+            span<byte_t const> body;
+            secure_tunnel_fault_t const wrote = handshake.write(
+                message, span<byte_t const> {payloads[message]}.first(payload_sizes[message]), wire, body);
+            if (!expect_true(wrote == secure_tunnel_fault_t::none_k, "{} message {} failed to write with {}",
+                             vector.protocol_name, message, wrote))
+                break;
+            byte_t digest[crypto_t::hash_size_k];
+            sha256_of(body, digest);
+            expect_equal_bytes(digest, vector.message_digests_hex[message]);
+            secure_tunnel_fault_t const read = handshake.read(message, body);
+            if (!expect_true(read == secure_tunnel_fault_t::none_k, "{} message {} failed to read with {}",
+                             vector.protocol_name, message, read))
+                break;
+        }
+        expect_true(handshake.initiator.handshake_complete() && handshake.responder.handshake_complete(),
+                    "{} did not complete", vector.protocol_name);
+    }
+}
+
+/** Every pattern row's message widths, prefix included, which a self-paired run cannot pin: a
+ *  misplaced token changes them while both ends still agree. */
+static void test_handshake_widths() {
+    // [mode, in `tunnel_modes_k` order][exchange, hybrid first][without, with a psk][message]
+    static constexpr std::size_t expected_widths[3][2][2][3] {
+        {{{1218, 1202, 66}, {1250, 1202, 66}}, {{34, 98, 66}, {50, 98, 66}}},
+        {{{1298, 1154}, {1298, 1154}}, {{98, 50}, {98, 50}}},
+        {{{1250, 1154}, {1250, 1154}}, {{50, 50}, {50, 50}}},
+    };
+    byte_t pre_shared_key[secure_tunnel_key_size_k];
+    fill_with(pre_shared_key, byte_t {0x5A});
+    for (std::size_t mode_index = 0; mode_index != std::size(tunnel_modes_k); ++mode_index)
+        for (secure_tunnel_exchange_t const exchange :
+             {secure_tunnel_exchange_t::x25519_mlkem768_k, secure_tunnel_exchange_t::x25519_k})
+            for (pre_shared_key_t const keyed : {pre_shared_key_t::absent_k, pre_shared_key_t::present_k}) {
+                secure_tunnel_mode_t const mode = tunnel_modes_k[mode_index];
+                connected_pair_t pair;
+                pair.client_exchange = pair.server_exchange = exchange;
+                if (keyed == pre_shared_key_t::present_k)
+                    pair.client_pre_shared_key = pair.server_pre_shared_key = pre_shared_key;
+                std::size_t widths[3] {};
+                if (!expect_true(pair.attempt(mode, 0, connected_pair_t::keys_t::fresh_k, widths) ==
+                                     handshake_outcome_t::settled_k,
+                                 "{} {} did not settle", mode, std::to_underlying(exchange)))
+                    continue;
+                std::size_t const exchange_index = std::to_underlying(exchange);
+                std::size_t const keyed_index = std::to_underlying(keyed);
+                for (std::size_t message = 0; message != 3; ++message) {
+                    std::size_t const expected = expected_widths[mode_index][exchange_index][keyed_index][message];
+                    expect_true(widths[message] == expected, "{} exchange {} psk {} message {} took {} bytes", mode,
+                                exchange_index, keyed_index, message, widths[message]);
+                    expect_true(widths[message] <= pair.client.handshake_size(),
+                                "{} message {} outgrew the bound its tunnel reports", mode, message);
+                }
+            }
+}
+
+#pragma endregion Vectors
+
 void run_secure_tunnel_cases() {
     run_test_case("run_secure_tunnel_cases", [] {
         split_mix_generator_t generator {case_stream_key()};
@@ -973,6 +1229,8 @@ void run_secure_tunnel_cases() {
         test_handshake();
         test_handshake_hostile();
         test_handshake_delivery();
+        test_handshake_widths();
+        test_handshake_vectors();
         test_records();
         test_records_hostile();
         test_records_delivery(generator);

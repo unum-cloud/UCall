@@ -16,7 +16,7 @@
 #include "ucall/http/messages.hpp" // `http_role_t`
 #include "ucall/io/types.hpp"      // `io_operation_t`
 #include "ucall/network/types.hpp" // `reply_framing_t`, `max_unsent_bytes_k`
-#include "ucall/tunnel/types.hpp" // `secure_tunnel_config_t`, `secure_tunnel_geometry_t`, `secure_tunnel_mode_t`, `secure_tunnel_role_t`
+#include "ucall/tunnel/types.hpp" // `secure_tunnel_config_t`, `secure_tunnel_exchange_t`, `secure_tunnel_geometry_t`, `secure_tunnel_mode_t`, `secure_tunnel_role_t`
 #include "ucall/utilities/sockets.hpp" // `file_direct_switch`, `socket_close`, `socket_length_t`, `socket_open`, `visit_host_addresses`
 #include "ucall/utilities/types.hpp" // `text_view`, `byte_t`, `bytes_view`, `descriptor_t`
 
@@ -25,6 +25,7 @@ namespace unum::ucall::network {
 using http::http_role_t;
 using io::io_operation_t;
 using tunnel::secure_tunnel_config_t;
+using tunnel::secure_tunnel_exchange_t;
 using tunnel::secure_tunnel_geometry_t;
 using tunnel::secure_tunnel_mode_t;
 using tunnel::secure_tunnel_role_t;
@@ -107,6 +108,9 @@ struct formatting {
     static bool security_valid(ucall_security_t security) noexcept {
         return security >= ucall_security_none_k && security <= ucall_security_noise_kk_k;
     }
+    static bool key_exchange_valid(ucall_key_exchange_t key_exchange) noexcept {
+        return key_exchange >= ucall_key_exchange_x25519_mlkem768_k && key_exchange <= ucall_key_exchange_x25519_k;
+    }
     static bool send_policy_valid(ucall_send_policy_t send_policy) noexcept {
         return send_policy >= ucall_send_policy_automatic_k && send_policy <= ucall_send_policy_copying_k;
     }
@@ -120,15 +124,18 @@ struct formatting {
         default: return shares_host(peer, host_addresses);
         }
     }
-    static secure_tunnel_config_t tunnel_config(ucall_security_t security, secure_tunnel_role_t role,
-                                                ucall_noise_key_t const* private_key, byte_t const* public_key,
-                                                ucall_noise_key_t const* peer_key) noexcept {
+    static secure_tunnel_config_t tunnel_config(ucall_security_t security, ucall_key_exchange_t key_exchange,
+                                                secure_tunnel_role_t role, ucall_noise_key_t const* private_key,
+                                                byte_t const* public_key, ucall_noise_key_t const* peer_key,
+                                                ucall_noise_key_t const* pre_shared_key) noexcept {
         secure_tunnel_config_t config {};
         config.mode = tunnel_mode(security);
+        config.exchange = static_cast<secure_tunnel_exchange_t>(key_exchange);
         config.role = role;
         if (private_key) config.local_private = std::as_bytes(std::span {*private_key});
         if (public_key) config.local_public = {public_key, public_key + 32};
         if (peer_key) config.peer_public = std::as_bytes(std::span {*peer_key});
+        if (pre_shared_key) config.pre_shared_key = std::as_bytes(std::span {*pre_shared_key});
         return config;
     }
     [[nodiscard]] static ucall_status_t copy_text(vector<char>& destination, std::string_view text) noexcept {

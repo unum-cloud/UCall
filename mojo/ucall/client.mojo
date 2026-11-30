@@ -25,6 +25,7 @@ from ucall.types import (
     Entry,
     Error,
     HTTPStatus,
+    KeyExchange,
     Log,
     NULL_ADDRESS,
     NoiseKey,
@@ -103,6 +104,8 @@ struct ClientCallOptionsArguments(ImplicitlyCopyable):
     var security: Security
     var noise_private_key: Optional[Pointer[NoiseKey, ImmUntrackedOrigin]]
     var noise_peer_key: Optional[Pointer[NoiseKey, ImmUntrackedOrigin]]
+    var noise_pre_shared_key: Optional[Pointer[NoiseKey, ImmUntrackedOrigin]]
+    var key_exchange: KeyExchange
     var body_delivery: BodyDelivery
 
 
@@ -245,6 +248,10 @@ struct ClientCallOptions(Copyable, Defaultable, Movable):
     """The private key this call authenticates with in place of the client's own."""
     var noise_peer_key: Optional[NoiseKey]
     """The server's static key, which Noise IK and KK need in advance."""
+    var noise_pre_shared_key: Optional[NoiseKey]
+    """The secret the server's interface also holds, mixed first into the handshake; refused on a plaintext call."""
+    var key_exchange: KeyExchange
+    """The key exchange of the handshake, which the server must match."""
     var body_delivery: BodyDelivery
     """When the call completes: once the whole response is buffered, or with `STREAMED` once its head
     arrived, the body pulled through `Response.body_chunk` past `max_response_bytes`. Redirects stay
@@ -252,7 +259,7 @@ struct ClientCallOptions(Copyable, Defaultable, Movable):
 
     def __init__(out self):
         """Every default."""
-        self = Self(0, 0, 0, Security.NONE, None, None, BodyDelivery.BUFFERED)
+        self = Self(0, 0, 0, Security.NONE, None, None, None, KeyExchange.X25519_MLKEM768, BodyDelivery.BUFFERED)
 
 
 @fieldwise_init
@@ -473,6 +480,8 @@ struct Client(Movable):
                     call.options.security,
                     _pointer_in(call.options.noise_private_key),
                     _pointer_in(call.options.noise_peer_key),
+                    _pointer_in(call.options.noise_pre_shared_key),
+                    call.options.key_exchange,
                     call.options.body_delivery,
                 ),
                 index,

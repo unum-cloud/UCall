@@ -77,6 +77,14 @@ typedef struct ucall_network_interface_t {
      *  KK, copied during initialization. Default: NULL. */
     ucall_noise_key_t const* noise_peer_key;
 
+    /** A secret every client of this interface also holds, mixed first into every handshake.
+     *  Refused on a plaintext interface, copied during initialization, and NULL in the resolved
+     *  options, so the secret never reads back. Default: NULL. */
+    ucall_noise_key_t const* noise_pre_shared_key;
+
+    /** Noise key exchange, matched by both sides. Default: X25519 with ML-KEM-768. */
+    ucall_key_exchange_t key_exchange;
+
     /** Vets client static keys. Required for XX. Default: NULL. */
     ucall_peer_authorizer_t peer_authorizer;
 
@@ -214,9 +222,9 @@ typedef struct ucall_server_init_t {
  *  @note Call during setup only, before any loop is polled.
  *
  *  @par Statuses:
- *  - @c ucall_status_invalid_argument_k An output, the configuration or its interfaces are missing,
- *    or the CPU class ceiling, a metrics setting, an address, a device name, a security mode with
- *    its key or authorizer, a send policy, a connection budget or the reply directories fail.
+ *  - @c ucall_status_invalid_argument_k A missing output, configuration or interface, a bad CPU
+ *    class ceiling, metrics setting, address, device name, security mode, key, authorizer, key
+ *    exchange, send policy, connection budget or reply directory, or a psk on plaintext.
  *  - @c ucall_status_unsupported_k No compiled CPU class fits under the ceiling on this machine,
  *    as when a monoversioned build targets a newer CPU, no I/O backend serves the configuration
  *    on it, a device is named outside Linux, or an interface asks Windows for several loops.
