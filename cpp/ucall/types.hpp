@@ -12,6 +12,10 @@
  */
 #pragma once
 
+#if !(__cplusplus >= 202302L || (defined(_MSVC_LANG) && _MSVC_LANG > 202002L))
+#error "UCall requires C++23 or later"
+#endif
+
 #include <cstddef> // `std::size_t`
 #include <cstring> // `std::memcmp`, `std::memcpy`
 

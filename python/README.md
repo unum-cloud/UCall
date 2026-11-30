@@ -6,7 +6,7 @@
 pip install ucall
 ```
 
-Wheels cover CPython 3.12 to 3.15 on Linux, macOS and Windows, plus the free-threaded 3.14t and 3.15t, where the module declares it runs without the interpreter lock, and a source build needs CMake and a C++20 compiler.
+Wheels cover CPython 3.12 to 3.15 on Linux, macOS and Windows, plus the free-threaded 3.14t and 3.15t, where the module declares it runs without the interpreter lock, and a source build needs CMake and a C++23 compiler: GCC 15, Clang 21 with libstdc++ 15 or libc++ 21, Xcode 26 or VS 2026.
 The package picks its I/O backend and CPU kernels when a server or client starts, so one wheel adapts to the kernel and CPU it runs on.
 
 ## Quickstart

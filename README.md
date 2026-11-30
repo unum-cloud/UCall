@@ -39,7 +39,7 @@ UCall is a ¹ performance-oriented, ² portable, and ³ compact client-server co
 How ¹ fast?
 About 291,000 1 KB echoes per second from one server thread natively, about 278,000 through its Rust bindings and about 268,000 through its Python bindings, against about 83,000 for gRPC on tonic, 21,000 for FastAPI and 15,000 for Python gRPC, in the [framework comparison](https://github.com/unum-cloud/UCall/blob/main/bench/README.md#framework-comparison).
 How ² portable?
-A C ABI fronts a C++20 core with POSIX, Linux epoll with AIO and io_uring, macOS and FreeBSD kqueue, and Windows IOCP and Registered I/O backends.
+A C ABI fronts a C++23 core with POSIX, Linux epoll with AIO and io_uring, macOS and FreeBSD kqueue, and Windows IOCP and Registered I/O backends.
 IOCP runs one event loop per interface.
 Python and Rust bindings wrap that ABI directly, with the same caller-owned polling threads.
 How ³ compact?
@@ -740,7 +740,8 @@ Every binding wraps the same C ABI, so the features below differ only where a la
 
 ### Build From Source
 
-A source build needs CMake 3.28 and a C++20 compiler, and pulls StringZilla, ForkUnion and SmashTable as submodules:
+A source build needs CMake 3.28 and a C++23 compiler: GCC 15, Clang 21 with libstdc++ 15 or libc++ 21, Xcode 26 or VS 2026.
+It pulls StringZilla, ForkUnion and SmashTable as submodules:
 
 ```sh
 git clone --recursive https://github.com/unum-cloud/UCall.git && cd UCall
@@ -779,7 +780,7 @@ A monoversioned build compiles the single `monoversioned` CPU class in place of 
 | Directory                   | Holds                                                                             |
 | :-------------------------- | :-------------------------------------------------------------------------------- |
 | `c/`                        | The C ABI headers `ucall.h`, `types.h`, `server.h` and `client.h`, and a C caller |
-| `include/ucall/`            | The C++ 20 core: HTTP, DNS, the Noise tunnel, I/O queues and the network loops   |
+| `include/ucall/`            | The C++23 core: HTTP, DNS, the Noise tunnel, I/O queues and the network loops    |
 | `src/`                      | The library exporting the C ABI, one unit per compiled CPU class                  |
 | `python/`, `rust/`, `mojo/` | The bindings, each with its own guide                                             |
 | `tools/`                    | The `ucall` command-line client and the server shared by examples and benchmarks  |

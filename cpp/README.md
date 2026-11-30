@@ -9,7 +9,8 @@ cmake --build build_release --target ucall_static
 
 The C++ interface is header-only over the C one: `cpp/ucall/*.hpp` include only `c/ucall/*.h` and the standard library, and a program links `ucall_static`.
 In CMake, link `ucall::cpp`, which carries the C headers of `ucall::abi` and the archive `ucall::static`, and which `find_package(ucall)` names once installed, or add the repository as a subdirectory.
-It needs C++20, for concepts, designated initializers and coroutines, and it throws nothing.
+It needs a C++23 compiler: GCC 15, Clang 21 with libstdc++ 15 or libc++ 21, Xcode 26 or VS 2026.
+It throws nothing.
 The library picks its I/O backend and CPU kernels when a server or client starts, so one build adapts to the kernel and CPU it runs on.
 
 ## Quickstart

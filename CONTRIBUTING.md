@@ -25,7 +25,7 @@ Machine specifics such as a compiler path go into a gitignored `CMakeUserPresets
 
 ## Compiling C and C++
 
-Building takes CMake 3.28 and a C++20 compiler.
+Building takes CMake 3.28 and a C++23 compiler: GCC 15, Clang 21 with libstdc++ 15 or libc++ 21, Xcode 26 or VS 2026.
 Initialize the sibling submodules before configuring:
 
 ```bash

@@ -151,7 +151,7 @@ target_include_directories(
 add_library(ucall_header INTERFACE)
 add_library(ucall::header ALIAS ucall_header)
 target_include_directories(ucall_header INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
-target_compile_features(ucall_header INTERFACE cxx_std_20)
+target_compile_features(ucall_header INTERFACE cxx_std_23)
 target_link_libraries(
     ucall_header INTERFACE ucall_abi forkunion::header forkunion::cpu_capabilities_compiled smashtable::header
                            stringzilla::header
@@ -161,7 +161,7 @@ target_link_libraries(
 # and the SDK's consumers, the examples among them, never see it. An installed archive names only what it links.
 function (ucall_setup_library target_ scope_)
     target_include_directories(${target_} PRIVATE "${PROJECT_SOURCE_DIR}/src")
-    target_compile_features(${target_} ${scope_} cxx_std_20)
+    target_compile_features(${target_} ${scope_} cxx_std_23)
     target_compile_definitions(${target_} PRIVATE UCALL_VERSION_NAME="${ucall_version_name_}")
     target_compile_definitions(${target_} ${scope_} ${ucall_facility_definitions_})
     target_link_libraries(

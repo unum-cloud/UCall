@@ -20,7 +20,7 @@ add_library(ucall::static_stub ALIAS ucall_static_stub)
 
 foreach (target_ ucall_shared_stub ucall_static_stub)
     target_include_directories(${target_} PRIVATE ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
-    target_compile_features(${target_} PRIVATE cxx_std_20)
+    target_compile_features(${target_} PRIVATE cxx_std_23)
     target_compile_definitions(${target_} PRIVATE UCALL_VERSION_NAME="${ucall_version_name_}")
     target_link_libraries(
         ${target_}

@@ -430,6 +430,11 @@ jobs:
     timeout-minutes: 30
     container: quay.io/pypa/manylinux_2_28_x86_64
     steps:
+      - name: Install GCC 15
+        run: |
+          dnf install -y gcc-toolset-15-gcc-c++
+          echo /opt/rh/gcc-toolset-15/root/usr/bin >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=/opt/rh/gcc-toolset-15/root/usr/lib64:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
       - name: Checkout Repository
         uses: actions/checkout@v7
         with:

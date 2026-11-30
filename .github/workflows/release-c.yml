@@ -69,7 +69,7 @@ jobs:
       matrix:
         include:
           - { platform: windows_x86_64, os: windows-2025-vs2026, preset: msvc2026_x64 }
-          - { platform: windows_arm64, os: windows-11-arm, preset: msvc2026_arm64 }
+          - { platform: windows_arm64, os: windows-11-vs2026-arm, preset: msvc2026_arm64 }
     defaults:
       run:
         shell: bash
