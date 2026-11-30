@@ -1,6 +1,10 @@
 {
   "version": 6,
-  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "cmakeMinimumRequired": {
+    "major": 4,
+    "minor": 3,
+    "patch": 0
+  },
   "configurePresets": [
     {
       "name": "base",
@@ -26,19 +30,14 @@
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
     },
     {
-      "name": "clang",
-      "hidden": true,
-      "cacheVariables": { "CMAKE_C_COMPILER": "clang", "CMAKE_CXX_COMPILER": "clang++" }
-    },
-    {
       "name": "debug",
-      "inherits": ["base", "clang"],
+      "inherits": "base",
       "displayName": "Host Debug",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "UCALL_BUILD_TOOLS": "ON" }
     },
     {
       "name": "check",
-      "inherits": ["base", "clang"],
+      "inherits": "base",
       "displayName": "Host Check with every target and warnings as errors",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
@@ -52,13 +51,13 @@
     },
     {
       "name": "relwithdebinfo",
-      "inherits": ["base", "clang"],
+      "inherits": "base",
       "displayName": "Host RelWithDebInfo",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "UCALL_BUILD_TOOLS": "ON" }
     },
     {
       "name": "release",
-      "inherits": ["base", "clang"],
+      "inherits": "base",
       "displayName": "Host Release",
       "description": "The suites and the shared library, with build paths remapped so the binaries name none.",
       "cacheVariables": {
@@ -71,7 +70,7 @@
     },
     {
       "name": "profile",
-      "inherits": ["base", "clang"],
+      "inherits": "base",
       "displayName": "Host Profile - benchmarks under perf",
       "description": "The profiling tree behind bench/README.md: full optimization, plus the symbols `perf` needs to attribute samples.",
       "cacheVariables": {
@@ -145,8 +144,8 @@
     {
       "name": "linux_riscv64",
       "inherits": ["base", "linux"],
-      "displayName": "Linux RISC-V 64 under QEMU through GCC 16",
-      "toolchainFile": "${sourceDir}/cmake/toolchain-riscv64-gnu.cmake",
+      "displayName": "Linux RISC-V 64 under QEMU through Clang",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-riscv64-llvm.cmake",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
     },
     {
@@ -159,7 +158,7 @@
     {
       "name": "machine",
       "hidden": true,
-      "inherits": ["base", "linux", "clang"],
+      "inherits": ["base", "linux"],
       "description": "One machine: its CPU floor, every kernel-library capability spelled as 1 or 0.",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "UCALL_BUILD_TEST": "OFF", "UCALL_MULTIVERSIONED": "OFF" }
     },

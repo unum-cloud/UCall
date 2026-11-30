@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.28)
+cmake_minimum_required(VERSION 4.3)
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" ucall_version_name_ LIMIT_COUNT 1)
 # `project()` takes the numeric core alone, so a candidate's suffix stays in the name.
 if (NOT ucall_version_name_ MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)")

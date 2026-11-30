@@ -10,7 +10,10 @@ jobs:
   test_go_ubuntu_gcc:
     name: Test Go on Ubuntu with GCC 16
     runs-on: ubuntu-26.04
-    env: { CC: gcc-16, CXX: g++-16 }
+    container:
+      image: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+      options: --security-opt seccomp=unconfined
+    env: { CC: gcc-16.2, CXX: g++-16.2 }
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -20,12 +23,11 @@ jobs:
         with: { go-version: stable }
       - name: Build the Static Library
         run: |
-          sudo apt-get update && sudo apt-get install -y g++-16 ninja-build
-          cmake --preset relwithdebinfo -D CMAKE_C_COMPILER=gcc-16 -D CMAKE_CXX_COMPILER=g++-16 -D UCALL_BUILD_LIBRARIES=1
+          cmake --preset relwithdebinfo -D UCALL_BUILD_LIBRARIES=1
           cmake --build --preset relwithdebinfo --target ucall_static uring
       - name: Test Go
-        env: { CGO_LDFLAGS: "-L${{ github.workspace }}/build_relwithdebinfo" }
         run: |
+          export CGO_LDFLAGS="-L$GITHUB_WORKSPACE/build_relwithdebinfo"
           test -z "$(gofmt -l golang)"
           go vet ./golang/...
           go test -race ./golang/...

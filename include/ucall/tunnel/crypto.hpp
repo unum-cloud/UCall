@@ -1275,8 +1275,10 @@ struct secure_tunnel_crypto {
         [[nodiscard]] bool decapsulate_kem(span<byte_t, mlkem768_shared_size_k> shared,
                                            span<byte_t const, mlkem768_ciphertext_size_k> ciphertext) noexcept {
             byte_t kem_public[mlkem768_public_size_k], kem_private[mlkem768_private_size_k];
-            mlkem768_kit_t::generate(kem_public, kem_private, local_kem_seed);
-            bool const decapsulated = mlkem768_kit_t::decapsulate(shared, ciphertext, kem_private);
+            span<byte_t, mlkem768_private_size_k> const kem_private_span {kem_private};
+            mlkem768_kit_t::generate(span<byte_t, mlkem768_public_size_k> {kem_public}, kem_private_span,
+                                     span<byte_t const, mlkem768_seed_size_k> {local_kem_seed});
+            bool const decapsulated = mlkem768_kit_t::decapsulate(shared, ciphertext, kem_private_span);
             secure_zero(kem_private);
             secure_zero(local_kem_seed);
             return decapsulated;
@@ -1455,7 +1457,8 @@ struct secure_tunnel_crypto {
                     return fault;
                 byte_t kem_private[mlkem768_private_size_k];
                 mlkem768_kit_t::generate(span<byte_t, mlkem768_public_size_k> {body + written, mlkem768_public_size_k},
-                                         kem_private, noise.local_kem_seed);
+                                         span<byte_t, mlkem768_private_size_k> {kem_private},
+                                         span<byte_t const, mlkem768_seed_size_k> {noise.local_kem_seed});
                 secure_zero(kem_private);
                 std::size_t sealed = 0;
                 if (secure_tunnel_fault_t const fault = noise.transcript.seal_and_hash(
@@ -1474,8 +1477,9 @@ struct secure_tunnel_crypto {
                     return fault;
                 }
                 bool const encapsulated = mlkem768_kit_t::encapsulate(
-                    span<byte_t, mlkem768_ciphertext_size_k> {body + written, mlkem768_ciphertext_size_k}, shared,
-                    peer_kem_public, coins);
+                    span<byte_t, mlkem768_ciphertext_size_k> {body + written, mlkem768_ciphertext_size_k},
+                    span<byte_t, mlkem768_shared_size_k> {shared}, peer_kem_public,
+                    span<byte_t const, mlkem768_shared_size_k> {coins});
                 secure_zero(coins);
                 // FIPS 203's modulus check refused the peer's key: its malformation, not ours.
                 if (!encapsulated) return secure_tunnel_fault_t::malformed_k;

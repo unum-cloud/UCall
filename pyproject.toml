@@ -47,7 +47,7 @@ Issues = "https://github.com/unum-cloud/UCall/issues"
 build-dir = "build_python/{wheel_tag}"
 build.targets = ["ucall_python"]
 cmake.build-type = "Release"
-cmake.version = ">=3.28"
+cmake.version = ">=4.3"
 install.components = ["ucall_python"]
 metadata.version.provider = "scikit_build_core.metadata.regex"
 metadata.version.input = "VERSION"
@@ -142,17 +142,11 @@ test-groups = ["test"]
 # The siblings come from their pinned commits, and every architecture keeps its baseline instruction set.
 [tool.cibuildwheel.linux]
 archs = ["x86_64", "aarch64"]
-# AppStream supplies GCC 15, while manylinux_2_28 keeps the wheels' glibc floor.
-before-all = ["dnf install -y gcc-toolset-15-gcc-c++"]
 before-build = ["rm -rf {project}/build_python"]
-manylinux-aarch64-image = "manylinux_2_28"
-manylinux-x86_64-image = "manylinux_2_28"
+# FatWheels' manylinux_2_28 with GCC 15 first on the path, keeping the wheels' glibc floor.
+manylinux-aarch64-image = "ghcr.io/ashvardanian/fatwheels:manylinux@sha256:f08685bc9e84427752fa4d4a5f8f43470387de56aaa4e0a3d1f41a8f2bf0da2b"
+manylinux-x86_64-image = "ghcr.io/ashvardanian/fatwheels:manylinux@sha256:f08685bc9e84427752fa4d4a5f8f43470387de56aaa4e0a3d1f41a8f2bf0da2b"
 repair-wheel-command = "auditwheel repair -w {dest_dir} {wheel}"
-
-[tool.cibuildwheel.linux.environment]
-PATH = "/opt/rh/gcc-toolset-15/root/usr/bin:$PATH"
-# The image lists GCC 14's libraries first, so GCC 15's linker would load their older `libctf` and `libsframe`.
-LD_LIBRARY_PATH = "/opt/rh/gcc-toolset-15/root/usr/lib64:$LD_LIBRARY_PATH"
 
 [tool.cibuildwheel.macos]
 archs = ["arm64"]

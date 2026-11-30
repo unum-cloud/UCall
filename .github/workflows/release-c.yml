@@ -24,6 +24,7 @@ jobs:
     name: Create Library for Linux ${{ matrix.platform }}
     needs: hooks
     runs-on: ${{ matrix.os }}
+    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
     timeout-minutes: 60
     permissions:
       contents: write
@@ -41,8 +42,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           submodules: recursive
-      - name: Install Toolchain
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Install the GitHub CLI
+        run: apt-get update && apt-get install -y --no-install-recommends gh
       - name: Build
         run: |
           cmake --preset release -DUCALL_INSTALL=ON -DUCALL_BUILD_TEST=OFF
@@ -55,7 +56,9 @@ jobs:
       - name: Upload Archive
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" ucall_${{ matrix.platform }}_*.tar.gz --clobber
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          gh release upload "$GITHUB_REF_NAME" ucall_${{ matrix.platform }}_*.tar.gz --clobber
 
   release_c_windows_msvc:
     name: Create Library for Windows ${{ matrix.platform }}

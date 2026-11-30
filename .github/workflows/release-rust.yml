@@ -30,9 +30,6 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
-      CC: clang-22
-      CXX: clang++-22
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -42,10 +39,6 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      - name: Install CMake
-        run: python -m pip install "cmake>=3.28"
-      - name: Install Clang 22
-        run: sudo apt-get update && sudo apt-get install -y clang-22
       - name: Install Rust
         # rustup reads the channel and components from rust-toolchain.toml.
         run: rustup toolchain install

@@ -25,7 +25,7 @@ Machine specifics such as a compiler path go into a gitignored `CMakeUserPresets
 
 ## Compiling C and C++
 
-Building takes CMake 3.28 and a C++23 compiler: GCC 15, Clang 21 with libstdc++ 15 or libc++ 21, Xcode 26 or VS 2026.
+Building takes CMake 4.3 and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026.
 Initialize the sibling submodules before configuring:
 
 ```bash
@@ -495,11 +495,13 @@ qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max build_aarch64/ucall_test --backe
 
 #### RISC-V and Power on an x86 Host
 
-The `linux_riscv64` and `linux_ppc64le` presets cross-compile with GCC, and `ctest` runs each suite under QEMU on a core that admits the `alibaba_c930` or `ibm_power10` class.
-RISC-V needs GCC 16, as GCC 15 crashes on StringZilla's RVV kernels, and Power needs GCC 15.
+The `linux_riscv64` preset cross-compiles with Clang over the GNU sysroot, as GCC 15 cannot scope StringZilla's RVV kernels per function, and `linux_ppc64le` with the POWER GCC 15 cross compiler; `ctest` runs each suite under QEMU on a core that admits the `alibaba_c930` or `ibm_power10` class.
 
 ```bash
-cmake --preset linux_ppc64le
+CC=clang CXX=clang++ cmake --preset linux_riscv64
+cmake --build --preset linux_riscv64
+ctest --preset linux_riscv64
+CC=powerpc64le-linux-gnu-gcc-15 CXX=powerpc64le-linux-gnu-g++-15 cmake --preset linux_ppc64le
 cmake --build --preset linux_ppc64le
 ctest --preset linux_ppc64le
 qemu-ppc64le -L /usr/powerpc64le-linux-gnu -cpu power10 build_linux_ppc64le/ucall_test --backend posix --cpu-class-ceiling ibm-power10
@@ -540,7 +542,7 @@ These test units include a header the public surface does not cover:
 - `ucall_fuzz_tunnel`: Noise responders fed hostile first messages, and records whose flipped bytes must never open.
 
 ```bash
-cmake --preset fuzz
+CC=clang CXX=clang++ cmake --preset fuzz
 cmake --build --preset fuzz
 mkdir -p corpus && build_fuzz/ucall_fuzz_routes -max_total_time=60 corpus
 ```

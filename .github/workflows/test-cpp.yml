@@ -6,85 +6,74 @@ on:
 permissions:
   contents: read
 
-env:
-  # What configuring the project looks for beyond Clang, the one line the four products' C++ workflows differ by.
-  UBUNTU_PACKAGES: ninja-build lld-23
-
 jobs:
   # The stand-in builds without the engine, so an SDK header reaching past `c/` fails here before the engine builds.
   test_cpp_stub:
     name: Test C++ on Ubuntu against the Stub Library
     runs-on: ubuntu-26.04
+    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
     timeout-minutes: 30
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
         with:
           submodules: recursive
-      - name: Install Clang 23
-        run: |
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm.list > /dev/null
-          sudo apt-get update && sudo apt-get install -y clang-23 ${{ env.UBUNTU_PACKAGES }}
       - name: Compile Each Header Alone
-        run: for header in cpp/ucall/*.hpp; do clang++-23 -std=c++23 -fsyntax-only -I c -I cpp -x c++ "$header"; done
+        run: for header in cpp/ucall/*.hpp; do "$CXX" -std=c++23 -fsyntax-only -I c -I cpp -x c++ "$header"; done
       - name: Reject the SDK Below C++23
         run: |
           for header in cpp/ucall/*.hpp; do
-            diagnostic=$(clang++-23 -std=c++20 -fsyntax-only -I c -I cpp -x c++ "$header" 2>&1) && exit 1
-            grep -F 'UCall requires C++23 or later' <<< "$diagnostic"
+            diagnostic=$("$CXX" -std=c++20 -fsyntax-only -I c -I cpp -x c++ "$header" 2>&1) && exit 1
+            printf '%s\n' "$diagnostic" | grep -F 'UCall requires C++23 or later'
           done
       - name: Build the Stub Suite
         run: |
-          cmake --preset debug -D CMAKE_C_COMPILER=clang-23 -D CMAKE_CXX_COMPILER=clang++-23 -D UCALL_BUILD_STUB=ON -D UCALL_BUILD_TEST=ON
+          cmake --preset debug -D UCALL_BUILD_STUB=ON -D UCALL_BUILD_TEST=ON
           cmake --build --preset debug --target ucall_test_cpp_stub
       - name: Test the Stub Suite
         run: ctest --preset debug --tests-regex '^ucall_test_cpp_stub$' --no-tests=error --output-on-failure
 
-  # GCC 15 and Clang 21 are Ubuntu 26.04's compilers and the C++23 floor.
+  # GCC 15 and Clang 22 are the C++23 floor.
   test_cpp_floor:
-    name: Compile C++ Headers with GCC 15 and Clang 21
+    name: Compile C++ Headers with ${{ matrix.toolchain.name }}
     runs-on: ubuntu-26.04
+    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain:
+          - { name: GCC 15, cxx: g++-15, flags: "" }
+          - { name: Clang 22 and libstdc++ 15, cxx: clang++-22, flags: "--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15" }
+          - { name: Clang 22 and libc++ 22, cxx: clang++-22, flags: "-stdlib=libc++" }
+    env:
+      CXX: ${{ matrix.toolchain.cxx }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
-      - name: Install GCC 15 and Clang 21 with libc++ 21
-        run: sudo apt-get update && sudo apt-get install -y g++-15 clang-21 libc++-21-dev libc++abi-21-dev
-      - name: Compile Each Header Alone with GCC 15
-        run: for header in cpp/ucall/*.hpp; do g++-15 -std=c++23 -fsyntax-only -I c -I cpp -x c++ "$header"; done
-      - name: Compile Each Header Alone with Clang 21 and libstdc++ 15
+      - name: Compile Each Header Alone
         run: |
           for header in cpp/ucall/*.hpp; do
-            clang++-21 -std=c++23 --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 -fsyntax-only -I c -I cpp -x c++ "$header"
-          done
-      - name: Compile Each Header Alone with Clang 21 and libc++ 21
-        run: |
-          for header in cpp/ucall/*.hpp; do
-            clang++-21 -std=c++23 -stdlib=libc++ -fsyntax-only -I c -I cpp -x c++ "$header"
+            "$CXX" -std=c++23 ${{ matrix.toolchain.flags }} -fsyntax-only -I c -I cpp -x c++ "$header"
           done
 
   test_cpp_engine:
     name: Test C++ on Ubuntu against the Engine
     needs: test_cpp_stub
     runs-on: ubuntu-26.04
+    container:
+      image: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+      options: --security-opt seccomp=unconfined
     timeout-minutes: 90
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
         with:
           submodules: recursive
-      - name: Install Clang 23
-        run: |
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm.list > /dev/null
-          sudo apt-get update && sudo apt-get install -y clang-23 ${{ env.UBUNTU_PACKAGES }}
       # The whole tree builds, so the fixtures the engine suite requires, like a seeded checkpoint, build with it.
       - name: Build the Engine Suite
         run: |
-          cmake --preset debug -D CMAKE_C_COMPILER=clang-23 -D CMAKE_CXX_COMPILER=clang++-23 -D UCALL_BUILD_LIBRARIES=ON -D UCALL_BUILD_TEST=ON
+          cmake --preset debug -D UCALL_BUILD_LIBRARIES=ON -D UCALL_BUILD_TEST=ON
           cmake --build --preset debug
       - name: Test the Engine Suite
         run: ctest --preset debug --tests-regex '^ucall_test_cpp$' --no-tests=error --output-on-failure

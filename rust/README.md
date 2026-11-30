@@ -6,7 +6,7 @@
 cargo add ucall
 ```
 
-The crate links the UCall library, which its build script compiles through CMake, so building needs CMake and a C++23 compiler: GCC 15, Clang 21 with libstdc++ 15 or libc++ 21, Xcode 26 or VS 2026.
+The crate links the UCall library, which its build script compiles through CMake, so building needs CMake and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026.
 CMake builds StringZilla, ForkUnion and SmashTable from the trees of those crates, which the crate depends on, rather than fetching them again.
 The library picks its I/O backend and CPU kernels when a server or client starts, so one build adapts to the kernel and CPU it runs on.
 
