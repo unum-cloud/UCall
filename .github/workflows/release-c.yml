@@ -56,9 +56,7 @@ jobs:
       - name: Upload Archive
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          gh release upload "$GITHUB_REF_NAME" ucall_${{ matrix.platform }}_*.tar.gz --clobber
+        run: gh release upload "$GITHUB_REF_NAME" ucall_${{ matrix.platform }}_*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
 
   release_c_windows_msvc:
     name: Create Library for Windows ${{ matrix.platform }}

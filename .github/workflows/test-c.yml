@@ -31,12 +31,15 @@ jobs:
         run: cmake --build --preset debug --config Debug --parallel 4
       - name: Test C and C++
         run: ctest --preset debug --build-config Debug --no-tests=error --verbose | tee ctest.log
+      # A backend compiled out or refused skips every case, so each must pass a network cell.
       - name: Require Every Linux Backend
         run: |
-          if grep -E '^[0-9]+: - test_[a-z_]+\(ucall_io_backend_(linux_epollaio|linux_uring612|linux_uring618)_k.* \.\.\. skipped' ctest.log; then
-            echo "A Linux backend suite skipped, so its queue went untested"
-            exit 1
-          fi
+          for backend in linux_epollaio linux_uring612 linux_uring618; do
+            if ! grep -qE "^[0-9]+: - test_network_cell\(ucall_io_backend_${backend}_k.* \.\.\. ok" ctest.log; then
+              echo "No network cell passed on ${backend}, so its queue went untested"
+              exit 1
+            fi
+          done
 
   test_c_ubuntu_clang:
     name: Test on Ubuntu with Clang 23
@@ -59,12 +62,25 @@ jobs:
         run: cmake --build --preset relwithdebinfo --config RelWithDebInfo --parallel 4
       - name: Test C and C++
         run: ctest --preset relwithdebinfo --build-config RelWithDebInfo --no-tests=error --verbose | tee ctest.log
+      # A backend compiled out or refused skips every case, so each must pass a network cell.
       - name: Require Every Linux Backend
         run: |
-          if grep -E '^[0-9]+: - test_[a-z_]+\(ucall_io_backend_(linux_epollaio|linux_uring612|linux_uring618)_k.* \.\.\. skipped' ctest.log; then
-            echo "A Linux backend suite skipped, so its queue went untested"
-            exit 1
-          fi
+          for backend in linux_epollaio linux_uring612 linux_uring618; do
+            if ! grep -qE "^[0-9]+: - test_network_cell\(ucall_io_backend_${backend}_k.* \.\.\. ok" ctest.log; then
+              echo "No network cell passed on ${backend}, so its queue went untested"
+              exit 1
+            fi
+          done
+      # The container runs as root, which pins without RLIMIT_MEMLOCK, so the memlock case reruns as a user.
+      - name: Pin Zero-Copy Sends Past the Memlock Limit
+        run: |
+          useradd --no-create-home ucall
+          cd /tmp
+          setpriv --reuid=ucall --regid=ucall --clear-groups "$GITHUB_WORKSPACE/build_relwithdebinfo/ucall_test" \
+            --filter '^test_zero_copy_pins_past_memlock\(' | tee memlock.log
+          for backend in linux_uring612 linux_uring618; do
+            grep -qE "^- test_zero_copy_pins_past_memlock\(ucall_io_backend_${backend}_k.* \.\.\. ok" memlock.log
+          done
 
   test_c_ubuntu_clang_sanitizers:
     name: Test ${{ matrix.preset }} Preset on Ubuntu with Clang 23
@@ -95,12 +111,15 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} --parallel 4
       - name: Test C and C++
         run: ctest --preset ${{ matrix.preset }} --no-tests=error --verbose | tee ctest.log
+      # A backend compiled out or refused skips every case, so each must pass a network cell.
       - name: Require Every Linux Backend
         run: |
-          if grep -E '^[0-9]+: - test_[a-z_]+\(ucall_io_backend_(linux_epollaio|linux_uring612|linux_uring618)_k.* \.\.\. skipped' ctest.log; then
-            echo "A Linux backend suite skipped, so its queue went untested"
-            exit 1
-          fi
+          for backend in linux_epollaio linux_uring612 linux_uring618; do
+            if ! grep -qE "^[0-9]+: - test_network_cell\(ucall_io_backend_${backend}_k.* \.\.\. ok" ctest.log; then
+              echo "No network cell passed on ${backend}, so its queue went untested"
+              exit 1
+            fi
+          done
 
   test_c_macos_appleclang:
     name: Test on macOS
@@ -126,8 +145,8 @@ jobs:
         run: ctest --preset relwithdebinfo --build-config RelWithDebInfo --no-tests=error --verbose | tee ctest.log
       - name: Require the Kqueue Backend
         run: |
-          if grep -E '^[0-9]+: - test_[a-z_]+\(ucall_io_backend_bsd_kqueue_k.* \.\.\. skipped' ctest.log; then
-            echo "The kqueue suite skipped, so its queue went untested"
+          if ! grep -qE '^[0-9]+: - test_network_cell\(ucall_io_backend_bsd_kqueue_k.* \.\.\. ok' ctest.log; then
+            echo "No network cell passed on bsd_kqueue, so its queue went untested"
             exit 1
           fi
 
@@ -155,8 +174,8 @@ jobs:
         run: ctest --preset msvc2026_x64 --build-config Release --no-tests=error --verbose | tee ctest.log
       - name: Require the IOCP Backend
         run: |
-          if grep -E '^[0-9]+: - test_[a-z_]+\(ucall_io_backend_windows_iocp_k.* \.\.\. skipped' ctest.log; then
-            echo "The IOCP suite skipped, so its queue went untested"
+          if ! grep -qE '^[0-9]+: - test_network_cell\(ucall_io_backend_windows_iocp_k.* \.\.\. ok' ctest.log; then
+            echo "No network cell passed on windows_iocp, so its queue went untested"
             exit 1
           fi
 
@@ -187,7 +206,7 @@ jobs:
             exit 1
           fi
 
-  # The toolchain file runs each suite on an emulated POWER10, which admits the `ibm_power10` class.
+  # GCC 15 opens the POWER9 half of `altivec.h` per function, which Clang does only past the floor, so it keeps the class.
   test_c_qemu_ppc64le_gcc:
     name: Test POWER10 under QEMU
     runs-on: ubuntu-26.04
@@ -283,8 +302,6 @@ jobs:
         uses: actions/checkout@v7
         with:
           submodules: recursive
-      - name: Install pkg-config
-        run: apt-get update && apt-get install -y --no-install-recommends pkg-config
       - name: Build and Install
         run: |
           cmake -B build_install -D CMAKE_BUILD_TYPE=Release -D UCALL_BUILD_LIBRARIES=ON
@@ -378,6 +395,7 @@ jobs:
   build_c_android_ndk:
     name: Build for Android ARM64
     runs-on: ubuntu-26.04
+    container: ghcr.io/ashvardanian/fatwheels:android@sha256:32fd2eb236311bd664258c190beaf62173e567e5772abbfe70fea2b6664380cd
     timeout-minutes: 30
     steps:
       - name: Checkout Repository
@@ -386,7 +404,6 @@ jobs:
           submodules: recursive
       - name: Build Library
         run: |
-          export ANDROID_NDK_ROOT="${ANDROID_NDK_LATEST_HOME}"
           cmake --preset android_arm64
           cmake --build --preset android_arm64 --parallel 4
 

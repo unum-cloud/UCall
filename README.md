@@ -771,7 +771,7 @@ Every binding wraps the same C ABI, so the features below differ only where a la
 ### Build From Source
 
 A source build needs a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026.
-Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
+Building from source needs CMake 4.3.
 It pulls StringZilla, ForkUnion and SmashTable as submodules:
 
 ```sh
