@@ -17,6 +17,8 @@
 #include <limits> // `std::numeric_limits`
 #include <string_view>
 
+#include <forkunion/topology.hpp> // `fu::allowed_cores_count`
+
 #include "ucall/utilities/types.hpp" // `descriptor_t`, `span`, `byte_t`
 
 #if UCALL_OS_WINDOWS_
@@ -41,7 +43,7 @@
 #endif
 #if UCALL_OS_LINUX_
 #include <dirent.h>      // `opendir`, `readdir`, `closedir`
-#include <sched.h>       // `sched_getaffinity`, `sched_getcpu`, `CPU_COUNT`
+#include <sched.h>       // `sched_getcpu`
 #include <sys/syscall.h> // `SYS_statx`
 #endif
 #if UCALL_OS_APPLE_
@@ -440,8 +442,7 @@ inline bool socket_bind_listener(descriptor_t descriptor, sockaddr const* addres
  *  thread to that one CPU; a thread free to move sits nowhere in particular, so it names none. */
 inline void socket_prefer_pinned_cpu([[maybe_unused]] descriptor_t descriptor) noexcept {
 #if UCALL_OS_LINUX_
-    cpu_set_t allowed {};
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 || CPU_COUNT(&allowed) != 1) return;
+    if (fu::allowed_cores_count() != 1) return;
     int const cpu = sched_getcpu();
     if (cpu < 0) return;
     // Only a hint, which a kernel or sandbox without it refuses, leaving the hash to pick.

@@ -27,8 +27,7 @@
 
 #include <netinet/in.h>  // `IPPROTO_TCP`
 #include <netinet/tcp.h> // `TCP_NODELAY`
-#include <pthread.h>     // `pthread_setaffinity_np`
-#include <sched.h>       // `sched_getaffinity`, `CPU_SET`
+#include <pthread.h>     // `pthread_self`
 #include <sys/mman.h>    // `mmap`, `munmap`
 #include <sys/socket.h>  // `socket`, `connect`, `recv`, `MSG_TRUNC`
 #include <time.h>        // `clock_gettime`, `CLOCK_THREAD_CPUTIME_ID`
@@ -44,6 +43,8 @@
 #include <fmt/format.h> // `fmt::println`
 #include <liburing.h>   // `io_uring_prep_send_zc`, `io_uring_prep_send_zc_fixed`
 #include <netdb.h>      // `getaddrinfo`, `freeaddrinfo`
+
+#include <forkunion/topology.hpp> // `fu::capture_thread_cores`, `fu::pin_thread_to_cores`
 
 #include "ucall/utilities/sockets.hpp" // `largest_send_buffer_bytes`
 
@@ -128,16 +129,13 @@ inline addrinfo* resolve(char const* text, int resolution_flags) noexcept {
 }
 
 /** Pins the calling thread to the @p ordinal -th CPU the process may use, if there is one. */
-inline void pin_to_allowed_cpu(unsigned ordinal) noexcept {
-    cpu_set_t allowed;
-    CPU_ZERO(&allowed);
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return;
-    for (unsigned cpu = 0, seen = 0; cpu != CPU_SETSIZE; ++cpu) {
-        if (!CPU_ISSET(cpu, &allowed) || seen++ != ordinal) continue;
-        cpu_set_t chosen;
-        CPU_ZERO(&chosen);
-        CPU_SET(cpu, &chosen);
-        pthread_setaffinity_np(pthread_self(), sizeof(chosen), &chosen);
+inline void pin_to_allowed_cpu(std::size_t ordinal) noexcept {
+    fu::core_mask_t allowed;
+    if (fu::failed(fu::capture_thread_cores(allowed))) return;
+    for (std::size_t core = 0, seen = 0; core != allowed.capacity(); ++core) {
+        fu::core_id_t const id = static_cast<fu::core_id_t>(core);
+        if (!allowed.contains(id) || seen++ != ordinal) continue;
+        [[maybe_unused]] fu::status_t const pinned = fu::pin_thread_to_cores(pthread_self(), {&id, 1});
         return;
     }
 }

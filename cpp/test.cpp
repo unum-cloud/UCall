@@ -5,14 +5,16 @@
  *  @brief The C++ interface over a loopback server: a greeting round trip with a polling thread,
  *      and a file reply awaited through a fixed ring of posted polls on one thread.
  *
- *  The one argument names the directory holding this suite's build script, which the file reply
- *  serves and the suite reads back to compare. Against the stand-in, which serves no network, the
- *  suite registers routes and runs the cases without a round trip.
+ *  @c --source-directory, overriding @c UCALL_SOURCE_DIRECTORY, names the directory holding this
+ *  suite's build script, which the file reply serves and the suite reads back to compare. The
+ *  stand-in serves no network, so against it the suite registers routes and runs the cases without
+ *  any round trip at all.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
 #include <cstdio>  // `std::printf`, `std::snprintf`, `std::fprintf`, `std::fopen`, `std::fread`
-#include <cstdlib> // `std::abort`
+#include <cstdlib> // `std::abort`, `std::getenv`
+#include <cstring> // `std::strncmp`
 
 #include <array>       // `std::array`
 #include <chrono>      // `std::chrono::milliseconds`
@@ -23,6 +25,19 @@
 #include "ucall/ucall.hpp"
 
 namespace uc = unum::ucall;
+
+/** The text of a setting: its @p flag when given, else its environment @p variable , else null. */
+inline char const* setting_text(int argc, char** argv, char const* variable, std::string_view flag) noexcept {
+    for (int index = 1; index < argc; ++index) {
+        std::string_view const argument {argv[index]};
+        if (argument == flag)
+            return index + 1 < argc && std::strncmp(argv[index + 1], "--", 2) != 0 ? argv[index + 1] : "1";
+        if (argument.size() > flag.size() && argument.starts_with(flag) && argument[flag.size()] == '=')
+            return argv[index] + flag.size() + 1;
+    }
+    char const* text = std::getenv(variable);
+    return text && *text ? text : nullptr;
+}
 
 static void check(bool is_satisfied, char const* what) {
     if (is_satisfied) return;
@@ -437,7 +452,8 @@ int main(int argc, char** argv) {
     }
     test_greeting_round_trip();
     test_pre_shared_key_round_trip();
-    test_awaited_file_reply(argc > 1 ? argv[1] : "cpp");
+    char const* source_directory = setting_text(argc, argv, "UCALL_SOURCE_DIRECTORY", "--source-directory");
+    test_awaited_file_reply(source_directory ? source_directory : "cpp");
     test_local_batch();
     return 0;
 }
