@@ -622,7 +622,10 @@ struct serving {
     static void deposit_local(server_t& server, event_loop_t& event_loop, batch_endpoint_t& batch,
                               server_exchange_t* exchange) noexcept {
         auto& waiting = batch.local_rows[event_loop.index].count;
-        batch.local_slots[event_loop.index * batch.max_batch_size + waiting++] = exchange;
+        auto* const row = batch.local_slots.data() + event_loop.index * batch.max_batch_size;
+        row[waiting++] = exchange;
+        // A peer may have left since its request joined, before settling drops it
+        if (waiting == batch.max_batch_size) waiting = server_t::drop_abandoned(row, waiting);
         if (waiting == batch.max_batch_size)
             fire_local_batch(server, event_loop, batch, batch.statistics.filled_batches);
     }
@@ -657,9 +660,7 @@ struct serving {
             if (batch->local_rows.empty()) continue;
             auto& waiting = batch->local_rows[event_loop.index].count;
             auto* const row = batch->local_slots.data() + event_loop.index * batch->max_batch_size;
-            std::size_t kept = 0;
-            for (std::size_t index = 0; index != waiting; ++index)
-                if (!server_t::abandoned(*static_cast<server_exchange_t*>(row[index]))) row[kept++] = row[index];
+            std::size_t const kept = server_t::drop_abandoned(row, waiting);
             waiting = kept;
             if (!kept) continue;
             if (stage == server_stage_t::cutting_k) {

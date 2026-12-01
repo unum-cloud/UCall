@@ -969,6 +969,14 @@ struct server : ucall_server_handle_t {
         return true;
     }
 
+    /** Drops abandoned requests from @p handles, keeps the rest in order, returns their count. */
+    static std::size_t drop_abandoned(ucall_received_http_request_t* handles, std::size_t count) noexcept {
+        std::size_t kept = 0;
+        for (std::size_t index = 0; index != count; ++index)
+            if (!abandoned(*static_cast<server_exchange_t*>(handles[index]))) handles[kept++] = handles[index];
+        return kept;
+    }
+
     /** One round of one batch endpoint: moves its deposits to @c collected, invokes the batch
      *  if due, and sets @p expiry to when the waiting remainder falls due, or zero when nothing
      *  waits. Succeeds when the callback fired, or reports @c ucall_status_would_block_k. */
@@ -976,10 +984,8 @@ struct server : ucall_server_handle_t {
                                            std::uint64_t& expiry) noexcept {
         auto tail = atomic_ref<std::uint64_t> {endpoint.tail}.load(std::memory_order_acquire);
         ucall_status_t flushed = ucall_status_would_block_k;
-        std::size_t kept = 0;
-        for (auto handle : endpoint.collected)
-            if (!abandoned(*static_cast<server_exchange_t*>(handle))) endpoint.collected[kept++] = handle;
-        [[maybe_unused]] st::status_t const shrunk = endpoint.collected.resize(kept);
+        [[maybe_unused]] st::status_t const shrunk = endpoint.collected.resize(
+            drop_abandoned(endpoint.collected.data(), endpoint.collected.size()));
         auto head = endpoint.head;
         for (; head != tail; ++head) {
             std::size_t const index = head & (endpoint.slots.size() - 1);
