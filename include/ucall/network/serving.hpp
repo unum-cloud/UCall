@@ -1156,6 +1156,13 @@ struct serving {
             io_request_t* next = nullptr;
             if (connection.transport.stage == transport_stage_t::closing_k ||
                 connection.transport.stage == transport_stage_t::closing_socket_k) {
+                // Every closing pass starts here, and no request joins a closing connection, so the
+                // marking stops at the first exchange an earlier pass marked.
+                server_exchange_t* exchange = connection.oldest_exchange;
+                while (exchange && !(atomic_ref<std::uint32_t> {exchange->shared.state}.fetch_or(
+                                         peer_left_k, std::memory_order_release) &
+                                     peer_left_k))
+                    exchange = exchange->next_queued;
                 if (connection.file_reading == file_read_state_t::waiting_window_k)
                     leave_window_queue(event_loop, connection);
                 next = replies_t::drain_releases(event_loop, connection);

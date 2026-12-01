@@ -155,9 +155,11 @@ struct endpoint {
 };
 
 /** Set once a reply began and once it ended, so a claimed reply not yet replied is an open
- *  stream, and once the connection left. A listing is the loop's promise to look at the
- *  exchange once, and survives the exchange's recycling. */
-enum exchange_state_t : std::uint32_t { claimed_k = 1, replied_k = 2, detached_k = 4, listed_k = 8 };
+ *  stream, and once the connection left, so the kernel reads none of its memory any longer. A
+ *  listing is the loop's promise to look at the exchange once, and survives the exchange's
+ *  recycling. The peer left once its connection started closing, well before that connection
+ *  left, and from then on nothing waits for the reply. */
+enum exchange_state_t : std::uint32_t { claimed_k = 1, replied_k = 2, detached_k = 4, listed_k = 8, peer_left_k = 16 };
 
 /** What a streamed body's reader asked of the loop: nothing, to read on with no pull left behind,
  *  or to finish a pull whose view and outcome it published. */

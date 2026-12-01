@@ -353,6 +353,13 @@ struct replies {
         return ucall_status_deferred_k;
     }
 
+    /** Whether nothing waits on @p exchange, whose state bits read @p state, any longer: its peer
+     *  or its connection left, or the server cuts what is in flight. */
+    static bool peer_gone(server_exchange_t const& exchange, std::uint32_t state) noexcept {
+        return (state & (detached_k | peer_left_k)) ||
+               formatting_t::server_stage(exchange) == server_stage_t::cutting_k;
+    }
+
     /** Answers @p exchange with @p parts. Bytes alone are serialized whole and final on return;
      *  with any memory, file or path part the reply is queued, and the outcome reads deferred until
      *  the loop sent every part and the kernel let go of them. */
@@ -367,8 +374,7 @@ struct replies {
         if (state.fetch_test_and_set_bit(bit_of(claimed_k), std::memory_order_acq_rel))
             return ucall_status_already_exists_k;
         exchange.reply_status = static_cast<std::uint16_t>(status);
-        if ((state.load(std::memory_order_acquire) & detached_k) ||
-            formatting_t::server_stage(exchange) == server_stage_t::cutting_k) {
+        if (peer_gone(exchange, state.load(std::memory_order_acquire))) {
             state.set_bits(detached_k | replied_k, std::memory_order_release);
             abandon_reply(exchange);
             return ucall_status_connection_closed_k;
@@ -404,8 +410,7 @@ struct replies {
         exchange.framing = reply_framing_t::bodiless_k;
         exchange.reply_head = reply_head_t::pushed_k;
         // A peer that left takes no body, so the reply ends here, as a whole reply's would.
-        if ((state.load(std::memory_order_acquire) & detached_k) ||
-            formatting_t::server_stage(exchange) == server_stage_t::cutting_k) {
+        if (peer_gone(exchange, state.load(std::memory_order_acquire))) {
             state.set_bits(detached_k | replied_k, std::memory_order_release);
             abandon_reply(exchange);
             return ucall_status_connection_closed_k;
@@ -463,8 +468,7 @@ struct replies {
         if (ucall_status_t const checked = formatting_t::check_parts(exchange, parts, files, memory_parts);
             checked != ucall_status_success_k)
             return checked;
-        if ((state & detached_k) || formatting_t::server_stage(exchange) == server_stage_t::cutting_k)
-            return ucall_status_connection_closed_k;
+        if (peer_gone(exchange, state)) return ucall_status_connection_closed_k;
         std::uint64_t length = 0;
         for (ucall_reply_part_t const& part : parts) {
             std::uint64_t const size = part.kind == ucall_reply_part_bytes_k    ? part.data.bytes.length
@@ -510,8 +514,7 @@ struct replies {
         auto& end_segment = exchange.end_segment;
         end_segment.bytes.clear();
         ucall_status_t result = ucall_status_success_k;
-        if ((current & detached_k) || formatting_t::server_stage(exchange) == server_stage_t::cutting_k)
-            result = ucall_status_connection_closed_k;
+        if (peer_gone(exchange, current)) result = ucall_status_connection_closed_k;
         else if (exchange.framing == reply_framing_t::length_k && exchange.streamed != exchange.declared)
             result = ucall_status_malformed_k;
         else if (exchange.framing == reply_framing_t::chunked_k)
@@ -778,7 +781,8 @@ struct replies {
             exchange->connection = nullptr;
             if (exchange->body_stage == body_stage_t::streaming_k) {
                 exchange->body_stage = body_stage_t::ended_k;
-                exchange->body_status = ucall_status_connection_closed_k;
+                atomic_ref<ucall_status_t> {exchange->body_status}.store(ucall_status_connection_closed_k,
+                                                                         std::memory_order_relaxed);
             }
             serving_t::finish_pull(*exchange, ucall_status_connection_closed_k);
             if (exchange->stage == exchange_stage_t::ended_k)

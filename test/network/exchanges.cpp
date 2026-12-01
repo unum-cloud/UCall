@@ -1542,19 +1542,59 @@ static void test_streamed_reply_would_block(sweep_cell_t const& cell) {
 }
 
 /** A peer leaving mid-stream turns later chunks and the end into
- *  @c ucall_status_connection_closed_k, and the server goes on answering others. */
+ *  @c ucall_status_connection_closed_k, and the server goes on answering others. A reply begun
+ *  once the loop saw a peer reset is refused, though its close has not completed yet. */
 static void test_streamed_reply_detach(sweep_cell_t const& cell) {
+    std::string_view const request = "GET /gate HTTP/1.1\r\nHost: a\r\n\r\n";
+    ucall_outcome_t outcome {};
+    {
+        // A second request slot keeps a receive armed behind the held one, so the reset is seen.
+        fixture_t closing {cell, {.pipelined_requests = 2}};
+        if (!expect_true(closing.status == ucall_status_success_k, "setup: {}", ucall_status_name(closing.status)))
+            return;
+        raw_client_t leaving;
+        if (!expect_true(leaving.connect(closing.address))) return;
+        expect_true(::send(leaving.descriptor, request.data(), request.size(), 0) ==
+                    static_cast<ssize_t>(request.size()));
+        if (!await_held(closing, 1)) return;
+        auto* left = closing.take_held();
+        auto busy_polls = [&] {
+            ucall_event_loop_statistics_t counters {};
+            ucall_server_event_loop_statistics_t query {closing.server, &outcome, 0, &counters};
+            ucall_server_event_loop_statistics(&query);
+            return counters.polls - counters.empty_polls;
+        };
+        auto poll_round = [&] {
+            ucall_outcome_t polled {};
+            ucall_server_take_call_t serving {closing.server, &polled, 0, 0};
+            ucall_server_take_call(&serving);
+        };
+        // Rounds run until one completes nothing, so the next to complete anything takes the reset.
+        steady_clock::time_point const settled = steady_clock::now() + wait_limit_k;
+        std::uint64_t quiet = 0;
+        do {
+            quiet = busy_polls();
+            poll_round();
+        } while (busy_polls() != quiet && steady_clock::now() < settled);
+        linger const abrupt {1, 0};
+        expect_true(::setsockopt(leaving.descriptor, SOL_SOCKET, SO_LINGER, &abrupt, sizeof(abrupt)) == 0);
+        leaving.close();
+        // The round taking the reset submits the close, which only a later round completes.
+        while (busy_polls() == quiet && steady_clock::now() < settled) poll_round();
+        ucall_server_reply_begin_t refused {closing.server, &outcome, &left, 0, nullptr, 0};
+        ucall_server_reply_begin(&refused);
+        expect_true(outcome.status == ucall_status_connection_closed_k, "a reply to a closing peer: {}",
+                    ucall_status_name(outcome.status));
+    }
     fixture_t fixture {cell, {.connections = 2}};
     if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
     fixture.serve_in_background();
     raw_client_t client;
     if (!expect_true(client.connect(fixture.address))) return;
-    std::string_view const request = "GET /gate HTTP/1.1\r\nHost: a\r\n\r\n";
     expect_true(::send(client.descriptor, request.data(), request.size(), 0) == static_cast<ssize_t>(request.size()));
     await_held_in_background(fixture, 1);
     auto* held = fixture.take_held();
     if (!expect_true(held)) return;
-    ucall_outcome_t outcome {};
     ucall_server_reply_begin_t begin {fixture.server, &outcome, &held, 0, nullptr, 0};
     ucall_server_reply_begin(&begin);
     expect_true(outcome.status == ucall_status_success_k, "begin: {}", ucall_status_name(outcome.status));

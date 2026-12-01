@@ -963,7 +963,8 @@ struct server : ucall_server_handle_t {
     /** Whether the peer of @p exchange left before its batch fired; such a request ends here, so
      *  batches spend no work on requests nobody waits for. */
     static bool abandoned(server_exchange_t& exchange) noexcept {
-        if (!(atomic_ref<std::uint32_t> {exchange.shared.state}.load(std::memory_order_acquire) & detached_k))
+        if (!(atomic_ref<std::uint32_t> {exchange.shared.state}.load(std::memory_order_acquire) &
+              (detached_k | peer_left_k)))
             return false;
         abandon(exchange);
         return true;
@@ -1503,11 +1504,16 @@ struct server : ucall_server_handle_t {
             return;
         }
         // A peer that left sends no more, and its loop may have retired, so nothing would end a
-        // wait: the pull reports how the body ended, which the loop wrote before it let go.
-        if (atomic_ref<std::uint32_t> {exchange.shared.state}.load(std::memory_order_acquire) & detached_k)
-            return publish<atomic_ref>(arguments->outcome, exchange.body_status != ucall_status_success_k
-                                                               ? exchange.body_status
-                                                               : ucall_status_connection_closed_k);
+        // wait: the pull reports how the body ended, which the loop wrote before the peer left.
+        std::uint32_t const state = atomic_ref<std::uint32_t> {exchange.shared.state}.load(std::memory_order_acquire);
+        if (replies_t::peer_gone(exchange, state)) {
+            ucall_status_t const ended = state & (detached_k | peer_left_k)
+                                             ? atomic_ref<ucall_status_t> {exchange.body_status}.load(
+                                                   std::memory_order_relaxed)
+                                             : ucall_status_success_k;
+            return publish<atomic_ref>(arguments->outcome,
+                                       ended != ucall_status_success_k ? ended : ucall_status_connection_closed_k);
+        }
         exchange.pulled_view = arguments->data;
         exchange.pull_outcome = arguments->outcome;
         publish<atomic_ref>(arguments->outcome, ucall_status_deferred_k);
