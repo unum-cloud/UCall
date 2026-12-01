@@ -11,6 +11,9 @@
  *  so no fault unwinds through the library.
  */
 #pragma once
+#if defined(UCALL_HEADER_ONLY) && UCALL_HEADER_ONLY
+#error "The UCall C++ SDK links the library; link ucall::cpp, not ucall::header"
+#endif
 
 #if !(__cplusplus >= 202302L || (defined(_MSVC_LANG) && _MSVC_LANG > 202002L))
 #error "UCall requires C++23 or later"

@@ -3,3 +3,26 @@
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
 include("${CMAKE_CURRENT_LIST_DIR}/ucallTargets.cmake")
+
+if (@UCALL_INSTALL_HEADER@ AND "header" IN_LIST ucall_FIND_COMPONENTS)
+    find_dependency(stringzilla CONFIG COMPONENTS header)
+    find_dependency(forkunion CONFIG COMPONENTS header)
+    find_dependency(smashtable CONFIG)
+    include("${CMAKE_CURRENT_LIST_DIR}/ucallHeaderTargets.cmake")
+endif ()
+
+# The export defines `ucall::abi`, with the libraries `ucall::static`, `ucall::shared` and `ucall::cpp`, and on request
+# `ucall::header`, so `COMPONENTS header` fails at configure time where it was not installed.
+foreach (ucall_flavor_ abi cpp header static shared)
+    if (TARGET ucall::${ucall_flavor_})
+        set(ucall_${ucall_flavor_}_FOUND TRUE)
+    else ()
+        set(ucall_${ucall_flavor_}_FOUND FALSE)
+        if (ucall_FIND_REQUIRED_${ucall_flavor_})
+            set(ucall_NOT_FOUND_MESSAGE "The ${ucall_flavor_} component is missing from this UCall install.")
+        endif ()
+    endif ()
+endforeach ()
+unset(ucall_flavor_)
+
+check_required_components(ucall)

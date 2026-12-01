@@ -5,9 +5,7 @@
 # - `ucall_install_sdk_targets_`: the targets of the `sdk` component, exported as `ucallTargets`;
 # - `ucall_install_programs_`: the executables the `sdk` component ships beside its libraries, outside the export set.
 #
-# One export set holds `ucall::abi`, `ucall::cpp` and both libraries, because `ucall::cpp` links `ucall::abi` and
-# `ucall::static`. An empty list installs nothing, and a component no list covers installs from the root after this
-# file.
+# The header export is separate so loading the SDK does not require the siblings.
 
 if (UCALL_INSTALL)
     include(GNUInstallDirs)
@@ -57,11 +55,31 @@ if (UCALL_INSTALL)
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
         COMPONENT sdk
     )
-    if (IS_DIRECTORY "${PROJECT_SOURCE_DIR}/cpp/ucall")
+    if (ucall_cpp IN_LIST ucall_install_sdk_targets_)
         install(
             DIRECTORY "${PROJECT_SOURCE_DIR}/cpp/ucall"
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
             COMPONENT sdk
+        )
+    endif ()
+    if (UCALL_INSTALL_HEADER)
+        install(
+            TARGETS ucall_engine_ ucall_header
+            EXPORT ucallHeaderTargets
+            COMPONENT sdk
+        )
+        install(
+            EXPORT ucallHeaderTargets
+            NAMESPACE ucall::
+            DESTINATION ${ucall_config_install_dir_}
+            COMPONENT sdk
+        )
+        install(
+            DIRECTORY "${PROJECT_SOURCE_DIR}/include/ucall"
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+            COMPONENT sdk
+            FILES_MATCHING
+            PATTERN "*.hpp"
         )
     endif ()
     install(

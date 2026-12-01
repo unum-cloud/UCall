@@ -49,6 +49,7 @@ option(UCALL_BUILD_FUZZ "Build libFuzzer harnesses for the parsers; needs Clang"
 option(UCALL_BUILD_LIBRARIES "Compile ucall_static and ucall_shared in the default build and install them" OFF)
 option(UCALL_BUILD_STUB "Compile a stand-in for the C interface that serves no network" OFF)
 option(UCALL_INSTALL "Install the C headers, libraries and CMake package" ${PROJECT_IS_TOP_LEVEL})
+option(UCALL_INSTALL_HEADER "Install include/ucall/ and export ucall::header, with the siblings it includes" OFF)
 option(UCALL_WERROR "Treat compiler warnings as errors" OFF)
 set(UCALL_BUILD_SANITIZERS
     "off"
@@ -146,19 +147,28 @@ target_include_directories(
                         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
-# The header-only engine in `include/`, over the C types of `ucall::abi` and the siblings' headers. Only the build tree
-# has it, as no install ships the siblings it includes.
+add_library(ucall_engine_ INTERFACE)
+set_target_properties(ucall_engine_ PROPERTIES EXPORT_NAME engine_)
+target_include_directories(ucall_engine_ INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
+target_compile_features(ucall_engine_ INTERFACE cxx_std_23)
+target_link_libraries(
+    ucall_engine_ INTERFACE ucall_abi forkunion::header $<BUILD_INTERFACE:forkunion::cpu_capabilities_compiled>
+                            smashtable::header stringzilla::header
+)
 add_library(ucall_header INTERFACE)
 add_library(ucall::header ALIAS ucall_header)
-target_include_directories(ucall_header INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
-target_compile_features(ucall_header INTERFACE cxx_std_23)
-target_link_libraries(
-    ucall_header INTERFACE ucall_abi forkunion::header forkunion::cpu_capabilities_compiled smashtable::header
-                           stringzilla::header
-)
+set_target_properties(ucall_header PROPERTIES EXPORT_NAME header)
+target_link_libraries(ucall_header INTERFACE ucall_engine_)
+target_compile_definitions(ucall_header INTERFACE UCALL_HEADER_ONLY=1 ${ucall_facility_definitions_})
+if (WIN32)
+    set(ucall_windows_libraries_ bcrypt ws2_32 mswsock ntdll iphlpapi)
+    target_link_libraries(ucall_header INTERFACE ${ucall_windows_libraries_})
+endif ()
+if (UCALL_WITH_LINUX_URING)
+    target_link_libraries(ucall_header INTERFACE uring::uring)
+    target_compile_definitions(ucall_header INTERFACE UCALL_WITH_LINUX_URING=1)
+endif ()
 
-# Neither library passes `ucall::header` on: the tests, tools and benchmarks that include the engine link it themselves,
-# and the SDK's consumers, the examples among them, never see it. An installed archive names only what it links.
 function (ucall_setup_library target_ scope_)
     target_include_directories(${target_} PRIVATE "${PROJECT_SOURCE_DIR}/src")
     target_compile_features(${target_} ${scope_} cxx_std_23)
@@ -170,7 +180,7 @@ function (ucall_setup_library target_ scope_)
         PRIVATE Threads::Threads $<BUILD_INTERFACE:ucall_sanitizers> $<BUILD_INTERFACE:ucall_warnings>
                 $<BUILD_INTERFACE:stringzilla::cpu_capabilities_compiled>
     )
-    target_link_libraries(${target_} PRIVATE $<BUILD_INTERFACE:ucall_header>)
+    target_link_libraries(${target_} PRIVATE $<BUILD_INTERFACE:ucall_engine_>)
     # The C ABI is all a binary linking either flavor may export; UCALL_EXPORT marks it.
     set_target_properties(
         ${target_}
@@ -182,7 +192,7 @@ function (ucall_setup_library target_ scope_)
         target_compile_options(${target_} ${scope_} $<$<COMPILE_LANGUAGE:CXX>:-fno-strict-aliasing>)
     endif ()
     if (WIN32)
-        target_link_libraries(${target_} PRIVATE bcrypt ws2_32 mswsock ntdll iphlpapi)
+        target_link_libraries(${target_} PRIVATE ${ucall_windows_libraries_})
     endif ()
     if (UCALL_WITH_LINUX_URING)
         target_link_libraries(${target_} ${scope_} uring::uring)
@@ -365,8 +375,8 @@ foreach (kit_ serial haswell neon powervsx rvv)
         target_sources(${library_} PRIVATE src/crypto_mlkem768_${kit_}.cpp $<TARGET_OBJECTS:ucall_mlkem768_${kit_}>)
     endforeach ()
     set_source_files_properties(
-        src/crypto_mlkem768_${kit_}.cpp PROPERTIES COMPILE_DEFINITIONS "${definitions_}" INCLUDE_DIRECTORIES
-                                                   ${mlkem_native_SOURCE_DIR}/mlkem
+        src/crypto_mlkem768_${kit_}.cpp PROPERTIES COMPILE_DEFINITIONS "${definitions_}"
+                                                   INCLUDE_DIRECTORIES ${mlkem_native_SOURCE_DIR}/mlkem
     )
 endforeach ()
 
@@ -427,14 +437,13 @@ add_subdirectory(cpp)
 # `find_package(ucall)` names the C headers `ucall::abi`, the C++ SDK carrying them and the archive `ucall::cpp`, and
 # the libraries `ucall::static` and `ucall::shared`, all in the `sdk` component with the `ucall` command-line client.
 # The archive's consumers link the liburing it was built with, installed beside it as `ucall::uring`. The SDK links the
-# archive, so it installs only beside the libraries.
-if (TARGET uring)
+# archive, so it installs only beside the libraries. `ucall::header` installs only on request, with the siblings.
+if (TARGET uring AND (UCALL_BUILD_LIBRARIES OR UCALL_INSTALL_HEADER))
     set(ucall_installed_uring_ uring)
 endif ()
 if (UCALL_BUILD_LIBRARIES)
-    set(ucall_install_sdk_targets_ ucall_abi ucall_cpp ucall_static ucall_shared ${ucall_installed_uring_})
+    set(ucall_installed_libraries_ ucall_cpp ucall_static ucall_shared)
     set(ucall_install_programs_ ucall_cli)
-else ()
-    set(ucall_install_sdk_targets_ ucall_abi)
 endif ()
+set(ucall_install_sdk_targets_ ucall_abi ${ucall_installed_libraries_} ${ucall_installed_uring_})
 include(cmake/ucall_install.cmake)

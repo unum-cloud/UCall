@@ -8,6 +8,9 @@
  *  does, on the calling thread. One owner at a time submits, polls and destroys it.
  */
 #pragma once
+#if defined(UCALL_HEADER_ONLY) && UCALL_HEADER_ONLY
+#error "The UCall C++ SDK links the library; link ucall::cpp, not ucall::header"
+#endif
 
 #include <cstddef> // `std::size_t`, `std::byte`
 

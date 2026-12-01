@@ -11,6 +11,9 @@
  *  freed, or a callable kept the same way, so no route keeps a record of its own.
  */
 #pragma once
+#if defined(UCALL_HEADER_ONLY) && UCALL_HEADER_ONLY
+#error "The UCall C++ SDK links the library; link ucall::cpp, not ucall::header"
+#endif
 
 #include <cstddef> // `std::size_t`
 #include <cstdint> // `std::intptr_t`

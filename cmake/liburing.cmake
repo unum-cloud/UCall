@@ -42,3 +42,19 @@ target_include_directories(uring SYSTEM PUBLIC $<BUILD_INTERFACE:${liburing_SOUR
 target_compile_definitions(uring PRIVATE _GNU_SOURCE _LARGEFILE_SOURCE _FILE_OFFSET_BITS=64 LIBURING_INTERNAL)
 target_compile_options(uring PRIVATE -include "${liburing_SOURCE_DIR}/config-host.h")
 set_target_properties(uring PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+if (UCALL_INSTALL AND UCALL_INSTALL_HEADER)
+    set_target_properties(uring PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    target_include_directories(uring SYSTEM INTERFACE $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/ucall/uring>)
+    install(
+        DIRECTORY "${liburing_SOURCE_DIR}/src/include/"
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ucall/uring
+        COMPONENT sdk
+        FILES_MATCHING
+        PATTERN "*.h"
+    )
+    install(
+        FILES "${liburing_SOURCE_DIR}/LICENSE" "${liburing_SOURCE_DIR}/COPYING" "${liburing_SOURCE_DIR}/COPYING.GPL"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/liburing
+        COMPONENT sdk
+    )
+endif ()
