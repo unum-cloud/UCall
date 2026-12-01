@@ -17,6 +17,7 @@ ucall_mojo = { git = "https://github.com/unum-cloud/UCall", subdirectory = "mojo
 ```
 
 From a checkout, `pixi run test` builds the library through the tree's own CMake and runs `mojo/test.mojo` against it.
+Either way, that build takes CMake 4.3 and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, or Xcode 26.
 
 ## Quickstart
 
@@ -164,6 +165,8 @@ It reads `DEFERRED` from `status` until the reply is final, and dropping an unfi
 
 ## Batches
 
+Answer requests in batches, as a model serving many queries at once would, here replying with each body's length:
+
 ```mojo
 def score(batch: Batch):
     for index in range(len(batch)):
@@ -187,6 +190,8 @@ Requests from every event loop share one queue per pooled endpoint, drained by w
 `server.local_batch["/score", score](Verb.POST, batching)` takes the same handler and `Batching`, but each event loop fires its own batches inside `take_call` or `take_calls`, so no thread drains them; its `LocalBatchEndpoint` offers only `statistics()`.
 
 ## Calling
+
+Call a server with one blocking request, or submit eight and collect their answers as they complete:
 
 ```mojo
 def main() raises:
@@ -214,6 +219,8 @@ A client owns every input until its call completes, in slots sized once by the r
 `Client(server, options, event_loop=0)` binds the client to a server's event loop instead, so that loop's `take_call` drives both, as the Quickstart does.
 
 ### Streamed Response Bodies
+
+Download a body larger than the client buffers by pulling it chunk by chunk as it lands:
 
 ```mojo
 def download(mut client: Client) raises:

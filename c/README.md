@@ -3,12 +3,13 @@
 Include `ucall/ucall.h` for the whole interface, or include `types.h`, `client.h`, and `server.h` separately beneath `ucall/`.
 Every operation that can fail takes its named argument struct and writes a `ucall_outcome_t`.
 Getters that cannot fail and handle release functions take their arguments directly.
-The [Python](../python/README.md) and [Rust](../rust/README.md) bindings wrap this ABI and keep its polling model: the application starts every thread.
+The [C++](../cpp/README.md), [Python](../python/README.md), [Rust](../rust/README.md), [Go](../golang/README.md) and [Mojo](../mojo/README.md) bindings wrap this ABI and keep its polling model: the application starts every thread.
 
 ## Installation
 
 Link `ucall::static` or `ucall::shared`, each a single library containing every enabled backend.
 An installed tree or the SDK archive finds them through `find_package(ucall)`, and the shared library through `pkg-config --libs ucall` too.
+Building them takes CMake 4.3 and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026.
 
 ```sh
 cmake -B build -D UCALL_BUILD_TEST=ON -D UCALL_BUILD_EXAMPLES=ON && cmake --build build

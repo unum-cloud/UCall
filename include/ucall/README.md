@@ -1,16 +1,44 @@
 # UCall Templates
 
-`include/ucall/` holds the header-only templates UCall's servers and clients are built from, for advanced users who compose their own queues, kits or networks.
-The public interface stays in `c/ucall/*.h`, and `src/` keeps the C entry points and the per-CPU instantiations.
-Every subfolder `ucall/<dir>/` opens `unum::ucall::<dir>`, and every header is spelled `"ucall/<dir>/..."` in the tree and once installed.
-
-## Stability
-
-These headers make no stability promise.
-Their names, layouts and signatures change with the queues that instantiate them, in any release, and only the C ABI of `c/ucall/*.h` is versioned.
+`include/ucall/` holds the header-only templates UCall's servers and clients are built from: HTTP framing and routing, the stub DNS resolver, the Noise tunnel and its kits, the I/O queues of every operating system, and the event loops over them.
+They serve advanced users who compose their own queues, kits or networks rather than calling the library.
+These headers carry no stability promise: their names, layouts and signatures change with the queues that instantiate them, in any release, while the C ABI of `c/ucall/*.h` and the C++ SDK of `cpp/ucall/*.hpp` are versioned.
 Pin a commit, not a version, when building on them.
+`src/` keeps the C entry points and the per-CPU instantiations, and every subfolder `ucall/<dir>/` opens `unum::ucall::<dir>`, its headers spelled `"ucall/<dir>/..."`.
 
-## Folders
+## Getting Them
+
+CMake names the headers `ucall::header`, which links `ucall::abi` and the header targets of ForkUnion, SmashTable and StringZilla.
+It lives in the build tree alone, since no install ships the siblings it includes, so a program using the templates vendors UCall through `FetchContent`:
+
+```cmake
+FetchContent_Declare(ucall GIT_REPOSITORY https://github.com/unum-cloud/UCall.git GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(ucall)
+target_link_libraries(your_target PRIVATE ucall::header)
+```
+
+## Routing Requests
+
+`route_trie_t` matches a path against URI templates, literals before parameters before a trailing wildcard, and answers the endpoint registered for the verb:
+
+```cpp
+#include "ucall/http/routes.hpp" // `route_trie_t`
+
+namespace uc = unum::ucall;
+
+static int greet = 0; // any address names an endpoint
+
+int main() {
+    uc::http::route_trie_t routes {uc::st::default_allocator<uc::http::byte_t> {}};
+    if (routes.init() != ucall_status_success_k) return 1;
+    // The trie keeps the views it was handed, so a template outlives the trie, as this literal does.
+    if (routes.insert("/hello/{name}", ucall_verb_get_k, &greet) != ucall_status_success_k) return 1;
+    // A query and a fragment never take part in matching.
+    return routes.match("/hello/world?lang=en", ucall_verb_get_k) == &greet ? 0 : 1;
+}
+```
+
+## Folder Map
 
 - `utilities/`, in `unum::ucall::utilities`:
   - `types.hpp`: `publish` for outcomes, byte and text views, descriptors and polling threads, `allocated_ptr`, `highest_kit`, `cpu_ceiling_t`, and the `fu`, `st` and `uc` aliases.
@@ -40,6 +68,7 @@ Pin a commit, not a version, when building on them.
   - `crypto.hpp`: the SHA-256 and AES-256-GCM kits and their ladders, and `secure_tunnel_crypto`, the Noise primitives and pattern state over them.
   - `secure_tunnel.hpp`: `secure_tunnel`, one connection's record layer, plaintext or a Noise handshake and its authenticated records.
   - `curve25519.hpp`: Curve25519 scalar multiplication for the Noise key exchange.
+  - `mlkem768.hpp`: FIPS 203 ML-KEM-768 key generation, encapsulation and decapsulation for the hybrid handshakes, one set per serial, Haswell, NEON, Power VSX and RVV kit, each over mlkem-native compiled unmodified.
 - `network/`, in `unum::ucall::network`, where every template takes the `network_variant` descriptor:
   - `types.hpp`: the server, client, request and batch handles the C faces cast to, with each handle's operation table, the connection, exchange, reply and file window enums, the linger and unsent limits, `reply_segment`, `file_segment`, `file_window_t`, and the event loop and interface statistics.
   - `transports.hpp`: `transport`, the record a server's and a client's connection share: one socket's receive and transmit state through handshakes, records, receives and sends.

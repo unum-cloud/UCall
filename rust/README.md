@@ -2,6 +2,8 @@
 
 ## Installation
 
+Add the crate to your manifest; it carries the library's sources rather than a prebuilt binary:
+
 ```sh
 cargo add ucall
 ```
@@ -123,17 +125,23 @@ A reply to a closed connection still consumes the request and reports `Status::C
 
 Handlers run on the polling thread, so a reply or a pull that finishes later runs on a worker: `Request::detach` hands the request over as a `DetachedRequest`, which reads and replies like a `Request` and alone has the four verbs below.
 
-| Verb                                        | Returns                                              | Final when                         |
-| :------------------------------------------ | :--------------------------------------------------- | :--------------------------------- |
-| `reply_parts(status, headers, parts, into)` | `Ok(())` once queued, the reply in the `Deferred`    | every part is sent                 |
-| `reply_stream(status, headers)`             | a `ReplyStream` with `append(parts)` and `end(into)` | `end` fills the `Deferred`         |
-| `body_chunk()`                              | the bytes decoded since the last pull                | an empty chunk once the body ended |
-| `next_body_chunk()`                         | a `BodyChunk` future of the same bytes               | an empty chunk once the body ended |
+| Verb                                        | Returns                       | Final when                         |
+| :------------------------------------------ | :---------------------------- | :--------------------------------- |
+| `reply_parts(status, headers, parts, into)` | `Ok(())` once queued¹         | every part is sent                 |
+| `reply_stream(status, headers)`             | a `ReplyStream`²              | `end` fills the `Deferred`         |
+| `body_chunk()`                              | the bytes since the last pull | an empty chunk once the body ended |
+| `next_body_chunk()`                         | a `BodyChunk` future³         | an empty chunk once the body ended |
+
+> ¹ The reply lands in the `Deferred`.
+> ² With `append(parts)` and `end(into)`.
+> ³ Of the same bytes.
 
 A reply that may finish after it returns takes `into`, a `Deferred` slot the caller pins, so the library writes its outcome in the caller's memory and nothing is allocated.
 A slot is reused for the next reply, waiting first only while its previous one still sends.
 
 ### Serving a File
+
+Reply with a file beneath a served directory from a worker thread, while the event loop opens and sends it:
 
 ```rust
 use std::sync::mpsc;
@@ -166,6 +174,8 @@ A missing, unreadable or too short file replaces the reply with 404, 416 or 500 
 
 ### Streaming a Reply
 
+Send a reply of unknown length row by row, as a chunked stream:
+
 ```rust
 fn send_rows(detached: DetachedRequest, rows: &[String]) -> Result<()> {
     let mut stream = detached.reply_stream(HTTPStatus::OK, &["content-type: text/csv".into()])?;
@@ -179,6 +189,8 @@ fn send_rows(detached: DetachedRequest, rows: &[String]) -> Result<()> {
 The stream is chunked unless a Content-Length header declares the length, `append` refuses with `Status::WouldBlock`, queueing nothing, while the peer lags behind, and dropping an unended stream ends it.
 
 ### Streaming an Upload
+
+Take a large upload chunk by chunk as it arrives, rather than buffered whole, here only counting its bytes:
 
 ```rust
 fn store(mut detached: DetachedRequest) -> Result<()> {
@@ -300,6 +312,8 @@ Dropping the client cancels the calls still in flight and discards completions n
 
 ### Streamed Response Bodies
 
+Download a body larger than the client buffers by pulling it chunk by chunk as it lands:
+
 ```rust
 let mut call = ClientCall::get("http://127.0.0.1:8545/dataset.bin");
 call.options.body_delivery = BodyDelivery::Streamed;
@@ -400,7 +414,7 @@ Every thread that polls, replies or reads must run on a CPU supporting the CPU c
 The crate is a thin layer over UCall's native library, and every rule below follows from that.
 
 - __Verbs share one name across languages.__
-  `take_call`, `take_calls`, `take_batch`, `take_batches`, `submit` and `take_completed` name the same calls in Python and Rust.
+  `take_call`, `take_calls`, `take_batch`, `take_batches`, `submit` and `take_completed` name the same calls in C++, Python and Rust, and their capitalized forms, such as `TakeCall`, in Go.
 - __Blocking stays simple, deferring stays symmetric.__
   A reply that is final on return looks as it did before files and streams existed, a deferred one fills a `Deferred` the caller pins, which `wait`s, `.await`s or waits as it drops, and nothing costs more until a `DetachedRequest` is used.
 - __Ownership is a type, not a flag.__

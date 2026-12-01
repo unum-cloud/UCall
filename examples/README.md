@@ -4,12 +4,12 @@ The native examples use the C++ interface of [`cpp/`](../cpp/README.md) over `to
 They bind loopback unless `--host` names another address, and accept `--backend`, `--cpu-class-ceiling`, `--threads`, `--port`, and the pipelining, Noise, batch-budget, and `--stats` flags the [benchmark guide](../bench/README.md) lists.
 The backend defaults to automatic, the CPU class ceiling to serial, and the application polling thread count to one; the port defaults to 8545.
 
-| Example                            | Individual endpoints                                | Batched endpoint                        |
-| :--------------------------------- | :-------------------------------------------------- | :-------------------------------------- |
-| [Echo](echo/README.md)             | `POST /echo`, `POST /echo/reordered`                | `POST /echo/batch`                      |
+| Example           | Individual endpoints                                | Batched endpoint                        |
+| :---------------- | :-------------------------------------------------- | :-------------------------------------- |
+| [Echo](echo/README.md)            | `POST /echo`, `POST /echo/reordered`                | `POST /echo/batch`                      |
 | [Key-value store](redis/README.md) | `GET`, `PUT`, `DELETE /kv/{key}`                    | The same methods at `/batch/kv/{key}`   |
-| [Ledger](ledger/README.md)         | `GET /accounts/{id}`, `POST /transfers/{from}/{to}` | `POST /batch/transfers/{from}/{to}`     |
-| [Inference](inference/README.md)   | `POST /infer`                                       | `POST /infer/batch`, `POST /slow/batch` |
+| [Ledger](ledger/README.md)          | `GET /accounts/{id}`, `POST /transfers/{from}/{to}` | `POST /batch/transfers/{from}/{to}`     |
+| [Inference](inference/README.md)       | `POST /infer`                                       | `POST /infer/batch`, `POST /slow/batch` |
 
 Every example also answers `GET /health` with `ready`.
 Each one is a single `server.cpp` over the flag parsing, polling loops and shutdown of `tools/server.hpp`, which the native benchmark server shares, registering its service's member functions as handlers that take `uc::request_t` and reply through `std::move(request).reply(...)`.

@@ -1394,11 +1394,13 @@ struct secure_tunnel_crypto {
 
     /**
      *  @brief Writes the pattern message at @c message_index, prefix included, into @p outbound.
+     *  @param[in,out] noise The handshake state the message advances.
      *  @param[out] outbound The caller's buffer, at least @c message_bound of the pattern wide.
      *  @param[out] written Bytes the message occupies in @p outbound, prefix included.
      *  @param[in] peer_kem_public The initiator's KEM key, read from its message in this same call.
      *  @param[in] payload Sealed behind the tokens; the tunnel sends none, outside vectors do.
      *  @param[in,out] entropy Where ephemerals, KEM seeds and coins come from; tests script it.
+     *  @param[in] fixed_base The owner's base-point table, or null to derive keys without it.
      *  @return Why it failed. Never a single code for every cause - an exhausted entropy pool, a
      *      peer forcing a known shared secret, and an outbound buffer this build sized wrongly are
      *      three different problems calling for three different responses.
@@ -1525,6 +1527,7 @@ struct secure_tunnel_crypto {
      *  @brief Reads the pattern message at @c message_index, discarding whatever payload it had.
      *  @param[in,out] noise The handshake state the message advances.
      *  @param[in] body The message without its length prefix.
+     *  @param[out] peer_kem_public Receives the initiator's KEM key for the reply in this call.
      *  @return Why it failed. A message too short to hold the field a token demands is
      *      @c malformed_k; a tag that did not verify is @c authentication_failed_k. Collapsing the
      *      two would make a truncating middlebox and an active attacker indistinguishable in the

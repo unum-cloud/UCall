@@ -133,6 +133,8 @@ taskset -c 0,2,4 build_release/ucall_bench_server --threads 1 --connections 4096
     --stats json
 ```
 
+From a second shell, drive the echo endpoint from four other cores with 1 KiB and 64 KiB bodies, once in plaintext and once through Noise:
+
 ```sh
 for bytes in 1024 65536; do
     taskset -c 8,10,12,14 build_release/ucall_bench_http --url http://127.0.0.1:8545/echo \
@@ -162,6 +164,7 @@ Add `--server-key` with the printed public key against the IK server, and `--clo
 | Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | Noise IK  | Kept alive  |     12,626 |  20,972 |  23,069 |                   79.6 | 2026-10-25 |
 | Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | Noise IK  | Closed      |      2,544 | 100,663 | 130,023 |                  393.3 | 2026-10-25 |
 
+These rows measure the classical X25519 suite and predate the hybrid ML-KEM-768 default.
 On kept-alive connections Noise costs 21% of the 1 KiB throughput and about half of the 64 KiB throughput.
 A handshake per request costs about 235 µs of server CPU for XX and 280 µs for IK, which dominates every closed row: the X25519 exchanges of a handshake ran the portable constant-time code of `curve25519.hpp`, before its Haswell and NEON kits.
 
@@ -191,6 +194,8 @@ http {
     }
 }
 ```
+
+Then generate that certificate and drive all three paths, straight to UCall, through nginx in plaintext and through nginx over TLS, with 1 KiB bodies:
 
 ```sh
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out cert.pem \

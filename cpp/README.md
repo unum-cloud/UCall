@@ -2,6 +2,8 @@
 
 ## Installation
 
+Build the static library from a checkout; the C++ headers sit over it and need nothing else:
+
 ```sh
 cmake -B build_release -D CMAKE_BUILD_TYPE=Release
 cmake --build build_release --target ucall_static
@@ -167,6 +169,8 @@ A scheduler is any type with `post(void (*poll)(void*) noexcept, void* state)`, 
 
 ### Serving a File
 
+Reply with a file beneath a served directory, which the event loop opens and sends, while a coroutine awaits the send:
+
 ```cpp
 task_t send_video(uc::request_t request, loop_t& loop) {
     auto [name, name_status] = request.path_parameter("name");
@@ -195,6 +199,8 @@ A missing, unreadable or too short file replaces the reply with 404, 416 or 500 
 
 ### Streaming a Reply
 
+Send a reply of unknown length row by row, as a chunked stream:
+
 ```cpp
 uc::status_t send_rows(uc::request_t request, std::span<std::string_view const> rows) noexcept {
     ucall_bytes_view_t const headers[] {uc::bytes_view("content-type: text/csv")};
@@ -211,6 +217,8 @@ uc::status_t send_rows(uc::request_t request, std::span<std::string_view const> 
 The stream is chunked unless a Content-Length header declares the length, `append` refuses with `status_code_t::would_block_k`, queueing nothing, while the peer lags behind, and destroying an unended stream ends it.
 
 ### Streaming an Upload
+
+Take a large upload chunk by chunk as it arrives, rather than buffered whole, here only counting its bytes:
 
 ```cpp
 task_t store(uc::request_t request, loop_t& loop) {
@@ -307,6 +315,8 @@ A `response_t` owns its received bytes, frees them when destroyed, stays readabl
 Destroying the client cancels the calls still in flight and discards completions not yet retrieved.
 
 ### Streamed Response Bodies
+
+Download a body larger than the client buffers by pulling it chunk by chunk as it lands:
 
 ```cpp
 uc::client_call_t const call {.url = "http://127.0.0.1:8545/dataset.bin",

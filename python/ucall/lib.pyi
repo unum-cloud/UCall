@@ -1676,8 +1676,6 @@ class Client:
         connect_timeout_microseconds: int = 0,
         call_timeout_microseconds: int = 0,
         noise_private_key: bytes | None = None,
-        noise_pre_shared_key: bytes | None = None,
-        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         peer_authorizer: Callable[[bytes], bool] | None = None,
         backend: Backend | str = Backend.AUTOMATIC,
         cpu_class_ceiling: CPUClass | str = CPUClass.UNKNOWN,

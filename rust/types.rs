@@ -613,6 +613,8 @@ impl HTTPStatus {
     pub const PRECONDITION_FAILED: HTTPStatus = HTTPStatus(412);
     /// 413, the request body is too large.
     pub const PAYLOAD_TOO_LARGE: HTTPStatus = HTTPStatus(413);
+    /// 416, a requested byte range starts or ends past the end of the resource.
+    pub const RANGE_NOT_SATISFIABLE: HTTPStatus = HTTPStatus(416);
     /// 429, the rate limit is exceeded.
     pub const TOO_MANY_REQUESTS: HTTPStatus = HTTPStatus(429);
     /// 500, a handler failed or dropped its request unanswered.
@@ -821,7 +823,7 @@ pub enum Security {
     NoiseXX,
     /// Noise IK: the client knows the server's static key in advance.
     NoiseIK,
-    /// Noise KK: both parties know each other's static keys in advance; client calls only.
+    /// Noise KK: both parties know each other's static keys in advance.
     NoiseKK,
 }
 

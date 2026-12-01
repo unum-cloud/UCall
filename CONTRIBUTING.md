@@ -4,6 +4,17 @@ For coding guidelines, refer to [ashvardanian/CONTRIBUTING.md](https://github.co
 Configuring a source checkout enables the hooks in `.githooks/`.
 They check staged additions, Doxygen and docstring structure, imports, naming, and language formatting.
 
+## Bugs First
+
+The most useful contributions, in order:
+
+- __A reproducible bug report:__ the smallest input that fails, the exact version and build, the hardware, and what you expected.
+- __A bug fix__ with the test that catches it.
+- __A feature request__ that describes the problem you face.
+
+Features, refactors and "improvements" come last, and only after we agree on a design in an issue.
+UCall keeps one design language across its kernels, C ABI and bindings, and code written before that conversation rarely fits it.
+
 ## Before You Start
 
 Pull the NumKong, StringZilla, ForkUnion and SmashTable submodules before building anything, and put each on the branch `.gitmodules` names, so it tracks that branch instead of sitting on a detached commit:
@@ -54,7 +65,7 @@ The machine profiles `xeon4`, `xeon6`, `venice`, `grace` and `vera` set both, an
 They share the command-line, polling and shutdown helpers in `tools/`, which every one of them has on its private include path.
 `ucall_cli`, the `ucall` command-line client in `tools/`, builds with `UCALL_BUILD_TOOLS` and with any install, and `ucall_test_tools` drives it against an in-process server.
 Executables go directly into the preset's build directory, such as `build_release/ucall_example_echo`.
-`UCALL_BUILD_PYTHON=ON` builds the CPython extension that [Python builds](#python) package, and the root `Cargo.toml` builds the Rust crate, as [Rust builds](#rust) describe.
+`UCALL_BUILD_PYTHON=ON` builds the CPython extension that [Python builds](#python) package, the root `Cargo.toml` builds the Rust crate, as [Rust builds](#rust) describe, and `golang/` links the archive, as [Go builds](#go) describe.
 
 `cmake --install` installs `ucall::abi`, `ucall::static`, `ucall::cpp`, the `ucall` command-line client, the C and C++ headers, a CMake package and the license.
 `UCALL_BUILD_LIBRARIES=ON`, which the `release` preset sets, builds `ucall_static` and `ucall_shared` by default and installs them with a `ucall.pc`; off, both are still declared and build only for a target that links them.
@@ -136,7 +147,8 @@ Each template in `include/` takes its kits and atomic reference as template argu
 No template in `include/` names a CPU class or a capability mask; classes, masks, and the ladder that chooses rungs stay in `src/`.
 A file never includes both a library's SDK umbrella `<X/X.hpp>` and its native umbrella `<X.hpp>`, for this library and every sibling, and nothing under `include/` includes a header that resolves under `cpp/`; C headers are the ABI every SDK sits on, so they are free everywhere. `.githooks/pre-commit` refuses both.
 
-Each library keeps its containers in `include/<lib>/*.hpp` behind its `::types` target, which links only the C ABI, carries no define, includes no kernel and calls nothing the library exports.
+Each kernel library, such as NumKong or StringZilla, keeps its containers in `include/<lib>/*.hpp` behind its `::types` target, which links only the C ABI, carries no define, includes no kernel and calls nothing the library exports.
+Each engine keeps its templates in `include/<lib>/`, which its `::header` target names.
 ForkUnion and SmashTable define nothing for header-only builds, so their `::header` is also their container layer.
 Every operation one of a library's kernels backs is a verb under `cpp/`, which links the library, calls only `_best` exports and includes only C and `::types` headers.
 No relative header path sits in two of `c/`, `include/` and `cpp/`.
@@ -315,20 +327,26 @@ A comment that explains the line pins it just as well, and a bare `//` on a memb
 
 One word names each concept, here and in every Unum project; the right column lists the words it replaces.
 
-| Concept                                                          | Word                                  | Refused                                       |
-| :--------------------------------------------------------------- | :------------------------------------ | :-------------------------------------------- |
-| a kind of work in a plan, ended by a barrier                     | phase                                 | stage, step, pass                             |
-| the same work again, counted                                     | repetition, named for what repeats: round, depth, nesting | phase, pass       |
-| an independent unit of one phase, run by any thread in any order | task                                 | step, chunk                                   |
-| sequential work                                                  | step                                  | task                                          |
-| a per-capability kernel bundle                                   | kit                                   | trait                                         |
-| a compiled alternative per class, dtype or residency             | variant                               | arm, cell                                     |
-| RAM, VRAM or NVMe                                                | residency                             | home, memory side                             |
-| one thread's kernel transport                                    | queue                                 | engine, lane                                  |
-| memory a view points into                                        | its owner and the call it stays valid until | lend, lent, borrow, loan, lease         |
-| an exported operation and its table entry                        | verb; trampoline                      | …                                             |
-| a fixed-shape collection a verb fills                            | outputs                               | landing, lander                               |
-| a member of a plan, cursor or walk                               | what it holds and when it holds it    | bits, current, state, data, flags, tmp, scratch |
+| Concept                                              | Word             | Refused                         |
+| :--------------------------------------------------- | :--------------- | :------------------------------ |
+| a kind of work in a plan, ended by a barrier         | phase            | stage, step, pass               |
+| the same work again, counted                         | repetition¹      | phase, pass                     |
+| an independent unit of one phase²                    | task             | step, chunk                     |
+| sequential work                                      | step             | task                            |
+| a per-capability kernel bundle                       | kit              | trait                           |
+| a compiled alternative per class, dtype or residency | variant          | arm, cell                       |
+| RAM, VRAM or NVMe                                    | residency        | home, memory side               |
+| one thread's kernel transport                        | queue            | engine, lane                    |
+| memory a view points into                            | its owner³       | lend, lent, borrow, loan, lease |
+| an exported operation and its table entry            | verb; trampoline | …                               |
+| a fixed-shape collection a verb fills                | outputs          | landing, lander                 |
+| a member of a plan, cursor or walk                   | what it holds⁴   | bits, current, state⁵           |
+
+> ¹ Named for what repeats: round, depth or nesting.
+> ² Run by any thread in any order.
+> ³ Named with the call it stays valid until.
+> ⁴ Named for what it holds and when it holds it.
+> ⁵ And data, flags, tmp and scratch.
 
 `.githooks/pre-commit` refuses the hand-over words in identifiers, split on underscores and camelCase, in C, C++ and every binding language, with comments, docstrings and string literals blanked; Rust's `std::borrow` names stay.
 
@@ -378,7 +396,7 @@ These rules are shared by every sibling library, and the pre-commit hook enforce
 
 ### Principles
 
-Tests call the public surface: the C interface and the C++ headers under `include/ucall/`, and each binding its own package; [Private Surface Waivers](#private-surface-waivers) lists the exceptions.
+Tests call the C interface, the C++ SDK under `cpp/ucall/`, the templates under `include/ucall/`, and each binding its own package; [Private Surface Waivers](#private-surface-waivers) lists the exceptions.
 Tests never read a library's internal layouts, and each family's oracle is the `<verb>_reference` beside it, never a serial kernel or a helper named `_oracle`, `_naive` or `_golden`.
 Oracles never compile out: every C and C++ test unit opens with `#undef NDEBUG // ! A test's oracle must stay live in every build`.
 The harness owns the output: a case only checks, and the run prints its verdict, every failed check, a `rerun:` line and the summary.
@@ -427,27 +445,33 @@ A run exits 1 when a case failed, a check failed outside any case, or nothing ra
 Under a debugger, `UCALL_TRAP_ON_FAILURE=1` stops at the first failed check; without one, the trap dumps core.
 
 The Python suites, `test/server.py`, `test/client.py` and `test/readme.py`, take their hooks and fixtures from `test/conftest.py` and their settings and backends from `test/base.py`; pytest's header prints the same `- Seed:` line, and pytest's own `-k` and node IDs select cases.
-Rust tests sit in each module of `rust/`, and the Mojo suite in `mojo/test.mojo`.
+Rust tests sit in each module of `rust/`, Go tests in the `*_test.go` files of `golang/`, and the Mojo suite in `mojo/test.mojo`.
 
 ```bash
 python -X faulthandler -m pytest -x
 python -m pytest -k readme
 cargo test
+CGO_LDFLAGS="-L$PWD/build_debug" go test -race ./golang/...
 pixi run test
 ```
 
 ### Environment
 
-| Variable                      | Flag                      |        Default | Meaning                                                                                           |
-| :---------------------------- | :------------------------ | -------------: | :------------------------------------------------------------------------------------------------ |
-| `UCALL_SEED`                  | `--seed`                  |           `42` | Seed of every input stream, any unsigned 64-bit value, or `random` to draw one                    |
-| `UCALL_FILTER`                | `--filter`                |          unset | Regex searched in C++ case labels and benchmark rows                                              |
-| `UCALL_SCALE`                 | `--scale`                 |            `1` | Positive factor on the iteration counts of native sweeps, like `0.1` for a quick pass             |
-| `UCALL_TRAP_ON_FAILURE`       | `--trap-on-failure`       |          unset | Any value but `0` traps into the debugger at the first failed check                               |
-| `UCALL_NO_SKIPS`              | `--no-skips`              |          unset | Any value but `0` exits 3 when a case skipped, for runners that must cover every cell             |
-| `UCALL_BACKEND`               | `--backend`               |  every backend | One backend to sweep, by its library name, like `linux-uring618`                                  |
-| `UCALL_CPU_CLASS_CEILING`     | `--cpu-class-ceiling`     |    every class | One CPU class to sweep, by its library name, like `aws-g2`                                        |
-| `UCALL_TEST_DIRECT_DIRECTORY` | `--test-direct-directory` |     build tree | Where cases make the directories their `O_DIRECT` files live in, since `/tmp` is often tmpfs      |
+| Variable                      | Flag                      |       Default | Meaning                              |
+| :---------------------------- | :------------------------ | ------------: | :----------------------------------- |
+| `UCALL_SEED`                  | `--seed`                  |          `42` | seed of every input stream¹          |
+| `UCALL_FILTER`                | `--filter`                |         unset | regex over C++ labels and bench rows |
+| `UCALL_SCALE`                 | `--scale`                 |           `1` | factor on native sweeps, like `0.1`  |
+| `UCALL_TRAP_ON_FAILURE`       | `--trap-on-failure`       |         unset | trap at the first failed check²      |
+| `UCALL_NO_SKIPS`              | `--no-skips`              |         unset | exit 3 when any case skipped³        |
+| `UCALL_BACKEND`               | `--backend`               | every backend | one backend, like `linux-uring618`   |
+| `UCALL_CPU_CLASS_CEILING`     | `--cpu-class-ceiling`     |   every class | one CPU class, like `aws-g2`         |
+| `UCALL_TEST_DIRECT_DIRECTORY` | `--test-direct-directory` |    build tree | where `O_DIRECT` files live⁴         |
+
+> ¹ Any unsigned 64-bit value, or `random` to draw one.
+> ² To stop there under a debugger.
+> ³ For runners that must cover everything.
+> ⁴ Where cases make the directories of their `O_DIRECT` files, since `/tmp` is often tmpfs.
 
 The flags reach the native binaries only.
 Python reads `UCALL_SEED`, `UCALL_SCALE` and `UCALL_TEST_DIRECT_DIRECTORY`, falling back to pytest's `tmp_path` for the last; Rust reads `UCALL_SEED` and `UCALL_TEST_DIRECT_DIRECTORY`, falling back to the test binary's directory.
@@ -468,7 +492,7 @@ A test taking `backend` runs on every backend, and `@pytest.mark.any_backend` ru
 `loopback`, `serving`, `direct_directory`, `unraisable`, `seed` and `rng` are the fixtures in `test/conftest.py`; skips happen only in fixtures and collection marks, and `MAX_CASES_PER_TEST` in `test/base.py` caps the cases one test expands to beside its backends.
 Rust tests are named as behaviour sentences without a prefix, return `()`, and call `.unwrap()`; `rust/testing.rs` holds the seed, stream and scratch-directory helpers every sibling library shares, then UCall's loopback servers and clients, and a test that cannot run calls `return skipped("…")`.
 A Mojo test is a `test_<behaviour>` registered in `main`, and one that cannot run calls `_skipped(reason)`.
-The README Quickstarts are tests too: Python's and Mojo's `test_readme_quickstart` run theirs, Rust's runs as the crate's doctest, and the `test_readme_<language>_mirror` tests of `test/readme.py` hold every other README block to its program.
+The README Quickstarts are tests too: Python's and Mojo's `test_readme_quickstart` run theirs, Rust's runs as the crate's doctest, Go's as `golang/example_test.go`, and the `test_readme_<language>_mirror` tests of `test/readme.py` hold every other README block to its program.
 
 ### Benchmarks
 
@@ -564,7 +588,7 @@ git submodule update --init forkunion
 ## Bindings
 
 Every binding is a thin layer over the C interface, and these rules hold in each of them.
-Typed bindings are those whose compiler checks callback signatures, and dynamic bindings are the rest; in UCall the typed ones are Rust and Mojo, and the dynamic ones are Python.
+Typed bindings are those whose compiler checks callback signatures, and dynamic bindings are the rest; in UCall the typed ones are C++, Rust, Go and Mojo, and the dynamic ones are Python.
 
 The C library decides what is valid.
 A binding forwards its status, turns each status into its language's error in one place, re-checks nothing the library refuses, and keeps no copy of state the library already holds.
@@ -632,6 +656,21 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
+
+## Go
+
+`golang/` binds the C interface through cgo and links the `ucall_static` archive from the directory `CGO_LDFLAGS` names, with the `uring` archive beside it on Linux.
+`types.go`, `server.go` and `client.go` mirror the Rust modules, each keeps its tests in a `_test.go` file beside it, and `example_test.go` runs the README Quickstart.
+
+```sh
+cmake --preset relwithdebinfo
+cmake --build --preset relwithdebinfo --target ucall_static uring
+export CGO_LDFLAGS="-L$PWD/build_relwithdebinfo"
+go vet ./golang/...
+go test -race ./golang/...
+```
+
+Leave out the `uring` target outside Linux, where the build has none.
 
 ## Commits
 

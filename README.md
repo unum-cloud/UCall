@@ -21,8 +21,10 @@ Built around Noise, io_uring &amp; SIMD
 HTTP/1.1 • Noise • Batches • Files & Streams
 <br/>
 <a href="https://github.com/unum-cloud/UCall/blob/main/c/README.md">C</a> •
+<a href="https://github.com/unum-cloud/UCall/blob/main/cpp/README.md">C++</a> •
 <a href="https://github.com/unum-cloud/UCall/blob/main/python/README.md">Python</a> •
 <a href="https://github.com/unum-cloud/UCall/blob/main/rust/README.md">Rust</a> •
+<a href="https://github.com/unum-cloud/UCall/blob/main/golang/README.md">Go</a> •
 <a href="https://github.com/unum-cloud/UCall/blob/main/mojo/README.md">Mojo</a>
 <br/>
 Linux • macOS • FreeBSD • Windows
@@ -41,7 +43,7 @@ About 291,000 1 KB echoes per second from one server thread natively, about 278,
 How ² portable?
 A C ABI fronts a C++23 core with POSIX, Linux epoll with AIO and io_uring, macOS and FreeBSD kqueue, and Windows IOCP and Registered I/O backends.
 IOCP runs one event loop per interface.
-Python and Rust bindings wrap that ABI directly, with the same caller-owned polling threads.
+C++, Python, Rust, Go and Mojo bindings wrap that ABI directly, with the same caller-owned polling threads.
 How ³ compact?
 HTTP framing, routing, and transport state live in templated headers, with one native library exporting the C interface.
 What's the ⁴ twist?
@@ -71,9 +73,12 @@ Measured on one core of an Intel Core i9-13950HX; four-core runs and latency per
 
 ## Quickstart
 
+Python, Rust and Go install from their registries, while C and C++ build from a checkout with CMake, and Mojo through Pixi:
+
 ```sh
-pip install ucall     # Python
-cargo add ucall       # Rust
+pip install ucall                                # Python
+cargo add ucall                                  # Rust
+go get github.com/unum-cloud/ucall/golang@main   # Go
 ```
 
 Every binding tells one story: a server routes `GET /hello/{name}`, a client in the same program calls `/hello/world`, and the program checks the answer reads `Hello, world`.
@@ -171,11 +176,13 @@ int main(void) {
 }
 ```
 
+Compile it against the installed library through `pkg-config`, then run it:
+
 ```sh
 cc examples/hello.c $(pkg-config --cflags --libs ucall) -o hello && ./hello
 ```
 
-The same program in [Python](https://github.com/unum-cloud/UCall/blob/main/python/README.md#quickstart), [Rust](https://github.com/unum-cloud/UCall/blob/main/rust/README.md#quickstart) and [Mojo](https://github.com/unum-cloud/UCall/blob/main/mojo/README.md#quickstart) opens each binding's guide.
+The same program in [C++](https://github.com/unum-cloud/UCall/blob/main/cpp/README.md#quickstart), [Python](https://github.com/unum-cloud/UCall/blob/main/python/README.md#quickstart), [Rust](https://github.com/unum-cloud/UCall/blob/main/rust/README.md#quickstart), [Go](https://github.com/unum-cloud/UCall/blob/main/golang/README.md#quickstart) and [Mojo](https://github.com/unum-cloud/UCall/blob/main/mojo/README.md#quickstart) opens each binding's guide.
 
 ## Architecture
 
@@ -263,7 +270,8 @@ Examples of primitive combinations are:
 | `25519_ChaChaPoly_BLAKE2s` |   Curve25519 | ChaCha20-Poly1305 | BLAKE2s |
 | `448_ChaChaPoly_SHA512`    |     Curve448 | ChaCha20-Poly1305 | SHA-512 |
 
-UCall implements exclusively the `25519_AESGCM_SHA256`, with `25519+MLKEM768_AESGCM_SHA256` for its hybrid handshakes.
+UCall implements exclusively the `25519_AESGCM_SHA256` suite, and by default runs it as the hybrid `25519+MLKEM768_AESGCM_SHA256`, adding ML-KEM-768 to every handshake.
+The classical suite alone is opt-in, for standard Noise peers, as [Post-Quantum](#post-quantum-hybrid-ml-kem-and-pre-shared-keys) explains.
 First, it uses the [Curve25519](https://en.wikipedia.org/wiki/Curve25519) elliptic curve for the DH asymmetric key exchange to produce a shared secret.
 Then, it uses the [AES-256-GCM](https://en.wikipedia.org/wiki/Advanced_Encryption_Standard) authenticated symmetric cipher for encrypting and decrypting the data.
 Finally, it uses the [SHA-256](https://en.wikipedia.org/wiki/SHA-2) hash function for hashing operations during the handshake and key derivation.
@@ -271,7 +279,7 @@ Finally, it uses the [SHA-256](https://en.wikipedia.org/wiki/SHA-2) hash functio
 Why choose AES-256-GCM and SHA-256?
 Both primitives ship in [StringZilla][stringzilla], so the transport shares the engine's capability-selected kernels rather than maintaining a separate cryptographic backend.
 The selected CPU class selects matching string searches, AES-GCM, SHA-256, and atomic operations together.
-The implemented x86 and Arm kernels use the available cryptographic instruction paths, with serial fallbacks for the baseline class.
+SHA-256 and AES-GCM have x86, Arm and Power VSX kits over each one's cryptographic instructions, X25519 has x86 and Arm kits, and ML-KEM-768 has x86, Arm, Power VSX and RVV kits, each with a serial fallback for the baseline class.
 
 Noise itself sits __beneath__ HTTP, independently of the socket backend.
 Payloads split into independently authenticated records, invisible to the protocol above.
@@ -288,15 +296,26 @@ Two independent settings guard against that, on every interface and every call:
 - __`noise_pre_shared_key`__ is a 32-byte secret both sides hold, mixed first into the handshake as `psk0`.
   A peer without it is refused at the first message, and a plaintext interface or call carrying one is refused with `ucall_status_invalid_argument_k`.
 
-| Against an attacker who records today and owns a quantum computer later | Classical | + psk0                           | + hybrid                         | Both                    |
-| :---------------------------------------------------------------------- | :-------- | :------------------------------- | :------------------------------- | :---------------------- |
-| Session confidentiality                                                 | broken    | holds while the psk stays secret | holds unless ML-KEM breaks       | holds unless both fail  |
-| Session confidentiality after a later psk theft                         | n/a       | broken                           | n/a                              | holds                   |
-| Session confidentiality after a later static key theft                  | broken    | holds while the psk stays secret | holds                            | holds                   |
-| XX identities hidden                                                    | no        | yes, sealed under the psk        | yes, both statics follow the KEM | yes                     |
-| IK initiator identity hidden                                            | no        | yes                              | no, its static precedes the KEM  | yes                     |
-| KK identities                                                           | none sent | none sent                        | none sent                        | none sent               |
-| Impersonation with a quantum computer during the handshake              | possible  | blocked for non-holders          | possible, as statics stay X25519 | blocked for non-holders |
+Against an attacker who records today and owns a quantum computer later, each setting holds as follows:
+
+| Property                                 | Classical | + psk0    | + hybrid  | Both      |
+| :--------------------------------------- | :-------- | :-------- | :-------- | :-------- |
+| Session confidentiality                  | broken    | holds¹    | holds²    | holds³    |
+| Confidentiality after a psk theft        | n/a       | broken    | n/a       | holds     |
+| Confidentiality after a static key theft | broken    | holds¹    | holds     | holds     |
+| XX identities hidden                     | no        | yes⁴      | yes⁵      | yes       |
+| IK initiator identity hidden             | no        | yes       | no⁶       | yes       |
+| KK identities                            | none sent | none sent | none sent | none sent |
+| Quantum impersonation in a handshake     | possible  | blocked⁷  | possible⁸ | blocked⁷  |
+
+> ¹ While the psk stays secret.
+> ² Unless ML-KEM breaks.
+> ³ Unless both fail.
+> ⁴ Sealed under the psk.
+> ⁵ Both statics follow the KEM.
+> ⁶ Its static precedes the KEM.
+> ⁷ For anyone not holding the psk.
+> ⁸ As the statics stay X25519.
 
 What holds regardless of the setting:
 
@@ -411,6 +430,7 @@ The implementation uses:
 - [StringZilla](https://github.com/ashvardanian/StringZilla) for SIMD searches, header normalization, SHA-256, and AES-256-GCM.
 - [ForkUnion](https://github.com/ashvardanian/ForkUnion) for capability checks and extended atomic references.
 - [SmashTable](https://github.com/ashvardanian/SmashTable) for fallible containers and the examples' strictly serializable transactions.
+- [mlkem-native](https://github.com/pq-code-package/mlkem-native) for ML-KEM-768, compiled unmodified once per kit, with HOL-Light proofs of its x86 and Arm assembly.
 
 There is no OpenSSL, no libsodium, and no third-party Noise implementation.
 The Curve25519 implementation lives separately from StringZilla's symmetric cipher and hash kernels.
@@ -552,7 +572,7 @@ __Security__ (Server → Client):
 
 Streamed replies are implemented: `ucall_server_reply_begin()`, `ucall_server_reply_append()` and `ucall_server_reply_end()` send a chunked body from any thread, long after the callback returned.
 Streamed request bodies are implemented too: an endpoint registered with `ucall_body_delivery_streamed_k` runs once the head parsed, and each `ucall_server_request_body_chunk()` takes every byte decoded since the last one, finishing later through its outcome when none arrived yet.
-The Python and Rust bindings expose both through a detached request a worker finishes, described in their Files & Streams sections.
+The C++ binding exposes both on a `request_t`, which one thread at a time owns, and the Python, Rust, Go and Mojo bindings through a detached request a worker finishes, each described in its Files & Streams section.
 The connection reads on only as the handler pulls, so a slow handler slows its own peer and nobody else, and no request pipelined behind the body parses before the body ended.
 Buffered requests are capped by `max_request_bytes`, which defaults to the largest receive buffer the kernel grants a socket; past it the reply is 413.
 
@@ -573,6 +593,8 @@ myapp.refused:4|c|#env:prod,region:us-east,loop:0,interface:0,status:413
 myapp.latency:0.045|ms|@0.1|#env:prod,region:us-east,endpoint:/sum,method:POST,status:200
 myapp.batch.queue:8|g|#env:prod,region:us-east,endpoint:/infer
 ```
+
+A server names the endpoint, prefix, tags and latency sample rate in its options, as this C configuration does for the lines above:
 
 ```c
 ucall_bytes_view_t const tags[] = {{(ucall_byte_t const*)"env:prod", 8}, {(ucall_byte_t const*)"region:us-east", 14}};
@@ -747,19 +769,19 @@ server {
 
 Every binding wraps the same C ABI, so the features below differ only where a language has no way to spell one.
 
-| Feature                         |  C  | Python | Rust | Mojo |
-| :------------------------------ | :-: | :----: | :--: | :--: |
-| Routes with path parameters     |  ✓  |   ✓    |  ✓   |  ✓   |
-| Handlers with typed parameters  |     |   ✓    |      |      |
-| Batch endpoints                 |  ✓  |   ✓    |  ✓   |  ✓   |
-| File, path and streamed replies |  ✓  |   ✓    |  ✓   |  ✓   |
-| Streamed request bodies         |  ✓  |   ✓    |  ✓   |  ✓   |
-| Pipelined client calls          |  ✓  |   ✓    |  ✓   |  ✓   |
-| Noise XX, IK and KK             |  ✓  |   ✓    |  ✓   |  ✓   |
-| Peer authorizers                |  ✓  |   ✓    |  ✓   |  ✓   |
-| Loop and batch statistics       |  ✓  |   ✓    |  ✓   |  ✓   |
-| StatsD metrics and log sinks    |  ✓  |   ✓    |  ✓   |  ✓   |
-| `await` on deferred replies     |     |   ✓    |  ✓   |      |
+| Feature                                      |  C  | C++ | Python | Rust | Go  | Mojo |
+| :------------------------------------------- | :-: | :-: | :----: | :--: | :-: | :--: |
+| Routes with path parameters                  |  ✓  |  ✓  |   ✓    |  ✓   |  ✓  |  ✓   |
+| Handlers with typed parameters               |     |     |   ✓    |      |     |      |
+| Batch endpoints                              |  ✓  |  ✓  |   ✓    |  ✓   |  ✓  |  ✓   |
+| File, path and streamed replies              |  ✓  |  ✓  |   ✓    |  ✓   |  ✓  |  ✓   |
+| Streamed request bodies                      |  ✓  |  ✓  |   ✓    |  ✓   |  ✓  |  ✓   |
+| Pipelined client calls                       |  ✓  |  ✓  |   ✓    |  ✓   |  ✓  |  ✓   |
+| Noise XX, IK, KK and psk0, hybrid by default |  ✓  |  ✓  |   ✓    |  ✓   |  ✓  |  ✓   |
+| Peer authorizers                             |  ✓  |  ✓  |   ✓    |  ✓   |  ✓  |  ✓   |
+| Loop and batch statistics                    |  ✓  |  ✓  |   ✓    |  ✓   |  ✓  |  ✓   |
+| StatsD metrics and log sinks                 |  ✓  |  ✓  |   ✓    |  ✓   |  ✓  |  ✓   |
+| `await` on deferred replies                  |     |  ✓  |   ✓    |  ✓   |     |      |
 
 | Platform | Backends                                      | Architectures           |
 | :------- | :-------------------------------------------- | :---------------------- |
@@ -781,13 +803,27 @@ cmake --build build_release --parallel
 cmake --install build_release --prefix ~/.local
 ```
 
-> The install holds the C headers, `libucall_static`, `libucall_shared`, a `ucall.pc`, and a CMake package naming `ucall::static` and `ucall::shared`, which a C program links like any C library.
+> The install holds the C and C++ headers, `libucall_static`, `libucall_shared`, a `ucall.pc`, and a CMake package naming `ucall::abi`, `ucall::cpp`, `ucall::static` and `ucall::shared`, which a C program links like any C library.
 > It also holds `ucall`, a command-line client for one HTTP or Noise call, as in `ucall -d @body.json http://127.0.0.1:8080/echo`.
 > `-H` adds a header line, `-d @-` reads the body from standard input, `-i` prints the status line and every response field before the body, and `--server-key` pins the server for an `http+noise://` URL.
 > `ucall keygen FILE` writes a fresh Noise private key and prints its public half, and the exit code is 0 for a 2xx answer and the status's hundreds digit otherwise.
 > Leaving `UCALL_BUILD_LIBRARIES` off still declares both libraries, but builds them only for a target that links them and installs neither.
 
 `pip install .` builds the Python bindings from the same checkout, and `cargo build` the Rust crate; the [contributing guide](https://github.com/unum-cloud/UCall/blob/main/CONTRIBUTING.md) lists the presets, tests and cross builds.
+
+## Build Variants
+
+UCall grows with the I/O backends, CPU classes and extras a build keeps, and a backend or class left out answers `ucall_status_unsupported_k` when a server or client asks for it.
+
+- __One backend.__
+  `UCALL_WITH_POSIX`, `UCALL_WITH_LINUX_EPOLLAIO`, `UCALL_WITH_BSD_KQUEUE`, `UCALL_WITH_WINDOWS_IOCP` and `UCALL_WITH_WINDOWS_RIO` take `OFF`, and each queue left out drops its instantiation from every CPU class, shrinking the library and its compile time.
+- __io_uring.__
+  `UCALL_WITH_LINUX_URING`, on for Linux, adds both io_uring variants and fetches liburing, built as a static archive with the same compilers, so neither the build nor the installed library needs a system liburing.
+- __Multiversioning.__
+  `UCALL_MULTIVERSIONED`, on by default, compiles a unit per CPU class, an X25519 unit per kit, and an unmodified mlkem-native copy per ML-KEM-768 kit, making the largest library and the longest compile.
+  Off, the build keeps the one class `UCALL_MARCH` implies and its kits, the leanest library.
+- __Examples and tools.__
+  `UCALL_BUILD_EXAMPLES`, `UCALL_BUILD_BENCH` and `UCALL_BUILD_TOOLS` add executables over {fmt}, taken from the system or fetched, the examples also fetch NumKong for the inference server, and `UCALL_BUILD_PYTHON` fetches yyjson for JSON bodies.
 
 ### Multiversioned and Monoversioned Builds
 
@@ -806,20 +842,35 @@ UCall compiles in one of two shapes, picked by `UCALL_MULTIVERSIONED`.
 
 A monoversioned build compiles the single `monoversioned` CPU class in place of the ladder of named ones.
 
+## Experimental Parts
+
+Experimental parts work today.
+What we reserve is the right to change them before the final release: their ABI, what the default binaries include, the compilation matrix, and the set of metrics and backends.
+
+- __Hybrid handshakes.__
+  The `hfs` patterns follow the Noise HFS extension's prose rule where its table disagrees, on `KKhfs`, as snow does, so their wire format may change if the extension settles otherwise.
+- __Windows queues.__
+  A Windows interface, over IOCP or Registered I/O, accepts on one event loop and answers `ucall_status_unsupported_k` to more, as a socket belongs to one completion port.
+- __Header-only templates.__
+  `include/ucall/` makes no stability promise, and only the C ABI in `c/ucall/` is versioned.
+
 ## Repository Layout
 
-| Directory                   | Holds                                                                             |
-| :-------------------------- | :-------------------------------------------------------------------------------- |
-| `c/`                        | The C ABI headers `ucall.h`, `types.h`, `server.h` and `client.h`, and a C caller |
-| `include/ucall/`            | The C++23 core: HTTP, DNS, the Noise tunnel, I/O queues and the network loops    |
-| `src/`                      | The library exporting the C ABI, one unit per compiled CPU class                  |
-| `python/`, `rust/`, `mojo/` | The bindings, each with its own guide                                             |
-| `tools/`                    | The `ucall` command-line client and the server shared by examples and benchmarks  |
-| `examples/`                 | `hello.c`, and echo, key-value, ledger and inference servers                      |
-| `bench/`                    | The benchmark driver and the framework comparison                                 |
-| `test/`                     | Native, Python and fuzzing suites                                                 |
-| `verification/`             | Spin models of the concurrent protocols                                           |
-| `cmake/`                    | Build helpers and cross toolchains                                                |
+| Directory                                      | Holds                                                            |
+| :--------------------------------------------- | :--------------------------------------------------------------- |
+| `c/`                                           | The C ABI headers and a C caller¹                                |
+| `include/ucall/`                               | The C++23 templates: HTTP, DNS, Noise, I/O queues and loops      |
+| `src/`                                         | The library exporting the C ABI, one unit per compiled CPU class |
+| `cpp/`, `python/`, `rust/`, `golang/`, `mojo/` | The bindings, each with its own guide                            |
+| `tools/`                                       | The `ucall` command-line client and a shared server²             |
+| `examples/`                                    | `hello.c`, and echo, key-value, ledger and inference servers     |
+| `bench/`                                       | The benchmark driver and the framework comparison                |
+| `test/`                                        | Native, Python and fuzzing suites                                |
+| `verification/`                                | Spin models of the concurrent protocols                          |
+| `cmake/`                                       | Build helpers and cross toolchains                               |
+
+> ¹ `ucall.h`, `types.h`, `server.h` and `client.h`.
+> ² The server the examples and the benchmarks share.
 
 ## Citation
 

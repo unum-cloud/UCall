@@ -299,6 +299,7 @@ class secure_tunnel {
      *  @param[out] outbound Storage disjoint from @p inbound, at least @c handshake_size wide,
      *      where handshake and close bytes are written; the caller keeps them until sent.
      *  @param[in] request What the caller wants. Defaulted, so the hot call site stays at one.
+     *  @param[in] fixed_base The owner's base-point table, or null to derive keys without it.
      *  @return @c outbound is the written prefix of the caller's buffer.
      *
      *  @warning Absorbs the peer's message and produces whatever reply it owes in @b one call, then

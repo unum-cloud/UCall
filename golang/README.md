@@ -2,12 +2,15 @@
 
 ## Installation
 
+Fetch the module, which serves and calls HTTP, in plaintext or over Noise, from Go:
+
 ```sh
 go get github.com/unum-cloud/ucall/golang@main
 ```
 
 The package binds the C interface in `c/ucall/` through cgo and links the `ucall_static` archive, so building needs Go 1.24 or newer with cgo enabled and a C toolchain.
-Build the archive from a checkout and point cgo at it for the current shell, or install it where the linker looks:
+Building the archive takes CMake 4.3 and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026.
+Build it from a checkout and point cgo at it for the current shell, or install it where the linker looks:
 
 ```sh
 cmake -B build_release -D CMAKE_BUILD_TYPE=Release
@@ -169,6 +172,8 @@ Handlers run on the polling goroutine, so a reply or a pull that finishes later 
 
 ### Serving a File
 
+Reply with a file beneath a served directory from a worker goroutine, while the event loop opens and sends it:
+
 ```go
 handed := make(chan *ucall.DetachedRequest, 16)
 videos := ucall.NewInterface("0.0.0.0:8080")
@@ -197,6 +202,8 @@ A refusal comes back as the error beside a nil `Deferred`, before anything is su
 
 ### Streaming a Reply
 
+Send a reply of unknown length row by row, as a chunked stream:
+
 ```go
 func sendRows(detached *ucall.DetachedRequest, rows []string) error {
 	stream, err := detached.ReplyStream(ucall.HTTPStatusOK, []string{"content-type: text/csv"})
@@ -220,6 +227,8 @@ func sendRows(detached *ucall.DetachedRequest, rows []string) error {
 The stream is chunked unless a Content-Length header declares the length, `Append` refuses with `StatusWouldBlock`, queueing nothing, while the peer lags behind, and `ReplyStream.Close` ends a stream not yet ended.
 
 ### Streaming an Upload
+
+Take a large upload chunk by chunk as it arrives, rather than buffered whole, here only counting its bytes:
 
 ```go
 func store(detached *ucall.DetachedRequest) error {
@@ -335,6 +344,8 @@ A `Response` owns its received bytes, stays readable after its `Client` is close
 Closing the client cancels the calls still in flight and discards completions not yet retrieved.
 
 ### Streamed Response Bodies
+
+Download a body larger than the client buffers by pulling it chunk by chunk as it lands:
 
 ```go
 call := ucall.ClientCall{Verb: ucall.VerbGet, URL: "http://127.0.0.1:8545/dataset.bin"}

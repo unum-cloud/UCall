@@ -2,6 +2,8 @@
 
 ## Installation
 
+The `ucall` package on PyPI serves and calls HTTP, in plaintext or over Noise, from Python:
+
 ```sh
 pip install ucall
 ```
@@ -70,6 +72,8 @@ A path no endpoint matches answers 404, one whose endpoints take other verbs ans
 
 ### Typed Parameters
 
+Annotate a handler's parameters, and each binds by name from the path, the query or a JSON body, converted to its type:
+
 ```python
 @server.get("/search/{index}")
 def search(index: str, query: str, limit: int = 10, exact: bool = False):
@@ -89,6 +93,8 @@ Registration raises `TypeError` for `*args`, `**kwargs`, more than 16 parameters
 A returned `bytes`, `bytearray` or `memoryview` replies as application/octet-stream, a `str` as UTF-8 text/plain, anything else as application/json, and None as 204.
 
 ### Raw Requests
+
+Take the request itself when a handler needs its verb, headers or body as they arrived:
 
 ```python
 @server.route("/anything", ucall.Verb.ANY)
@@ -142,13 +148,19 @@ Each part's `data` views the received bytes like `body` does, and keeps the requ
 
 Handlers run on the polling thread, so a reply or a pull that finishes later runs on a worker: `request.detach()` hands the request over as a `ucall.DetachedRequest`, which reads and replies like a `Request` and alone has the three verbs below.
 
-| Verb                                  | Returns                                             | Final when                             |
-| :------------------------------------ | :-------------------------------------------------- | :------------------------------------- |
-| `reply_parts(parts, status, headers)` | `None` for bytes alone, else a `ucall.Deferred`     | every part is sent                     |
-| `reply_stream(status, headers)`       | a `ucall.ReplyStream` with `append(parts)`, `end()` | `end()` returns `None` or a `Deferred` |
-| `body_chunks()`                       | an iterator and async iterator of `memoryview`s     | the body ended                         |
+| Verb                                  | Returns                | Final when                             |
+| :------------------------------------ | :--------------------- | :------------------------------------- |
+| `reply_parts(parts, status, headers)` | a `ucall.Deferred`¹    | every part is sent                     |
+| `reply_stream(status, headers)`       | a `ucall.ReplyStream`² | `end()` returns `None` or a `Deferred` |
+| `body_chunks()`                       | `memoryview`s³         | the body ended                         |
+
+> ¹ Or `None` for bytes parts alone.
+> ² With `append(parts)` and `end()`.
+> ³ Through an iterator and an async iterator.
 
 ### Serving a File
+
+Reply with a file beneath a served directory from a worker thread, while the event loop opens and sends it:
 
 ```python
 import concurrent.futures
@@ -177,6 +189,8 @@ Releasing an unfinished `Deferred` waits for it, which is why only a detached re
 
 ### Streaming a Reply
 
+Send a reply of unknown length row by row, as a stream:
+
 ```python
 def send_rows(detached: ucall.DetachedRequest, rows):
     stream = detached.reply_stream(headers=("content-type: text/csv",))
@@ -188,6 +202,8 @@ def send_rows(detached: ucall.DetachedRequest, rows):
 `append` queues more parts and raises `ucall.Error` with `Status.WOULD_BLOCK` while the peer lags behind what is queued; `end()` answers `None` or a `Deferred` as `reply_parts` does, and a stream released without `end()` ends itself.
 
 ### Streaming an Upload
+
+Take a large upload chunk by chunk as it arrives, rather than buffered whole, here hashing it:
 
 ```python
 import hashlib
@@ -313,6 +329,8 @@ A `Response` owns its received bytes, so it stays readable after its `Client` is
 Releasing the client cancels the calls still in flight and discards completions not yet retrieved.
 
 ### Streamed Response Bodies
+
+Download a body larger than the client buffers by writing it to a file chunk by chunk as it lands:
 
 ```python
 response = client.get(f"{base}/dataset.bin", body_delivery=ucall.BodyDelivery.STREAMED)

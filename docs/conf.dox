@@ -1,8 +1,8 @@
 PROJECT_NAME           = UCall
 OUTPUT_DIRECTORY       = ../build/
-INPUT                  = ../c/ucall
+INPUT                  = ../c/ucall ../cpp/ucall ../include/ucall
 RECURSIVE              = YES
-FILE_PATTERNS          = *.h
+FILE_PATTERNS          = *.h *.hpp
 EXCLUDE_SYMBOLS        = *_
 ENABLE_PREPROCESSING   = YES
 MACRO_EXPANSION        = YES
