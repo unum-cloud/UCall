@@ -52,7 +52,7 @@ ucall_sibling(
 )
 ucall_sibling(
     forkunion FETCHCONTENT_SOURCE_DIR_FORKUNION https://github.com/ashvardanian/ForkUnion
-    2797304869337c41500e8e2d1ca9bbc278c351c5 # 4.0.0-rc.1
+    77e367475a12d8895ffcbd73e2ec63fde7ad4eb7 # 4.0.0-rc.1
 )
 ucall_sibling(
     smashtable FETCHCONTENT_SOURCE_DIR_SMASHTABLE https://github.com/ashvardanian/SmashTable
