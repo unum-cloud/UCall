@@ -34,6 +34,7 @@ from ucall import (
     ReplyPart,
     Request,
     Security,
+    SendPolicy,
     Server,
     ServerOptions,
     Status,
@@ -225,14 +226,17 @@ def test_cpu_class_ceiling_caps_rather_than_refuses() raises:
 
 
 def test_server_answers_a_bound_client() raises:
-    """A server on a free loopback port answers plain, detached, chunked and batched routes, polled
-    on this thread together with the batch endpoint and the client its event loop drives."""
+    """A server on a free loopback port answers plain, detached, chunked and batched routes, copying
+    every reply, polled on this thread together with the batch endpoint and the client its event
+    loop drives."""
     var library = Library()
     var lines = stack_allocation[1, Int]().unsafe_origin_cast[MutAnyOrigin]()
     lines[] = 0
     var server_options = ServerOptions()
     server_options.log = Log.to[count_line](lines[])
-    var server = Server(library, [Interface("127.0.0.1:0", connections=8)], server_options)
+    var interface = Interface("127.0.0.1:0", connections=8)
+    interface.send_policy = SendPolicy.COPYING
+    var server = Server(library, [interface^], server_options)
     server.get["/hello", hello]()
     server.post["/echo", echo]()
     server.get["/missing", missing]()

@@ -122,7 +122,7 @@ struct NetworkInterfaceArguments(ImplicitlyCopyable):
     var max_request_bytes: c_size_t
     var reply_directories: Optional[Pointer[BytesView[ImmUntrackedOrigin], ImmUntrackedOrigin]]
     var reply_directories_count: c_size_t
-    var send_policy: c_int
+    var send_policy: SendPolicy
 
 
 @fieldwise_init
@@ -416,6 +416,21 @@ def _parts[
 
 
 @fieldwise_init
+struct SendPolicy(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
+    """How an interface sends replies of a page or more, `ucall_send_policy_t` in C."""
+
+    var code: c_int
+    """The raw `ucall_send_policy_t` value the ABI exchanges."""
+    comptime AUTOMATIC = Self(0)
+    """Copies to a peer on this host, whose delivery copies every send anyway, and pins the pages of
+    sends to every other peer until the kernel lets go of them."""
+    comptime ZERO_COPY = Self(1)
+    """Pins for every peer, as a test of the zero-copy path over loopback needs."""
+    comptime COPYING = Self(2)
+    """Copies for every peer."""
+
+
+@fieldwise_init
 struct Interface(Copyable, Movable):
     """One address the server answers on, with the security and admission limits of what arrives there.
 
@@ -450,6 +465,8 @@ struct Interface(Copyable, Movable):
     """The largest request head and buffered body; zero takes the largest socket receive buffer."""
     var reply_directories: List[String]
     """Directories the path parts of replies to this interface's requests resolve beneath, by position."""
+    var send_policy: SendPolicy
+    """How replies of a page or more leave; `AUTOMATIC` copies to peers on this host and pins for the rest."""
 
     def __init__(out self, address: String, *, connections: Int = 1024, event_loops: Int = 0):
         """An interface listening on `address` with the default security and limits.
@@ -473,6 +490,7 @@ struct Interface(Copyable, Movable):
         self.pipelined_requests = 0
         self.max_request_bytes = 0
         self.reply_directories = List[String]()
+        self.send_policy = SendPolicy.AUTOMATIC
 
 
 @fieldwise_init
@@ -770,8 +788,7 @@ struct Server:
                     c_size_t(interface.max_request_bytes),
                     _array(directories[index]),
                     c_size_t(len(directories[index])),
-                    # `ucall_send_policy_automatic_k`: copy to peers on this host, pin for the rest.
-                    c_int(0),
+                    interface.send_policy,
                 )
             )
         var tags = List[BytesView[ImmUntrackedOrigin]](capacity=len(options.metrics.tags))
@@ -1690,8 +1707,8 @@ struct DetachedRequest(Movable, RequestReads):
     `reply_parts`, `reply_stream` and `body_chunk`.
 
     It reads like the `Request` it came from, moves to any thread, and answers 500 when dropped
-    unreplied. Its replies hand back a `Deferred`, which stays deferred while a file or path part
-    still sends, and waiting on one belongs off the polling thread, as that thread is the one
+    unreplied. Its replies hand back a `Deferred`, which stays deferred while a memory, file or path
+    part still sends, and waiting on one belongs off the polling thread, as that thread is the one
     sending it.
     """
 
@@ -1771,8 +1788,8 @@ struct DetachedRequest(Movable, RequestReads):
         `Deferred` reports the cause. A refusal on return answers 500 before raising.
 
         Returns:
-            The reply, final at once for bytes alone and `DEFERRED` while a file or path part still
-            sends, constructed in the caller's place.
+            The reply, final at once for bytes alone and `DEFERRED` while a memory, file or path part
+            still sends, constructed in the caller's place.
 
         Raises:
             `Error` if the reply is refused or fails at once.
@@ -1899,7 +1916,8 @@ struct FileRange(ImplicitlyCopyable, TrivialRegisterPassable):
 
 @fieldwise_init
 struct ReplyPart[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, TrivialRegisterPassable):
-    """One part of a reply body, `ucall_reply_part_t` in C: bytes in memory, or a byte range of a file.
+    """One part of a reply body, `ucall_reply_part_t` in C: bytes copied now, bytes sent in place, or a
+    byte range of a file.
 
     Mojo has no unions, so the union's five words are spelled out, as the ABI lays them for each kind
     on the little-endian targets this binding runs on.
@@ -1909,7 +1927,7 @@ struct ReplyPart[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
     """
 
     var kind: c_int
-    """`ucall_reply_part_kind_t`: 0 for bytes, 1 for a file, 2 for a path."""
+    """`ucall_reply_part_kind_t`: 0 for bytes, 1 for a file, 2 for a path, 3 for memory."""
     var first: UInt64
     var second: UInt64
     var third: UInt64
@@ -1927,6 +1945,23 @@ struct ReplyPart[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
             The part.
         """
         return ReplyPart[bytes_origin](c_int(0), UInt64(Int(bytes.unsafe_ptr())), UInt64(len(bytes)), 0, 0, 0)
+
+    @staticmethod
+    def memory[memory_origin: ImmOrigin, //](bytes: Span[Byte, memory_origin]) -> ReplyPart[memory_origin]:
+        """Bytes the event loop sends in place after the call returns, without copying where the kernel
+        allows; under Noise they are sealed into the loop's own records before the call returns.
+
+        The origin keeps `bytes` alive only through the reply call, while the kernel may read them until
+        the reply is final, so the caller keeps them alive and unchanged until the `Deferred` that
+        reply or the stream's `end` returns is final.
+
+        Args:
+            bytes: The content.
+
+        Returns:
+            The part.
+        """
+        return ReplyPart[memory_origin](c_int(3), UInt64(Int(bytes.unsafe_ptr())), UInt64(len(bytes)), 0, 0, 0)
 
     @staticmethod
     def file[part_origin: ImmOrigin = ImmUntrackedOrigin](range: FileRange) -> ReplyPart[part_origin]:
@@ -1974,7 +2009,7 @@ struct ReplyPart[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
 
 struct ReplyStream(Movable):
     """A reply whose head left and whose body is appended part by part, from one thread at a time,
-    until `end`; dropping it ends it, waiting for its file parts to send."""
+    until `end`; dropping it ends it, waiting for its memory and file parts to send."""
 
     var _shared: ArcPointer[_ServerCore]
     """The server, kept alive while the stream is."""
@@ -1986,7 +2021,7 @@ struct ReplyStream(Movable):
         self._request = request
 
     def __deinit__(deinit self):
-        """Ends the body, waiting for its file parts. Calls `ucall_server_reply_end`."""
+        """Ends the body, waiting for its memory and file parts. Calls `ucall_server_reply_end`."""
         try:
             var ended = _end(self._shared[], self._request)
             ended.wait()
@@ -2019,8 +2054,8 @@ struct ReplyStream(Movable):
         """Ends the body, consuming the request whatever the outcome. Calls `ucall_server_reply_end`.
 
         Returns:
-            The end, `DEFERRED` while file or path parts still send, constructed in the caller's
-            place.
+            The end, `DEFERRED` while memory, file or path parts still send, constructed in the
+            caller's place.
 
         Raises:
             `Error` with `MALFORMED` for a body short of its declared Content-Length.

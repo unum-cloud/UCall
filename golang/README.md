@@ -86,6 +86,7 @@ An `Interface` is an address, optionally pinned to a Linux device, with its own 
 Once an interface holds its whole `Connections` budget, a new peer evicts the idle keep-alive connection that progressed least recently.
 A connection that has not yet carried a request is never idle in this sense, so it is never evicted: its peer may have sent that request already.
 `MaxRequestBytes` caps a request's head and buffered body, answering 413 past it, and `ReplyDirectories` names the directories path replies resolve beneath.
+`SendPolicy` picks how replies of a page or more leave: `SendPolicyAutomatic` copies to peers on this host and pins for the rest, `SendPolicyZeroCopy` pins for every peer and `SendPolicyCopying` copies for every peer.
 `ListenDescriptor` accepts on a listener another owner opened instead of binding an address, and never closes it.
 Port zero binds a free port, which `Server.Address` reports.
 
@@ -187,8 +188,9 @@ for detached := range handed {
 }
 ```
 
-`ReplyParts` concatenates `BytesPart`, `PathPart` and `FilePart` parts into one body whose Content-Length is measured from the files.
+`ReplyParts` concatenates `BytesPart`, `MemoryPart`, `PathPart` and `FilePart` parts into one body whose Content-Length is measured from the files.
 A path part resolves beneath the interface's `ReplyDirectories`, refusing absolute paths, `..` and links leading out, and a file part names the caller's unbuffered descriptor until the reply is final, while bytes and paths are copied before the call returns.
+A memory part is sent in place, so its bytes stay pinned and unchanged until the reply is final, and a stream holding one must reach `End` or `Close`.
 A missing, unreadable or too short file replaces the reply with 404, 416 or 500 before its head leaves, and the `Deferred` reports the cause.
 `Deferred.Status` polls, `Deferred.Wait` parks the goroutine in the library until the call is final, `Deferred.Close` waits and drops it, and a `Deferred` dropped without either is released by the collector once final.
 A refusal comes back as the error beside a nil `Deferred`, before anything is submitted.

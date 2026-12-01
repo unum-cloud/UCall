@@ -8,6 +8,7 @@ package ucall
 
 import (
 	"iter"
+	"runtime"
 	"runtime/cgo"
 	"time"
 	"unsafe"
@@ -73,6 +74,20 @@ import "C"
 
 // region: Options
 
+// SendPolicy is how an interface sends replies of a page or more.
+type SendPolicy int32
+
+// The send policies, the zero value telling peers on this host apart.
+const (
+	// SendPolicyAutomatic copies to a peer on this host, whose delivery copies every send anyway,
+	// and pins the pages of sends to every other peer until the kernel lets go of them.
+	SendPolicyAutomatic SendPolicy = C.ucall_send_policy_automatic_k
+	// SendPolicyZeroCopy pins for every peer, as a test of the zero-copy path over loopback needs.
+	SendPolicyZeroCopy SendPolicy = C.ucall_send_policy_zero_copy_k
+	// SendPolicyCopying copies for every peer.
+	SendPolicyCopying SendPolicy = C.ucall_send_policy_copying_k
+)
+
 // Interface is one address a server answers on, with the security and admission limits of the
 // connections arriving there, so one server answers plaintext on loopback and Noise on the wire.
 type Interface struct {
@@ -108,6 +123,8 @@ type Interface struct {
 	MaxRequestBytes uint
 	// ReplyDirectories are the directories path parts of replies resolve beneath, by position.
 	ReplyDirectories []string
+	// SendPolicy is how replies of a page or more leave.
+	SendPolicy SendPolicy
 }
 
 // NewInterface listens on address, admitting 1024 connections at once.
@@ -231,6 +248,7 @@ func (server *Server) lower(call *call, network *Interface) C.ucall_network_inte
 		max_request_bytes:          C.size_t(network.MaxRequestBytes),
 		reply_directories:          directories,
 		reply_directories_count:    directoriesCount,
+		send_policy:                C.ucall_send_policy_t(network.SendPolicy),
 	}
 }
 
@@ -419,36 +437,36 @@ func (server *Server) Stop() { C.ucall_server_stop(server.handle) }
 // EventLoopStatistics are the counters of one event loop since the server started; divided by
 // Requests, they price one call.
 type EventLoopStatistics struct {
-	Polls                 uint64
-	EmptyPolls            uint64
-	KernelEnters          uint64
-	Submissions           uint64
-	Completions           uint64
-	KernelEntries         uint64
-	Cancellations         uint64
-	Accepts               uint64
-	Requests              uint64
-	ReceiveRearms         uint64
-	BytesReceived         uint64
-	BytesSent             uint64
-	BytesCopied           uint64
-	ZeroCopySends         uint64
-	ZeroCopyFallbacks     uint64
-	CopyingSends          uint64
-	FileReadsAsynchronous uint64
-	FileReadsBlocking     uint64
-	BytesRead             uint64
-	FileWindowOverlaps    uint64
-	LingerResets          uint64
-	ReadyPasses           uint64
-	ReplicaDequeues       uint64
-	RefusedRequests       uint64
-	HandshakeFailures     uint64
-	AuthorizerRefusals    uint64
-	ShedConnections       uint64
-	WindowsUnpinned       uint64
-	ReceiveSlicesRefused  uint64
-	ReceivePoolBuffers    uint64
+	Polls                  uint64
+	EmptyPolls             uint64
+	KernelEnters           uint64
+	Submissions            uint64
+	Completions            uint64
+	KernelEntries          uint64
+	Cancellations          uint64
+	Accepts                uint64
+	Requests               uint64
+	ReceiveRearms          uint64
+	BytesReceived          uint64
+	BytesSent              uint64
+	BytesCopied            uint64
+	ZeroCopySends          uint64
+	ZeroCopyFallbacks      uint64
+	CopyingSends           uint64
+	FileReadsAsynchronous  uint64
+	FileReadsBlocking      uint64
+	BytesRead              uint64
+	FileWindowOverlaps     uint64
+	LingerResets           uint64
+	ReadyPasses            uint64
+	ReplicaDequeues        uint64
+	RefusedRequests        uint64
+	HandshakeFailures      uint64
+	AuthorizerRefusals     uint64
+	ShedConnections        uint64
+	WindowsUnpinned        uint64
+	ReceiveSlicesRefused   uint64
+	ReceivePoolBuffers     uint64
 	ReceivePoolBufferBytes uint64
 }
 
@@ -728,8 +746,9 @@ func (detached *DetachedRequest) Close() error {
 	return nil
 }
 
-// ReplyPart is one part of a reply body: bytes in memory, a range of the caller's unbuffered
-// descriptor, or a range of a file beneath one of the interface's reply directories.
+// ReplyPart is one part of a reply body: bytes copied now, bytes sent in place, a range of the
+// caller's unbuffered descriptor, or a range of a file beneath one of the interface's reply
+// directories.
 type ReplyPart struct {
 	kind       C.ucall_reply_part_kind_t
 	bytes      []byte
@@ -743,6 +762,13 @@ type ReplyPart struct {
 // BytesPart is bytes in memory, copied before the reply returns.
 func BytesPart(bytes []byte) ReplyPart {
 	return ReplyPart{kind: C.ucall_reply_part_bytes_k, bytes: bytes}
+}
+
+// MemoryPart is bytes the event loop sends in place after the call returns, without copying where
+// the kernel allows, so they stay unchanged until the reply is final; under Noise they are sealed
+// into the loop's own records before the call returns. The reply keeps them pinned until then.
+func MemoryPart(bytes []byte) ReplyPart {
+	return ReplyPart{kind: C.ucall_reply_part_memory_k, bytes: bytes}
 }
 
 // FileRange is a range of the caller's unbuffered descriptor, open until the reply is final.
@@ -800,8 +826,8 @@ func (call *call) parts(parts []ReplyPart) (*C.ucall_reply_part_t, C.size_t) {
 
 // ReplyParts answers with status, header lines and parts concatenated into the body, its length
 // measured from the files, and consumes the request. It is final at once for bytes alone, and with
-// a file or path part stays deferred until every part is sent; a part failing before the head left
-// replaces the reply with 404, 416 or 500, and the Deferred reports the cause.
+// a memory, file or path part stays deferred until every part is sent; a part failing before the
+// head left replaces the reply with 404, 416 or 500, and the Deferred reports the cause.
 func (detached *DetachedRequest) ReplyParts(status HTTPStatus, headers []string, parts []ReplyPart) (*Deferred[struct{}], error) {
 	deferred := new(Deferred[struct{}])
 	call := &deferred.call
@@ -859,10 +885,13 @@ func (detached *DetachedRequest) BodyChunk() (*Deferred[BodyChunk], error) {
 type ReplyStream struct {
 	server  C.ucall_server_t
 	request C.ucall_received_http_request_t
+	// memory holds the bytes of every memory part appended so far, which End hands to its Deferred.
+	memory []unsafe.Pointer
+	pinner runtime.Pinner
 }
 
 // Append queues parts on the body together, or none of them, failing with StatusWouldBlock while
-// the peer lags behind the parts already queued.
+// the peer lags behind the parts already queued. Memory parts stay pinned until End is final.
 func (stream *ReplyStream) Append(parts []ReplyPart) error {
 	var call callWithResult[struct{}]
 	lowered, loweredCount := call.parts(parts)
@@ -871,14 +900,28 @@ func (stream *ReplyStream) Append(parts []ReplyPart) error {
 		server: stream.server, outcome: call.outcome(), request: stream.request,
 		parts: lowered, parts_count: loweredCount}
 	C.ucall_server_reply_append(arguments)
-	_, err := block(&call, nil)
-	return err
+	if _, err := block(&call, nil); err != nil {
+		return err
+	}
+	for _, part := range parts {
+		if part.kind == C.ucall_reply_part_memory_k && len(part.bytes) != 0 {
+			data := unsafe.Pointer(unsafe.SliceData(part.bytes))
+			stream.pinner.Pin(data)
+			stream.memory = append(stream.memory, data)
+		}
+	}
+	return nil
 }
 
-// End ends the body, final once its file parts are sent.
+// End ends the body, final once its memory and file parts are sent.
 func (stream *ReplyStream) End() (*Deferred[struct{}], error) {
 	deferred := new(Deferred[struct{}])
 	call := &deferred.call
+	for _, data := range stream.memory {
+		call.pin(data)
+	}
+	stream.memory = nil
+	stream.pinner.Unpin()
 	arguments := open[C.ucall_server_reply_end_t](call)
 	*arguments = C.ucall_server_reply_end_t{
 		server: stream.server, outcome: call.outcome(), request: call.taken(&stream.request)}
@@ -886,7 +929,7 @@ func (stream *ReplyStream) End() (*Deferred[struct{}], error) {
 	return submitted(deferred, nil)
 }
 
-// Close ends a stream not yet ended and waits for its file parts. It is idempotent.
+// Close ends a stream not yet ended and waits for its memory and file parts. It is idempotent.
 func (stream *ReplyStream) Close() error {
 	if stream.request == nil {
 		return nil

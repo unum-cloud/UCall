@@ -5,6 +5,7 @@
 package ucall_test
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -186,16 +187,17 @@ func TestRegisteringTwiceFails(t *testing.T) {
 	}
 }
 
-// A detached request's file reply finishes on the polling goroutine, so a worker waits on it while
-// the route's handler stays registered: the wait claims nocallback, and a handler run inside it
-// would crash the process.
-func TestDetachedFileReply(t *testing.T) {
+// A detached request's file and memory replies finish on the polling goroutine, so a worker waits
+// on them while the route's handler stays registered: the wait claims nocallback, and a handler run
+// inside it would crash the process. Forced zero-copy sends pin the memory parts even on loopback.
+func TestDetachedPartsReply(t *testing.T) {
 	directory := t.TempDir()
 	if err := os.WriteFile(filepath.Join(directory, "clip"), []byte("frame"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	tensor := bytes.Repeat([]byte("0123456789abcdef"), 1<<16)
 	network := ucall.NewInterface("127.0.0.1:0")
-	network.ReplyDirectories = []string{directory}
+	network.ReplyDirectories, network.SendPolicy = []string{directory}, ucall.SendPolicyZeroCopy
 	handed := make(chan *ucall.DetachedRequest, 1)
 	url := serving(t, network, func(server *ucall.Server) {
 		if err := server.Get("/clip", func(request *ucall.Request) { handed <- request.Detach() }); err != nil {
@@ -204,23 +206,50 @@ func TestDetachedFileReply(t *testing.T) {
 	})
 	sent := make(chan error, 1)
 	go func() {
-		detached := <-handed
-		deferred, err := detached.ReplyParts(ucall.HTTPStatusOK, nil, []ucall.ReplyPart{ucall.BytesPart([]byte("key")), ucall.PathPart(ucall.PathRange{Path: "clip"})})
+		parts := []ucall.ReplyPart{ucall.BytesPart([]byte("key")), ucall.PathPart(ucall.PathRange{Path: "clip"}), ucall.MemoryPart(tensor)}
+		deferred, err := (<-handed).ReplyParts(ucall.HTTPStatusOK, nil, parts)
 		if err != nil {
 			sent <- err
 			return
 		}
-		t.Logf("the file reply polls %v before the wait", deferred.Status())
-		_, err = deferred.Wait()
+		t.Logf("the parts reply polls %v before the wait", deferred.Status())
+		if _, err = deferred.Wait(); err != nil {
+			sent <- err
+			return
+		}
+		stream, err := (<-handed).ReplyStream(ucall.HTTPStatusOK, nil)
+		if err != nil {
+			sent <- err
+			return
+		}
+		if err := stream.Append([]ucall.ReplyPart{ucall.MemoryPart(tensor), ucall.BytesPart([]byte("|"))}); err != nil {
+			sent <- err
+			return
+		}
+		ended, err := stream.End()
+		if err != nil {
+			sent <- err
+			return
+		}
+		_, err = ended.Wait()
 		sent <- err
 	}()
-	response, err := client(t, 1).Get(url + "/clip")
+	client := client(t, 1)
+	whole, err := client.Get(url + "/clip")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer response.Close()
-	if body := bodyOf(t, response); body != "keyframe" {
-		t.Fatalf("answered %q", body)
+	defer whole.Close()
+	if body := bodyOf(t, whole); body != "keyframe"+string(tensor) {
+		t.Fatalf("answered %d bytes", len(body))
+	}
+	streamed, err := client.Get(url + "/clip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer streamed.Close()
+	if body := bodyOf(t, streamed); body != string(tensor)+"|" {
+		t.Fatalf("streamed %d bytes", len(body))
 	}
 	if err := <-sent; err != nil {
 		t.Fatal(err)
