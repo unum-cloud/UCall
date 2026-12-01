@@ -5,8 +5,7 @@ include(FetchContent)
 FetchContent_Declare(
     mlkem_native
     GIT_REPOSITORY https://github.com/pq-code-package/mlkem-native.git
-    GIT_TAG v2.1.0
-    GIT_SHALLOW TRUE
+    GIT_TAG 4d69d6b0358e678e3a694ea1bb8404a41770f68e # v2.1.0
     EXCLUDE_FROM_ALL SYSTEM
 )
 FetchContent_MakeAvailable(mlkem_native)

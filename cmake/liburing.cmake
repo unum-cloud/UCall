@@ -6,8 +6,7 @@ include(FetchContent)
 FetchContent_Declare(
     liburing
     GIT_REPOSITORY https://github.com/axboe/liburing.git
-    GIT_TAG liburing-2.15
-    GIT_SHALLOW TRUE
+    GIT_TAG d41bf9220ec39277ff235379e9089d9e0fd6c2a5 # liburing-2.15
 )
 FetchContent_MakeAvailable(liburing)
 

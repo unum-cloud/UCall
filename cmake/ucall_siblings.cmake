@@ -48,21 +48,21 @@ set(SMASHTABLE_BUILD_SANITIZERS "${UCALL_BUILD_SANITIZERS}")
 # SmashTable: the route tables, connection pools and intrusive lists, header-only.
 ucall_sibling(
     stringzilla FETCHCONTENT_SOURCE_DIR_STRINGZILLA https://github.com/ashvardanian/StringZilla
-    bd9e05ef5d76ccdbdc1522e151533c0e6d501dde
+    bd9e05ef5d76ccdbdc1522e151533c0e6d501dde # 6.0.0-rc.1
 )
 ucall_sibling(
     forkunion FETCHCONTENT_SOURCE_DIR_FORKUNION https://github.com/ashvardanian/ForkUnion
-    2797304869337c41500e8e2d1ca9bbc278c351c5
+    2797304869337c41500e8e2d1ca9bbc278c351c5 # 4.0.0-rc.1
 )
 ucall_sibling(
     smashtable FETCHCONTENT_SOURCE_DIR_SMASHTABLE https://github.com/ashvardanian/SmashTable
-    36ec681da1874d63ef4b57114405df00e426728a
+    36ec681da1874d63ef4b57114405df00e426728a # 1.0.0-rc.1
 )
 
 # NumKong: the packed dot products only the inference example serves.
 if (UCALL_BUILD_EXAMPLES)
     ucall_sibling(
         numkong FETCHCONTENT_SOURCE_DIR_NUMKONG https://github.com/ashvardanian/NumKong
-        f85bdd47ca28d03c3c82716a1a1e44c465587928
+        f85bdd47ca28d03c3c82716a1a1e44c465587928 # 8.0.0-rc.1
     )
 endif ()
