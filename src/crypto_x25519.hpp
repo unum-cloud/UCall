@@ -812,7 +812,8 @@ inline static void fixed_base_select(edwards_niels<field_type_>& out, std::uint8
     // Digit zero selects nothing and leaves the identity, (1, 1, 0).
     std::uint8_t chosen[3][x25519_key_size_k] {{1}, {1}, {0}};
     for (std::size_t index = 0; index != x25519_fixed_base_t::multiples_k; ++index) {
-        std::uint64_t const matched = value_barrier(((magnitude ^ (index + 1)) - 1) >> 63);
+        std::uint64_t const difference = magnitude ^ (index + 1);
+        std::uint64_t const matched = value_barrier((difference - 1) >> 63);
         std::uint8_t const mask = static_cast<std::uint8_t>(0 - matched);
         for (std::size_t coordinate = 0; coordinate != 3; ++coordinate)
             for (std::size_t offset = 0; offset != x25519_key_size_k; ++offset)
