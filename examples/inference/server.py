@@ -29,8 +29,8 @@ def build_server(arguments: argparse.Namespace) -> ucall.Server:
         ucall.Interface(
             f"127.0.0.1:{arguments.port}",
             event_loops=arguments.threads,
-            connections=arguments.connections,
-            pipelined_requests=arguments.pipelined_requests,
+            max_concurrent_connections=arguments.connections,
+            max_pipelined_requests=arguments.pipelined_requests,
         ),
         backend=arguments.backend,
     )

@@ -108,7 +108,7 @@ def loopback() -> Callable[..., ucall.Interface]:
     """Makes interfaces on a free loopback port, eight connections unless the case asks otherwise."""
 
     def interface(**options: object) -> ucall.Interface:
-        return ucall.Interface("127.0.0.1:0", **{"connections": 8, **options})
+        return ucall.Interface("127.0.0.1:0", **{"max_concurrent_connections": 8, **options})
 
     return interface
 

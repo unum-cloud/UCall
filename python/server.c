@@ -47,10 +47,10 @@ typedef struct Interface {
     Py_ssize_t event_loops;
 
     /** The open-connection budget. */
-    Py_ssize_t connections;
+    Py_ssize_t max_concurrent_connections;
 
     /** The requests one connection holds at once; zero means one. */
-    Py_ssize_t pipelined_requests;
+    Py_ssize_t max_pipelined_requests;
 
     /** The largest request head and buffered body; zero takes the kernel's receive buffer. */
     Py_ssize_t max_request_bytes;
@@ -63,8 +63,8 @@ static char const doc_Interface[] =                                             
     "Interface(address=\"\", *, descriptor=None, device_name=None, security=Security.NONE,\n"       //
     "    noise_private_key=None, peer_authorizer=None, noise_peer_key=None,\n"                      //
     "    noise_pre_shared_key=None, key_exchange=KeyExchange.X25519_MLKEM768, event_loops=0,\n"     //
-    "    connections=1024, pipelined_requests=0, max_request_bytes=0, reply_directories=(),\n"      //
-    "    send_policy=SendPolicy.AUTOMATIC)\n"                                                       //
+    "    max_concurrent_connections=1024, max_pipelined_requests=0, max_request_bytes=0,\n"         //
+    "    reply_directories=(), send_policy=SendPolicy.AUTOMATIC)\n"                                 //
     "\n"                                                                                            //
     "One address a server answers on, with the security and admission of what arrives there.\n"     //
     "\n"                                                                                            //
@@ -88,8 +88,8 @@ static char const doc_Interface[] =                                             
     "    Defaults to `KeyExchange.X25519_MLKEM768`.\n"                                              //
     "  event_loops (int, optional): Loops accepting here; 0 takes one for an address and one per\n" //
     "    receive queue for a device.\n"                                                             //
-    "  connections (int, optional): Connections open at once. Defaults to 1024.\n"                  //
-    "  pipelined_requests (int, optional): Requests one connection holds before the server\n"       //
+    "  max_concurrent_connections (int, optional): Connections open at once. Defaults to 1024.\n"   //
+    "  max_pipelined_requests (int, optional): Requests one connection holds before the server\n"   //
     "    stops reading from it; 0 means one.\n"                                                     //
     "  max_request_bytes (int, optional): The largest request head and buffered body, past which\n" //
     "    the reply is 413; 0 takes the largest receive buffer the kernel grants a socket.\n"        //
@@ -104,8 +104,9 @@ static char const doc_Interface[] =                                             
     "    `send_policy`.\n"                                                                          //
     "\n"                                                                                            //
     "Example:\n"                                                                                    //
-    "  >>> interface = ucall.Interface(\"127.0.0.1:0\", connections=64, pipelined_requests=16)\n"   //
-    "  >>> interface.connections, interface.security\n"                                             //
+    "  >>> interface = ucall.Interface(\"127.0.0.1:0\", max_concurrent_connections=64,\n"           //
+    "  ...     max_pipelined_requests=16)\n"                                                        //
+    "  >>> interface.max_concurrent_connections, interface.security\n"                              //
     "  (64, <Security.NONE: 0>)";
 
 /** The reply directories as a tuple of @c os.fspath results, each a @c str or a @c bytes. */
@@ -130,8 +131,8 @@ static PyObject* interface_directories(PyObject* object) {
 static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObject* keywords) {
     PyObject *address = NULL, *descriptor = NULL, *device_name = NULL, *security = NULL, *noise_private_key = NULL,
              *peer_authorizer = NULL, *noise_peer_key = NULL, *noise_pre_shared_key = NULL, *key_exchange = NULL,
-             *event_loops = NULL, *connections = NULL, *pipelined_requests = NULL, *max_request_bytes = NULL,
-             *reply_directories = NULL, *send_policy = NULL;
+             *event_loops = NULL, *max_concurrent_connections = NULL, *max_pipelined_requests = NULL,
+             *max_request_bytes = NULL, *reply_directories = NULL, *send_policy = NULL;
     ucall_py_argument_t const arguments[] = {
         {"address", &address},
         {"descriptor", &descriptor},
@@ -143,8 +144,8 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
         {"noise_pre_shared_key", &noise_pre_shared_key},
         {"key_exchange", &key_exchange},
         {"event_loops", &event_loops},
-        {"connections", &connections},
-        {"pipelined_requests", &pipelined_requests},
+        {"max_concurrent_connections", &max_concurrent_connections},
+        {"max_pipelined_requests", &max_pipelined_requests},
         {"max_request_bytes", &max_request_bytes},
         {"reply_directories", &reply_directories},
         {"send_policy", &send_policy},
@@ -201,8 +202,8 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
             0 ||
         ucall_py_enum_from_object(send_policy, "send_policy", &ucall_py_send_policy_enum, &send_policy_value) != 0 ||
         ucall_py_size_from_object(event_loops, "event_loops", &loops) != 0 ||
-        ucall_py_size_from_object(connections, "connections", &budget) != 0 ||
-        ucall_py_size_from_object(pipelined_requests, "pipelined_requests", &pipelined) != 0 ||
+        ucall_py_size_from_object(max_concurrent_connections, "max_concurrent_connections", &budget) != 0 ||
+        ucall_py_size_from_object(max_pipelined_requests, "max_pipelined_requests", &pipelined) != 0 ||
         ucall_py_size_from_object(max_request_bytes, "max_request_bytes", &request_bytes) != 0)
         return NULL;
     PyObject* const directories = interface_directories(reply_directories);
@@ -230,8 +231,8 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
     self->key_exchange = (ucall_key_exchange_t)key_exchange_value;
     self->send_policy = (ucall_send_policy_t)send_policy_value;
     self->event_loops = (Py_ssize_t)loops;
-    self->connections = (Py_ssize_t)budget;
-    self->pipelined_requests = (Py_ssize_t)pipelined;
+    self->max_concurrent_connections = (Py_ssize_t)budget;
+    self->max_pipelined_requests = (Py_ssize_t)pipelined;
     self->max_request_bytes = (Py_ssize_t)request_bytes;
     return (PyObject*)self;
 }
@@ -273,8 +274,9 @@ static PyObject* Interface_get_send_policy(Interface* self, [[maybe_unused]] voi
 static PyMemberDef Interface_members[] = {
     {"address", Py_T_OBJECT_EX, offsetof(Interface, address), Py_READONLY, "The \"host:port\" to listen on."},
     {"event_loops", Py_T_PYSSIZET, offsetof(Interface, event_loops), Py_READONLY, "Requested loops; 0 chooses."},
-    {"connections", Py_T_PYSSIZET, offsetof(Interface, connections), Py_READONLY, "Connections open at once."},
-    {"pipelined_requests", Py_T_PYSSIZET, offsetof(Interface, pipelined_requests), Py_READONLY,
+    {"max_concurrent_connections", Py_T_PYSSIZET, offsetof(Interface, max_concurrent_connections), Py_READONLY,
+     "Connections open at once."},
+    {"max_pipelined_requests", Py_T_PYSSIZET, offsetof(Interface, max_pipelined_requests), Py_READONLY,
      "Requests one connection holds at once; 0 means one."},
     {"max_request_bytes", Py_T_PYSSIZET, offsetof(Interface, max_request_bytes), Py_READONLY,
      "The largest request head and buffered body; 0 takes the kernel's receive buffer."},
@@ -1524,19 +1526,16 @@ static void Deferred_dealloc(Deferred* self) {
     PyObject_Free(self);
 }
 
-static char const doc_Deferred_status[] =                                        //
-    "status() -> Status\n"                                                       //
-    "\n"                                                                         //
-    "Reads the reply's outcome without waiting.\n"                               //
-    "\n"                                                                         //
-    "Returns:\n"                                                                 //
-    "  Status: `Status.DEFERRED` while parts still send, then the final one.\n"  //
-    "\n"                                                                         //
-    "Example:\n"                                                                 //
-    "  >>> deferred.status() in [ucall.Status.DEFERRED, ucall.Status.SUCCESS]\n" //
+static char const doc_Deferred_status[] =                                      //
+    "The reply's outcome, read without waiting.\n"                             //
+    "\n"                                                                       //
+    "`Status.DEFERRED` while parts still send, then the final one.\n"          //
+    "\n"                                                                       //
+    "Example:\n"                                                               //
+    "  >>> deferred.status in [ucall.Status.DEFERRED, ucall.Status.SUCCESS]\n" //
     "  True";
 
-static PyObject* Deferred_status(Deferred* self, [[maybe_unused]] PyObject* unused) {
+static PyObject* Deferred_status(Deferred* self, [[maybe_unused]] void* closure) {
     return ucall_py_enum_to_object(&ucall_py_status_enum, (long)ucall_outcome_status(&self->outcome));
 }
 
@@ -1568,7 +1567,7 @@ static PyObject* deferred_pending(Deferred* self, [[maybe_unused]] PyObject* unu
 static PyMethodDef deferred_pending_method = {"pending", (PyCFunction)deferred_pending, METH_NOARGS, NULL};
 
 /** The coroutine @c ucall._until_final makes of @p pending and @p finish, bound methods of one
- *  owner: it polls @p pending with a backoff, so no thread waits on the library. */
+ *  owner: it polls @p pending once per loop turn, so no thread waits on the library. */
 PyObject* ucall_py_until_final(PyObject* pending, PyObject* finish) {
     PyObject* const package = PyImport_ImportModule("ucall");
     PyObject* const coroutine = package ? PyObject_CallMethod(package, "_until_final", "OO", pending, finish) : NULL;
@@ -1591,8 +1590,12 @@ static PyObject* Deferred_await(Deferred* self) {
 
 static PyAsyncMethods Deferred_async = {.am_await = (unaryfunc)Deferred_await};
 
+static PyGetSetDef Deferred_getset[] = {
+    {"status", (getter)Deferred_status, NULL, doc_Deferred_status, NULL},
+    {NULL, NULL, NULL, NULL, NULL},
+};
+
 static PyMethodDef Deferred_methods[] = {
-    {"status", (PyCFunction)Deferred_status, METH_NOARGS, doc_Deferred_status},
     {"wait", (PyCFunction)Deferred_wait, METH_NOARGS, doc_Deferred_wait},
     {NULL, NULL, 0, NULL},
 };
@@ -1616,6 +1619,7 @@ PyTypeObject DeferredType = {
     .tp_dealloc = (destructor)Deferred_dealloc,
     .tp_as_async = &Deferred_async,
     .tp_methods = Deferred_methods,
+    .tp_getset = Deferred_getset,
 };
 
 #pragma endregion Deferred Replies
@@ -2989,8 +2993,8 @@ static PyObject* Server_new(PyTypeObject* type, PyObject* positional, PyObject* 
         if (source->noise_pre_shared_key)
             target->noise_pre_shared_key = (ucall_noise_key_t const*)PyBytes_AS_STRING(source->noise_pre_shared_key);
         target->event_loops = (size_t)source->event_loops;
-        target->max_concurrent_connections = (size_t)source->connections;
-        target->max_pipelined_requests = (size_t)source->pipelined_requests;
+        target->max_concurrent_connections = (size_t)source->max_concurrent_connections;
+        target->max_pipelined_requests = (size_t)source->max_pipelined_requests;
         target->max_request_bytes = (size_t)source->max_request_bytes;
         target->reply_directories = directory;
         target->reply_directories_count = (size_t)PyTuple_GET_SIZE(source->reply_directories);
@@ -3049,7 +3053,7 @@ static void Server_dealloc(Server* self) {
 }
 
 static char const doc_Server_add_endpoint[] =                                                          //
-    "add_endpoint(path, verb, handler, /, body=BodyDelivery.BUFFERED) -> Callable\n"                   //
+    "add_endpoint(path, verb, handler, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable\n"       //
     "\n"                                                                                               //
     "Routes `verb` requests matching the URI template `path` to `handler`, on the polling thread.\n"   //
     "\n"                                                                                               //
@@ -3064,8 +3068,9 @@ static char const doc_Server_add_endpoint[] =                                   
     "  path (str): A URI template such as `/users/{name}` or `/files/{*path}`.\n"                      //
     "  verb (Verb): The method to answer; `Verb.ANY` answers every one.\n"                             //
     "  handler (Callable): The function to route to.\n"                                                //
-    "  body (BodyDelivery, optional): `BodyDelivery.STREAMED` runs the handler once the headers\n"     //
-    "    arrived, its body pulled through `DetachedRequest.body_chunks`. Defaults to buffered.\n"      //
+    "  body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` runs the handler once the\n"    //
+    "    headers arrived, its body pulled through `DetachedRequest.body_chunks`. Defaults to\n"        //
+    "    buffered.\n"                                                                                  //
     "\n"                                                                                               //
     "Returns:\n"                                                                                       //
     "  Callable: `handler` itself.\n"                                                                  //
@@ -3081,14 +3086,18 @@ static char const doc_Server_add_endpoint[] =                                   
     "  True";
 
 static PyObject* Server_add_endpoint(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
-    PyObject *path = NULL, *verb = NULL, *handler = NULL, *body = NULL;
-    ucall_py_argument_t const arguments[] = {{"path", &path}, {"verb", &verb}, {"handler", &handler}, {"body", &body}};
+    PyObject *path = NULL, *verb = NULL, *handler = NULL, *body_delivery = NULL;
+    ucall_py_argument_t const arguments[] = {{"path", &path},
+                                             {"verb", &verb},
+                                             {"handler", &handler},
+                                             {"body_delivery", &body_delivery}};
     if (ucall_py_parse_fast("add_endpoint", values, count, names, 3, 3, arguments, 4) != 0) return NULL;
     ucall_bytes_view_t template_view;
-    int verb_value = 0, body_value = ucall_body_delivery_buffered_k;
+    int verb_value = 0, body_delivery_value = ucall_body_delivery_buffered_k;
     if (ucall_py_text_from_object(path, "path", &template_view) != 0 ||
         ucall_py_enum_from_object(verb, "verb", &ucall_py_verb_enum, &verb_value) != 0 ||
-        ucall_py_enum_from_object(body, "body", &ucall_py_body_delivery_enum, &body_value) != 0)
+        ucall_py_enum_from_object(body_delivery, "body_delivery", &ucall_py_body_delivery_enum, &body_delivery_value) !=
+            0)
         return NULL;
     if (!PyCallable_Check(handler))
         return PyErr_Format(PyExc_TypeError, "'handler' must be callable, got %s", Py_TYPE(handler)->tp_name);
@@ -3111,7 +3120,7 @@ static PyObject* Server_add_endpoint(Server* self, PyObject* const* values, Py_s
         (ucall_verb_t)verb_value,
         callback,
         endpoint,
-        (ucall_body_delivery_t)body_value,
+        (ucall_body_delivery_t)body_delivery_value,
     };
     ucall_server_add_http_endpoint(&add);
     int const added = ucall_py_raise_outcome(&outcome) == 0 && PyList_Append(self->endpoints, (PyObject*)endpoint) == 0;
@@ -3244,14 +3253,14 @@ static PyObject* registration_decorator(Server* self, char const* method, PyObje
 }
 
 /** The decorator registering a handler for @p verb, or @p verb_value without one, at @p path. */
-static PyObject* server_route(Server* self, PyObject* path, PyObject* verb, int verb_value, PyObject* body) {
+static PyObject* server_route(Server* self, PyObject* path, PyObject* verb, int verb_value, PyObject* body_delivery) {
     ucall_bytes_view_t template_view;
     if (ucall_py_text_from_object(path, "path", &template_view) != 0 ||
         ucall_py_enum_from_object(verb, "verb", &ucall_py_verb_enum, &verb_value) != 0)
         return NULL;
     PyObject* const member = ucall_py_enum_to_object(&ucall_py_verb_enum, verb_value);
-    PyObject* const keywords = member && body ? Py_BuildValue("{sO}", "body", body) : NULL;
-    PyObject* const decorator = member && (keywords || !body)
+    PyObject* const keywords = member && body_delivery ? Py_BuildValue("{sO}", "body_delivery", body_delivery) : NULL;
+    PyObject* const decorator = member && (keywords || !body_delivery)
                                     ? registration_decorator(self, "add_endpoint", path, member, keywords)
                                     : NULL;
     Py_XDECREF(keywords);
@@ -3262,136 +3271,136 @@ static PyObject* server_route(Server* self, PyObject* path, PyObject* verb, int 
 /** Parses @c get and its siblings, which differ only in @p verb. */
 static PyObject* server_route_verb(Server* self, char const* name, ucall_verb_t verb, PyObject* const* values,
                                    Py_ssize_t count, PyObject* names) {
-    PyObject *path = NULL, *body = NULL;
-    ucall_py_argument_t const arguments[] = {{"path", &path}, {"body", &body}};
+    PyObject *path = NULL, *body_delivery = NULL;
+    ucall_py_argument_t const arguments[] = {{"path", &path}, {"body_delivery", &body_delivery}};
     if (ucall_py_parse_fast(name, values, count, names, 1, 1, arguments, 2) != 0) return NULL;
-    return server_route(self, path, NULL, verb, body);
+    return server_route(self, path, NULL, verb, body_delivery);
 }
 
-static char const doc_Server_route[] =                                                           //
-    "route(path, verb=Verb.GET, *, body=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"            //
-    "\n"                                                                                         //
-    "Registers the decorated function for `verb` requests matching the URI template `path`.\n"   //
-    "\n"                                                                                         //
-    "Args:\n"                                                                                    //
-    "  path (str): A URI template such as \"/users/{name}\".\n"                                  //
-    "  verb (Verb, optional): The method to answer. Defaults to `Verb.GET`.\n"                   //
-    "  body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n"      //
-    "\n"                                                                                         //
-    "Returns:\n"                                                                                 //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n" //
-    "\n"                                                                                         //
-    "Example:\n"                                                                                 //
-    "  >>> @server.route(\"/anything\", ucall.Verb.ANY)\n"                                       //
-    "  ... def anything(request: ucall.Request):\n"                                              //
+static char const doc_Server_route[] =                                                               //
+    "route(path, verb=Verb.GET, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"       //
+    "\n"                                                                                             //
+    "Registers the decorated function for `verb` requests matching the URI template `path`.\n"       //
+    "\n"                                                                                             //
+    "Args:\n"                                                                                        //
+    "  path (str): A URI template such as \"/users/{name}\".\n"                                      //
+    "  verb (Verb, optional): The method to answer. Defaults to `Verb.GET`.\n"                       //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
+    "\n"                                                                                             //
+    "Returns:\n"                                                                                     //
+    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> @server.route(\"/anything\", ucall.Verb.ANY)\n"                                           //
+    "  ... def anything(request: ucall.Request):\n"                                                  //
     "  ...     return request.verb.name";
 
 static PyObject* Server_route(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
-    PyObject *path = NULL, *verb = NULL, *body = NULL;
-    ucall_py_argument_t const arguments[] = {{"path", &path}, {"verb", &verb}, {"body", &body}};
+    PyObject *path = NULL, *verb = NULL, *body_delivery = NULL;
+    ucall_py_argument_t const arguments[] = {{"path", &path}, {"verb", &verb}, {"body_delivery", &body_delivery}};
     if (ucall_py_parse_fast("route", values, count, names, 1, 2, arguments, 3) != 0) return NULL;
-    return server_route(self, path, verb, ucall_verb_get_k, body);
+    return server_route(self, path, verb, ucall_verb_get_k, body_delivery);
 }
 
-static char const doc_Server_get[] =                                                             //
-    "get(path, /, *, body=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                          //
-    "\n"                                                                                         //
-    "Registers the decorated function for GET requests matching the URI template `path`.\n"      //
-    "\n"                                                                                         //
-    "Args:\n"                                                                                    //
-    "  path (str): A URI template such as \"/users/{name}\".\n"                                  //
-    "  body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n"      //
-    "\n"                                                                                         //
-    "Returns:\n"                                                                                 //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n" //
-    "\n"                                                                                         //
-    "Example:\n"                                                                                 //
-    "  >>> @server.get(\"/users/{name}\")\n"                                                     //
-    "  ... def user(name: str, verbose: bool = False):\n"                                        //
+static char const doc_Server_get[] =                                                                 //
+    "get(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                     //
+    "\n"                                                                                             //
+    "Registers the decorated function for GET requests matching the URI template `path`.\n"          //
+    "\n"                                                                                             //
+    "Args:\n"                                                                                        //
+    "  path (str): A URI template such as \"/users/{name}\".\n"                                      //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
+    "\n"                                                                                             //
+    "Returns:\n"                                                                                     //
+    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> @server.get(\"/users/{name}\")\n"                                                         //
+    "  ... def user(name: str, verbose: bool = False):\n"                                            //
     "  ...     return {\"name\": name, \"verbose\": verbose}";
 
 static PyObject* Server_get(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return server_route_verb(self, "get", ucall_verb_get_k, values, count, names);
 }
 
-static char const doc_Server_post[] =                                                            //
-    "post(path, /, *, body=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                         //
-    "\n"                                                                                         //
-    "Registers the decorated function for POST requests matching the URI template `path`.\n"     //
-    "\n"                                                                                         //
-    "Args:\n"                                                                                    //
-    "  path (str): A URI template such as \"/sum\".\n"                                           //
-    "  body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n"      //
-    "\n"                                                                                         //
-    "Returns:\n"                                                                                 //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n" //
-    "\n"                                                                                         //
-    "Example:\n"                                                                                 //
-    "  >>> @server.post(\"/sum\")\n"                                                             //
-    "  ... def sum(a: int, b: float = 0.5):\n"                                                   //
+static char const doc_Server_post[] =                                                                //
+    "post(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                    //
+    "\n"                                                                                             //
+    "Registers the decorated function for POST requests matching the URI template `path`.\n"         //
+    "\n"                                                                                             //
+    "Args:\n"                                                                                        //
+    "  path (str): A URI template such as \"/sum\".\n"                                               //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
+    "\n"                                                                                             //
+    "Returns:\n"                                                                                     //
+    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> @server.post(\"/sum\")\n"                                                                 //
+    "  ... def sum(a: int, b: float = 0.5):\n"                                                       //
     "  ...     return a + b";
 
 static PyObject* Server_post(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return server_route_verb(self, "post", ucall_verb_post_k, values, count, names);
 }
 
-static char const doc_Server_put[] =                                                             //
-    "put(path, /, *, body=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                          //
-    "\n"                                                                                         //
-    "Registers the decorated function for PUT requests matching the URI template `path`.\n"      //
-    "\n"                                                                                         //
-    "Args:\n"                                                                                    //
-    "  path (str): A URI template such as `/files/{*path}`.\n"                                   //
-    "  body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n"      //
-    "\n"                                                                                         //
-    "Returns:\n"                                                                                 //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n" //
-    "\n"                                                                                         //
-    "Example:\n"                                                                                 //
-    "  >>> @server.put(\"/files/{*path}\")\n"                                                    //
-    "  ... def store(request: ucall.Request):\n"                                                 //
+static char const doc_Server_put[] =                                                                 //
+    "put(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                     //
+    "\n"                                                                                             //
+    "Registers the decorated function for PUT requests matching the URI template `path`.\n"          //
+    "\n"                                                                                             //
+    "Args:\n"                                                                                        //
+    "  path (str): A URI template such as `/files/{*path}`.\n"                                       //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
+    "\n"                                                                                             //
+    "Returns:\n"                                                                                     //
+    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> @server.put(\"/files/{*path}\")\n"                                                        //
+    "  ... def store(request: ucall.Request):\n"                                                     //
     "  ...     return len(request.body)";
 
 static PyObject* Server_put(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return server_route_verb(self, "put", ucall_verb_put_k, values, count, names);
 }
 
-static char const doc_Server_delete[] =                                                          //
-    "delete(path, /, *, body=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                       //
-    "\n"                                                                                         //
-    "Registers the decorated function for DELETE requests matching the URI template `path`.\n"   //
-    "\n"                                                                                         //
-    "Args:\n"                                                                                    //
-    "  path (str): A URI template such as `/files/{*path}`.\n"                                   //
-    "  body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n"      //
-    "\n"                                                                                         //
-    "Returns:\n"                                                                                 //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n" //
-    "\n"                                                                                         //
-    "Example:\n"                                                                                 //
-    "  >>> @server.delete(\"/files/{*path}\")\n"                                                 //
-    "  ... def remove(path: str):\n"                                                             //
+static char const doc_Server_delete[] =                                                              //
+    "delete(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                  //
+    "\n"                                                                                             //
+    "Registers the decorated function for DELETE requests matching the URI template `path`.\n"       //
+    "\n"                                                                                             //
+    "Args:\n"                                                                                        //
+    "  path (str): A URI template such as `/files/{*path}`.\n"                                       //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
+    "\n"                                                                                             //
+    "Returns:\n"                                                                                     //
+    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> @server.delete(\"/files/{*path}\")\n"                                                     //
+    "  ... def remove(path: str):\n"                                                                 //
     "  ...     return None";
 
 static PyObject* Server_delete(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return server_route_verb(self, "delete", ucall_verb_delete_k, values, count, names);
 }
 
-static char const doc_Server_patch[] =                                                           //
-    "patch(path, /, *, body=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                        //
-    "\n"                                                                                         //
-    "Registers the decorated function for PATCH requests matching the URI template `path`.\n"    //
-    "\n"                                                                                         //
-    "Args:\n"                                                                                    //
-    "  path (str): A URI template such as \"/users/{name}\".\n"                                  //
-    "  body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n"      //
-    "\n"                                                                                         //
-    "Returns:\n"                                                                                 //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n" //
-    "\n"                                                                                         //
-    "Example:\n"                                                                                 //
-    "  >>> @server.patch(\"/users/{name}\")\n"                                                   //
-    "  ... def rename(name: str, alias: str):\n"                                                 //
+static char const doc_Server_patch[] =                                                               //
+    "patch(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                   //
+    "\n"                                                                                             //
+    "Registers the decorated function for PATCH requests matching the URI template `path`.\n"        //
+    "\n"                                                                                             //
+    "Args:\n"                                                                                        //
+    "  path (str): A URI template such as \"/users/{name}\".\n"                                      //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
+    "\n"                                                                                             //
+    "Returns:\n"                                                                                     //
+    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> @server.patch(\"/users/{name}\")\n"                                                       //
+    "  ... def rename(name: str, alias: str):\n"                                                     //
     "  ...     return f\"{name} is {alias}\"";
 
 static PyObject* Server_patch(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {

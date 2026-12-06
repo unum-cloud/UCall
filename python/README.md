@@ -30,7 +30,7 @@ def hello(name: str):
 
 runner = threading.Thread(target=server.run)
 runner.start()
-client = ucall.Client(connections=1)
+client = ucall.Client(max_concurrent_connections=1)
 response = client.get(f"http://{server.addresses[0]}/hello/world")
 server.stop()
 runner.join()
@@ -45,8 +45,8 @@ assert bytes(response.body) == b"Hello, world"
 The ceiling caps the CPU class rather than demanding it: the newest compiled class fitting both it and the machine runs, and `server.cpu_class_ceiling` reports that class.
 An `Interface` is an address, optionally pinned to a Linux device, with its own security and admission limits, so one server answers plaintext on loopback and Noise on the wire at once.
 `server.memory_domains` reports the NUMA node the kernel ties each interface's device to, or -1, so the application inits and polls from threads there; UCall places nothing by it.
-It admits 1024 connections by default and reads one request per connection at a time unless `pipelined_requests` allows more, while replies still leave in request order.
-Once an interface holds its whole `connections=` budget, a new peer evicts the idle keep-alive connection that progressed least recently.
+It admits 1024 connections by default and reads one request per connection at a time unless `max_pipelined_requests` allows more, while replies still leave in request order.
+Once an interface holds its whole `max_concurrent_connections=` budget, a new peer evicts the idle keep-alive connection that progressed least recently.
 A connection that has not yet carried a request is never idle in this sense, so it is never evicted: its peer may have sent that request already.
 `max_request_bytes=` answers 413 past its size, `reply_directories=` names the directories a `ucall.Path` part resolves beneath, and `descriptor=` takes a listening socket that systemd or a supervisor opened in place of an address, which the server never closes.
 Without interfaces the server answers on `ucall.DEFAULT_ADDRESS`, "127.0.0.1:8545", and port zero binds a free port, which `server.addresses` reports.
@@ -54,8 +54,8 @@ Without interfaces the server answers on `ucall.DEFAULT_ADDRESS`, "127.0.0.1:854
 ```python
 import ucall
 
-public = ucall.Interface("0.0.0.0:0", event_loops=4, connections=16_384, pipelined_requests=16)
-health = ucall.Interface("127.0.0.1:0", connections=4)
+public = ucall.Interface("0.0.0.0:0", event_loops=4, max_concurrent_connections=16_384, max_pipelined_requests=16)
+health = ucall.Interface("127.0.0.1:0", max_concurrent_connections=4)
 server = ucall.Server(public, health, backend="automatic", cpu_class_ceiling=ucall.CPUClass.SERIAL)
 print(f"{server.event_loops} event loops on {server.backend.name} with {server.cpu_class_ceiling.name} kernels")
 
@@ -184,7 +184,7 @@ def video(request: ucall.Request):
 `reply_parts` concatenates bytes-like objects, `ucall.Path(directory, path, offset=0, length=0)` and `ucall.File(descriptor, offset=0, length=0)` into one body whose Content-Length is measured from the files.
 A `Path` resolves beneath the named `reply_directories` entry, and the event loop opens, reads and closes it unbuffered.
 A `File` is the caller's regular file opened with `os.O_DIRECT`, or an object whose `fileno()` answers one; UCall never closes it, and the `Deferred` keeps it open until the reply is final.
-`deferred.status()` reads the outcome without waiting, `deferred.wait()` blocks without the interpreter lock and raises the failure, such as `Status.NOT_FOUND` after a 404, and `await deferred` polls the status between the loop's other tasks, backing off from 1 µs to 1 ms, so no thread waits on it.
+`deferred.status` reads the outcome without waiting, `deferred.wait()` blocks without the interpreter lock and raises the failure, such as `Status.NOT_FOUND` after a 404, and `await deferred` re-polls the status on the next turn of the running loop through `loop.call_soon`, never sleeping, so no thread waits on it.
 Releasing an unfinished `Deferred` waits for it, which is why only a detached request makes one.
 
 ### Streaming a Reply
@@ -216,12 +216,12 @@ def store(detached: ucall.DetachedRequest):
     detached.reply(digest.hexdigest().encode())
 
 
-@server.post("/uploads", body=ucall.BodyDelivery.STREAMED)
+@server.post("/uploads", body_delivery=ucall.BodyDelivery.STREAMED)
 def upload(request: ucall.Request):
     workers.submit(store, request.detach())
 ```
 
-An endpoint registered with `body=ucall.BodyDelivery.STREAMED`, on `add_endpoint`, `route` and every verb decorator, runs its handler once the headers arrived.
+An endpoint registered with `body_delivery=ucall.BodyDelivery.STREAMED`, on `add_endpoint`, `route` and every verb decorator, runs its handler once the headers arrived.
 `body_chunks()` yields each chunk as a `memoryview` valid until the next pull, which releases it, and waits for bytes without the interpreter lock.
 `async for` over it returns a chunk already decoded at once and polls for one still arriving between the loop's other tasks, as `await deferred` does.
 
@@ -235,7 +235,7 @@ import time
 
 import ucall
 
-server = ucall.Server(ucall.Interface("127.0.0.1:0", pipelined_requests=8))
+server = ucall.Server(ucall.Interface("127.0.0.1:0", max_pipelined_requests=8))
 
 
 @server.pooled_batch("/infer", min_size=16, max_size=64, max_latency_microseconds=2_000)
@@ -270,14 +270,14 @@ The queue holds as many requests as the interfaces admit at once, connections ti
 ## Calling
 
 A `Client` submits calls without driving the network, and polls to drive them and collect what finished.
-It holds up to `connections` connections, reusing them across calls, and pipelines up to `pipelined_calls` calls on each.
+It holds up to `max_concurrent_connections` connections, reusing them across calls, and pipelines up to `max_pipelined_calls` calls on each.
 
 ```python
 import threading
 
 import ucall
 
-server = ucall.Server(ucall.Interface("127.0.0.1:0", pipelined_requests=16))
+server = ucall.Server(ucall.Interface("127.0.0.1:0", max_pipelined_requests=16))
 
 
 @server.post("/echo")
@@ -294,7 +294,7 @@ runner = threading.Thread(target=server.run)
 runner.start()
 base = f"http://{server.addresses[0]}"
 
-client = ucall.Client(connections=4, pipelined_calls=16)
+client = ucall.Client(max_concurrent_connections=4, max_pipelined_calls=16)
 for index in range(64):
     client.submit("POST", f"{base}/echo", bytes([index]), context=index)
 remaining = 64
@@ -311,7 +311,7 @@ runner.join()
 ```
 
 `submit(verb, url, body, headers, security=..., noise_peer_key=..., context=...)` reads its URL, header lines, body and key until the call completes, and keeps them alive, and tags it with any `context` object.
-A call admitted once completes exactly once, and a client already holding `calls` unretrieved calls refuses more with `ucall.Error` and `Status.CONTENDED`; `calls` defaults to `connections` times `pipelined_calls`.
+A call admitted once completes exactly once, and a client already holding `max_concurrent_calls` unretrieved calls refuses more with `ucall.Error` and `Status.CONTENDED`; `max_concurrent_calls` defaults to `max_concurrent_connections` times `max_pipelined_calls`, and `client.max_concurrent_calls` reports it, beside the `backend` and `cpu_class_ceiling` it picked.
 `take_completed(timeout_microseconds, capacity)` drives every admitted call and returns up to `capacity` finished ones as `Completed` objects, waiting up to its timeout for the first, and a zero timeout performs one nonblocking round.
 A `Completed` holds the `context`, the final `status`, a `message` on failure, and the `response`, None on failure.
 
@@ -370,14 +370,14 @@ server = ucall.Server(sealed)
 
 @server.get("/whoami")
 def whoami(request: ucall.Request):
-    _, static_key = request.peer
+    _, static_key, _ = request.peer
     return static_key
 
 
 runner = threading.Thread(target=server.run)
 runner.start()
 client = ucall.Client(
-    connections=1,
+    max_concurrent_connections=1,
     noise_private_key=client_private_key,
     peer_authorizer=lambda key: key == server_public_key,
 )
@@ -404,7 +404,7 @@ Arguments of the wrong type raise `TypeError`, a key of the wrong length or an u
 ```python
 import ucall
 
-client = ucall.Client(connections=1)
+client = ucall.Client(max_concurrent_connections=1)
 try:
     response = client.get("http://127.0.0.1:1/")
     print("answered", response.status_code)
@@ -453,6 +453,6 @@ Every thread that polls, replies or reads must run on a CPU supporting the resol
 - __Ownership follows the request.__
   A reply consumes its `Request`, a released request answers 500, views over a body pin it until released, and a `Response` frees itself.
 - __Deferred replies only where they can wait.__
-  Every method looks as it would without asynchrony, and only a reply with file or path parts on a `DetachedRequest` answers a `Deferred`, so no polling thread waits on its own loop; `wait()` blocks, `await` polls with a backoff, and releasing one waits.
+  Every method looks as it would without asynchrony, and only a reply with file or path parts on a `DetachedRequest` answers a `Deferred`, so no polling thread waits on its own loop; `wait()` blocks, `await` re-polls once per turn of the running loop, and releasing one waits.
 - __No life of its own.__
   The binding starts no threads, keeps no global state beyond imported helpers and needs no async runtime, and an exception inside a handler or an authorizer reaches `sys.unraisablehook` rather than stopping a loop.

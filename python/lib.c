@@ -390,7 +390,7 @@ static char const doc_module[] =                                                
     "  ...     return a + b\n"                                                                        //
     "  >>> thread = threading.Thread(target=server.run)\n"                                            //
     "  >>> thread.start()\n"                                                                          //
-    "  >>> client = ucall.Client(connections=1)\n"                                                    //
+    "  >>> client = ucall.Client(max_concurrent_connections=1)\n"                                     //
     "  >>> bytes(client.get(f\"http://{server.addresses[0]}/sum?a=1&b=2\").body)\n"                   //
     "  b'3'\n"                                                                                        //
     "  >>> server.stop()\n"                                                                           //

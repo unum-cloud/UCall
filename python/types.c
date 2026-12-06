@@ -117,7 +117,7 @@ static char const doc_BodyDelivery[] =                                          
     "through `DetachedRequest.body_chunks` on a server and `Response.body_chunks` on a client.\n" //
     "\n"                                                                                          //
     "Example:\n"                                                                                  //
-    "  >>> @server.post(\"/upload\", body=ucall.BodyDelivery.STREAMED)\n"                         //
+    "  >>> @server.post(\"/upload\", body_delivery=ucall.BodyDelivery.STREAMED)\n"                //
     "  ... def upload(request: ucall.Request):\n"                                                 //
     "  ...     workers.submit(store, request.detach())";
 

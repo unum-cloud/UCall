@@ -31,7 +31,7 @@ def test_names_come_from_the_library():
 
 def test_client_refuses_other_threads():
     """A client answers only the thread that made it, refusing submits, takes and blocking calls from any other."""
-    client = ucall.Client(connections=1)
+    client = ucall.Client(max_concurrent_connections=1)
     failures = []
 
     attempts = (
@@ -64,7 +64,12 @@ def test_blocking_calls_keep_other_completions_for_the_next_take(backend, loopba
 
     with serving(server) as base:
         # One connection carrying one call at a time finishes the submitted calls before the blocking one.
-        client = ucall.Client(connections=1, calls=3, backend=backend)
+        client = ucall.Client(max_concurrent_connections=1, max_concurrent_calls=3, backend=backend)
+        assert (client.backend, client.cpu_class_ceiling, client.max_concurrent_calls) == (
+            server.backend,
+            server.cpu_class_ceiling,
+            3,
+        )
         client.submit("POST", f"{base}/echo", b"first", context="first")
         client.submit("POST", f"{base}/echo", b"second", context="second")
         response = client.post(f"{base}/echo", b"own")
@@ -89,7 +94,7 @@ def test_responses_over_the_cap_fail_with_overflow(backend, loopback, serving):
         return request.body
 
     with serving(server) as base:
-        client = ucall.Client(connections=1, backend=backend, max_response_bytes=1024)
+        client = ucall.Client(max_concurrent_connections=1, backend=backend, max_response_bytes=1024)
         assert bytes(client.post(f"{base}/echo", b"small").body) == b"small"
         with pytest.raises(ucall.Error) as capped:
             client.post(f"{base}/echo", bytes(4096))
@@ -111,7 +116,7 @@ def test_streamed_bodies_download_past_the_response_cap(backend, loopback, servi
         return b""
 
     with serving(server) as base:
-        client = ucall.Client(connections=1, backend=backend, max_response_bytes=1 << 20)
+        client = ucall.Client(max_concurrent_connections=1, backend=backend, max_response_bytes=1 << 20)
         with pytest.raises(ucall.Error) as capped:
             client.get(f"{base}/large")
         assert capped.value.status == ucall.Status.OVERFLOW
@@ -170,7 +175,7 @@ def test_request_options_timeout_overrides_client(backend, loopback, serving):
         held.append(request.detach())
 
     with serving(server) as base:
-        client = ucall.Client(connections=1, backend=backend)
+        client = ucall.Client(max_concurrent_connections=1, backend=backend)
         started = time.monotonic()
         with pytest.raises(ucall.Error) as expired:
             client.get(f"{base}/slow", timeout_microseconds=200_000)
@@ -187,7 +192,7 @@ def test_clients_and_servers_log_lines_in_text_and_json(loopback, serving):
     probe.bind(("127.0.0.1", 0))
     port = probe.getsockname()[1]
     probe.close()
-    client = ucall.Client(connections=1, log=lambda level, line: lines.append((level, line)))
+    client = ucall.Client(max_concurrent_connections=1, log=lambda level, line: lines.append((level, line)))
     with pytest.raises(ucall.Error):
         client.get(f"http://127.0.0.1:{port}/", max_retries=1)
     assert (ucall.LogLevel.WARNING, f"warning connect_failed address=127.0.0.1:{port} status=connection-failed") in [
@@ -202,5 +207,5 @@ def test_clients_and_servers_log_lines_in_text_and_json(loopback, serving):
         log_format=ucall.LogFormat.JSON,
     )
     with serving(server) as base:
-        assert ucall.Client(connections=1).get(f"{base}/missing").status_code == 404
+        assert ucall.Client(max_concurrent_connections=1).get(f"{base}/missing").status_code == 404
     assert any(line.startswith('{"level":"info","event":"refused","status":"404"') for line in json_lines)

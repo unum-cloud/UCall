@@ -14,6 +14,9 @@ typedef struct Client {
     PyObject ob_base;
     ucall_client_t handle;
 
+    /** Every default filled in. */
+    ucall_client_options_t resolved;
+
     /** The thread that created the client, the only one the C interface lets submit and poll. */
     unsigned long owner;
 
@@ -557,8 +560,8 @@ PyTypeObject ResponseBodyChunksType = {
 #pragma region Client
 
 static char const doc_Client[] =                                                                        //
-    "Client(*, connections, pipelined_calls=0, calls=0, connect_timeout_microseconds=0,\n"              //
-    "    call_timeout_microseconds=0,\n"                                                                //
+    "Client(*, max_concurrent_connections, max_pipelined_calls=0, max_concurrent_calls=0,\n"            //
+    "    connect_timeout_microseconds=0, call_timeout_microseconds=0,\n"                                //
     "    noise_private_key=None, peer_authorizer=None, backend=Backend.AUTOMATIC,\n"                    //
     "    cpu_class_ceiling=CPUClass.UNKNOWN, log=None, log_level=LogLevel.DEBUG,\n"                     //
     "    log_format=LogFormat.HUMAN, max_response_bytes=0, server=None, event_loop=0)\n"                //
@@ -566,10 +569,10 @@ static char const doc_Client[] =                                                
     "An HTTP client that belongs to the thread creating it, which alone may submit and poll.\n"         //
     "\n"                                                                                                //
     "Args:\n"                                                                                           //
-    "  connections (int): Connections open at once, across every server it calls.\n"                    //
-    "  pipelined_calls (int, optional): Calls one connection holds at once; 0 means one.\n"             //
-    "  calls (int, optional): Calls accepted at once, retrieved or not; 0 means `connections`\n"        //
-    "    times `pipelined_calls`.\n"                                                                    //
+    "  max_concurrent_connections (int): Connections open at once, across every server it calls.\n"     //
+    "  max_pipelined_calls (int, optional): Calls one connection holds at once; 0 means one.\n"         //
+    "  max_concurrent_calls (int, optional): Calls accepted at once, retrieved or not; 0 means\n"       //
+    "    `max_concurrent_connections` times `max_pipelined_calls`.\n"                                   //
     "  connect_timeout_microseconds (int, optional): The budget to connect, in microseconds;\n"         //
     "    0 means 5 s.\n"                                                                                //
     "  call_timeout_microseconds (int, optional): The budget of a whole exchange, in microseconds;\n"   //
@@ -592,23 +595,23 @@ static char const doc_Client[] =                                                
     "  event_loop (int, optional): Which of `server`'s event loops. Defaults to 0.\n"                   //
     "\n"                                                                                                //
     "Raises:\n"                                                                                         //
-    "  TypeError: A missing `connections`, or an argument of the wrong type.\n"                         //
+    "  TypeError: A missing `max_concurrent_connections`, or an argument of the wrong type.\n"          //
     "  Error: The backend cannot start.\n"                                                              //
     "\n"                                                                                                //
     "Example:\n"                                                                                        //
-    "  >>> client = ucall.Client(connections=4, pipelined_calls=16)\n"                                  //
+    "  >>> client = ucall.Client(max_concurrent_connections=4, max_pipelined_calls=16)\n"               //
     "  >>> client.get(\"http://127.0.0.1:8545/health\").status_code\n"                                  //
     "  200";
 
 static PyObject* Client_new(PyTypeObject* type, PyObject* positional, PyObject* keywords) {
-    PyObject *connections = NULL, *pipelined_calls = NULL, *calls = NULL, *connect_timeout = NULL, *call_timeout = NULL,
-             *noise_private_key = NULL, *peer_authorizer = NULL, *backend = NULL, *cpu_class_ceiling = NULL,
-             *log = NULL, *log_level = NULL, *log_format = NULL, *max_response_bytes = NULL, *server = NULL,
-             *event_loop = NULL;
+    PyObject *max_concurrent_connections = NULL, *max_pipelined_calls = NULL, *max_concurrent_calls = NULL,
+             *connect_timeout = NULL, *call_timeout = NULL, *noise_private_key = NULL, *peer_authorizer = NULL,
+             *backend = NULL, *cpu_class_ceiling = NULL, *log = NULL, *log_level = NULL, *log_format = NULL,
+             *max_response_bytes = NULL, *server = NULL, *event_loop = NULL;
     ucall_py_argument_t const arguments[] = {
-        {"connections", &connections},
-        {"pipelined_calls", &pipelined_calls},
-        {"calls", &calls},
+        {"max_concurrent_connections", &max_concurrent_connections},
+        {"max_pipelined_calls", &max_pipelined_calls},
+        {"max_concurrent_calls", &max_concurrent_calls},
         {"connect_timeout_microseconds", &connect_timeout},
         {"call_timeout_microseconds", &call_timeout},
         {"noise_private_key", &noise_private_key},
@@ -625,12 +628,14 @@ static PyObject* Client_new(PyTypeObject* type, PyObject* positional, PyObject* 
     if (ucall_py_parse_tuple("Client", positional, keywords, 0, 0, arguments,
                              sizeof(arguments) / sizeof(arguments[0])) != 0)
         return NULL;
-    if (!connections) return PyErr_Format(PyExc_TypeError, "Client() missing required argument 'connections'");
+    if (!max_concurrent_connections)
+        return PyErr_Format(PyExc_TypeError, "Client() missing required argument 'max_concurrent_connections'");
     ucall_client_options_t config = {0};
     int backend_value = ucall_io_backend_automatic_k, cpu_class_value = ucall_cpu_class_unknown_k;
-    if (ucall_py_size_from_object(connections, "connections", &config.max_concurrent_connections) != 0 ||
-        ucall_py_size_from_object(pipelined_calls, "pipelined_calls", &config.max_pipelined_calls) != 0 ||
-        ucall_py_size_from_object(calls, "calls", &config.max_concurrent_calls) != 0 ||
+    if (ucall_py_size_from_object(max_concurrent_connections, "max_concurrent_connections",
+                                  &config.max_concurrent_connections) != 0 ||
+        ucall_py_size_from_object(max_pipelined_calls, "max_pipelined_calls", &config.max_pipelined_calls) != 0 ||
+        ucall_py_size_from_object(max_concurrent_calls, "max_concurrent_calls", &config.max_concurrent_calls) != 0 ||
         ucall_py_size_from_object(connect_timeout, "connect_timeout_microseconds",
                                   &config.connect_timeout_microseconds) != 0 ||
         ucall_py_size_from_object(call_timeout, "call_timeout_microseconds", &config.call_timeout_microseconds) != 0 ||
@@ -674,7 +679,7 @@ static PyObject* Client_new(PyTypeObject* type, PyObject* positional, PyObject* 
         config.peer_authorizer_context = peer_authorizer;
     }
     ucall_outcome_t outcome = {0};
-    ucall_client_init_t init = {&self->handle, &outcome, &config, NULL};
+    ucall_client_init_t init = {&self->handle, &outcome, &config, &self->resolved};
     ucall_client_init(&init);
     if (ucall_py_raise_outcome(&outcome) != 0) {
         Py_DECREF(self);
@@ -882,7 +887,7 @@ static char const doc_Client_submit[] =                                         
     "\n"                                                                                                  //
     "Raises:\n"                                                                                           //
     "  Error: The call was refused and will not complete, such as `Status.CONTENDED` once\n"              //
-    "    `calls` are in flight, or `Status.INVALID_ARGUMENT` from another thread.\n"                      //
+    "    `max_concurrent_calls` are in flight, or `Status.INVALID_ARGUMENT` from another thread.\n"       //
     "\n"                                                                                                  //
     "Example:\n"                                                                                          //
     "  >>> for index in range(4):\n"                                                                      //
@@ -1257,6 +1262,27 @@ static PyMethodDef Client_methods[] = {
     {NULL, NULL, 0, NULL},
 };
 
+static PyObject* Client_get_backend(Client* self, [[maybe_unused]] void* closure) {
+    return ucall_py_enum_to_object(&ucall_py_backend_enum, self->resolved.backend);
+}
+
+static PyObject* Client_get_cpu_class_ceiling(Client* self, [[maybe_unused]] void* closure) {
+    return ucall_py_enum_to_object(&ucall_py_cpu_class_enum, self->resolved.cpu_class_ceiling);
+}
+
+static PyObject* Client_get_max_concurrent_calls(Client* self, [[maybe_unused]] void* closure) {
+    return PyLong_FromSize_t(self->resolved.max_concurrent_calls);
+}
+
+static PyGetSetDef Client_getset[] = {
+    {"backend", (getter)Client_get_backend, NULL, "The I/O implementation initialization chose.", NULL},
+    {"cpu_class_ceiling", (getter)Client_get_cpu_class_ceiling, NULL,
+     "The CPU kernels initialization chose under the ceiling.", NULL},
+    {"max_concurrent_calls", (getter)Client_get_max_concurrent_calls, NULL,
+     "Calls accepted at once, with the default filled in.", NULL},
+    {NULL, NULL, NULL, NULL, NULL},
+};
+
 PyTypeObject ClientType = {
     PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Client",
     .tp_basicsize = sizeof(Client),
@@ -1267,6 +1293,7 @@ PyTypeObject ClientType = {
     .tp_clear = (inquiry)Client_clear,
     .tp_dealloc = (destructor)Client_dealloc,
     .tp_methods = Client_methods,
+    .tp_getset = Client_getset,
 };
 
 #pragma endregion Client

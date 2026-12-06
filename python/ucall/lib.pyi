@@ -14,7 +14,7 @@ Example:
   ...     return a + b
   >>> thread = threading.Thread(target=server.run)
   >>> thread.start()
-  >>> client = ucall.Client(connections=1)
+  >>> client = ucall.Client(max_concurrent_connections=1)
   >>> bytes(client.get(f"http://{server.addresses[0]}/sum?a=1&b=2").body)
   b'3'
   >>> server.stop()
@@ -220,7 +220,7 @@ class BodyDelivery(enum.IntEnum):
     through `DetachedRequest.body_chunks` on a server and `Response.body_chunks` on a client.
 
     Example:
-      >>> @server.post("/upload", body=ucall.BodyDelivery.STREAMED)
+      >>> @server.post("/upload", body_delivery=ucall.BodyDelivery.STREAMED)
       ... def upload(request: ucall.Request):
       ...     workers.submit(store, request.detach())
     """
@@ -350,8 +350,8 @@ class Interface:
         Defaults to `KeyExchange.X25519_MLKEM768`.
       event_loops (int, optional): Loops accepting here; 0 takes one for an address and one per
         receive queue for a device.
-      connections (int, optional): Connections open at once. Defaults to 1024.
-      pipelined_requests (int, optional): Requests one connection holds before the server
+      max_concurrent_connections (int, optional): Connections open at once. Defaults to 1024.
+      max_pipelined_requests (int, optional): Requests one connection holds before the server
         stops reading from it; 0 means one.
       max_request_bytes (int, optional): The largest request head and buffered body, past which
         the reply is 413; 0 takes the largest receive buffer the kernel grants a socket.
@@ -366,8 +366,9 @@ class Interface:
         `send_policy`.
 
     Example:
-      >>> interface = ucall.Interface("127.0.0.1:0", connections=64, pipelined_requests=16)
-      >>> interface.connections, interface.security
+      >>> interface = ucall.Interface("127.0.0.1:0", max_concurrent_connections=64,
+      ...     max_pipelined_requests=16)
+      >>> interface.max_concurrent_connections, interface.security
       (64, <Security.NONE: 0>)
     """
     def __new__(
@@ -384,8 +385,8 @@ class Interface:
         noise_pre_shared_key: bytes | None = None,
         key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
         event_loops: int = 0,
-        connections: int = 1024,
-        pipelined_requests: int = 0,
+        max_concurrent_connections: int = 1024,
+        max_pipelined_requests: int = 0,
         max_request_bytes: int = 0,
         reply_directories: Sequence[str | bytes | os.PathLike[str] | os.PathLike[bytes]] = (),
         send_policy: SendPolicy | str = SendPolicy.AUTOMATIC,
@@ -415,10 +416,10 @@ class Interface:
     def event_loops(self) -> int:
         """Requested loops; 0 chooses."""
     @property
-    def connections(self) -> int:
+    def max_concurrent_connections(self) -> int:
         """Connections open at once."""
     @property
-    def pipelined_requests(self) -> int:
+    def max_pipelined_requests(self) -> int:
         """Requests one connection holds at once; 0 means one."""
     @property
     def noise_peer_key(self) -> bytes | None:
@@ -732,14 +733,14 @@ class Deferred(Awaitable[None]):
       >>> deferred = detached.reply_parts([b"--frame\r\n", ucall.Path(0, "intro.mp4")])
       >>> deferred.wait()  # or: await deferred
     """
+    @property
     def status(self) -> Status:
-        """Reads the reply's outcome without waiting.
+        """The reply's outcome, read without waiting.
 
-        Returns:
-          Status: `Status.DEFERRED` while parts still send, then the final one.
+        `Status.DEFERRED` while parts still send, then the final one.
 
         Example:
-          >>> deferred.status() in [ucall.Status.DEFERRED, ucall.Status.SUCCESS]
+          >>> deferred.status in [ucall.Status.DEFERRED, ucall.Status.SUCCESS]
           True
         """
     def wait(self) -> None:
@@ -1166,7 +1167,8 @@ class Server:
         verb: Verb | str,
         handler: F,
         /,
-        body: BodyDelivery | str = BodyDelivery.BUFFERED,
+        *,
+        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
     ) -> F:
         """Routes `verb` requests matching the URI template `path` to `handler`, on the polling thread.
 
@@ -1181,8 +1183,9 @@ class Server:
           path (str): A URI template such as `/users/{name}` or `/files/{*path}`.
           verb (Verb): The method to answer; `Verb.ANY` answers every one.
           handler (Callable): The function to route to.
-          body (BodyDelivery, optional): `BodyDelivery.STREAMED` runs the handler once the headers
-            arrived, its body pulled through `DetachedRequest.body_chunks`. Defaults to buffered.
+          body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` runs the handler once the
+            headers arrived, its body pulled through `DetachedRequest.body_chunks`. Defaults to
+            buffered.
 
         Returns:
           Callable: `handler` itself.
@@ -1274,14 +1277,14 @@ class Server:
         path: str | bytes,
         verb: Verb | str = Verb.GET,
         *,
-        body: BodyDelivery | str = BodyDelivery.BUFFERED,
+        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
     ) -> Callable[[F], F]:
         """Registers the decorated function for `verb` requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as "/users/{name}".
           verb (Verb, optional): The method to answer. Defaults to `Verb.GET`.
-          body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
 
         Returns:
           Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
@@ -1291,12 +1294,14 @@ class Server:
           ... def anything(request: ucall.Request):
           ...     return request.verb.name
         """
-    def get(self, path: str | bytes, /, *, body: BodyDelivery | str = BodyDelivery.BUFFERED) -> Callable[[F], F]:
+    def get(
+        self, path: str | bytes, /, *, body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED
+    ) -> Callable[[F], F]:
         """Registers the decorated function for GET requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as "/users/{name}".
-          body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
 
         Returns:
           Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
@@ -1306,12 +1311,14 @@ class Server:
           ... def user(name: str, verbose: bool = False):
           ...     return {"name": name, "verbose": verbose}
         """
-    def post(self, path: str | bytes, /, *, body: BodyDelivery | str = BodyDelivery.BUFFERED) -> Callable[[F], F]:
+    def post(
+        self, path: str | bytes, /, *, body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED
+    ) -> Callable[[F], F]:
         """Registers the decorated function for POST requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as "/sum".
-          body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
 
         Returns:
           Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
@@ -1321,12 +1328,14 @@ class Server:
           ... def sum(a: int, b: float = 0.5):
           ...     return a + b
         """
-    def put(self, path: str | bytes, /, *, body: BodyDelivery | str = BodyDelivery.BUFFERED) -> Callable[[F], F]:
+    def put(
+        self, path: str | bytes, /, *, body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED
+    ) -> Callable[[F], F]:
         """Registers the decorated function for PUT requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as `/files/{*path}`.
-          body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
 
         Returns:
           Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
@@ -1336,12 +1345,14 @@ class Server:
           ... def store(request: ucall.Request):
           ...     return len(request.body)
         """
-    def delete(self, path: str | bytes, /, *, body: BodyDelivery | str = BodyDelivery.BUFFERED) -> Callable[[F], F]:
+    def delete(
+        self, path: str | bytes, /, *, body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED
+    ) -> Callable[[F], F]:
         """Registers the decorated function for DELETE requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as `/files/{*path}`.
-          body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
 
         Returns:
           Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
@@ -1351,12 +1362,14 @@ class Server:
           ... def remove(path: str):
           ...     return None
         """
-    def patch(self, path: str | bytes, /, *, body: BodyDelivery | str = BodyDelivery.BUFFERED) -> Callable[[F], F]:
+    def patch(
+        self, path: str | bytes, /, *, body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED
+    ) -> Callable[[F], F]:
         """Registers the decorated function for PATCH requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as "/users/{name}".
-          body (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
 
         Returns:
           Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
@@ -1633,10 +1646,10 @@ class Client:
     """An HTTP client that belongs to the thread creating it, which alone may submit and poll.
 
     Args:
-      connections (int): Connections open at once, across every server it calls.
-      pipelined_calls (int, optional): Calls one connection holds at once; 0 means one.
-      calls (int, optional): Calls accepted at once, retrieved or not; 0 means `connections`
-        times `pipelined_calls`.
+      max_concurrent_connections (int): Connections open at once, across every server it calls.
+      max_pipelined_calls (int, optional): Calls one connection holds at once; 0 means one.
+      max_concurrent_calls (int, optional): Calls accepted at once, retrieved or not; 0 means
+        `max_concurrent_connections` times `max_pipelined_calls`.
       connect_timeout_microseconds (int, optional): The budget to connect, in microseconds;
         0 means 5 s.
       call_timeout_microseconds (int, optional): The budget of a whole exchange, in microseconds;
@@ -1659,20 +1672,20 @@ class Client:
       event_loop (int, optional): Which of `server`'s event loops. Defaults to 0.
 
     Raises:
-      TypeError: A missing `connections`, or an argument of the wrong type.
+      TypeError: A missing `max_concurrent_connections`, or an argument of the wrong type.
       Error: The backend cannot start.
 
     Example:
-      >>> client = ucall.Client(connections=4, pipelined_calls=16)
+      >>> client = ucall.Client(max_concurrent_connections=4, max_pipelined_calls=16)
       >>> client.get("http://127.0.0.1:8545/health").status_code
       200
     """
     def __new__(
         cls,
         *,
-        connections: int,
-        pipelined_calls: int = 0,
-        calls: int = 0,
+        max_concurrent_connections: int,
+        max_pipelined_calls: int = 0,
+        max_concurrent_calls: int = 0,
         connect_timeout_microseconds: int = 0,
         call_timeout_microseconds: int = 0,
         noise_private_key: bytes | None = None,
@@ -1686,6 +1699,15 @@ class Client:
         server: Server | None = None,
         event_loop: int = 0,
     ) -> Client: ...
+    @property
+    def backend(self) -> Backend:
+        """The I/O implementation initialization chose."""
+    @property
+    def cpu_class_ceiling(self) -> CPUClass:
+        """The CPU kernels initialization chose under the ceiling."""
+    @property
+    def max_concurrent_calls(self) -> int:
+        """Calls accepted at once, with the default filled in."""
     def request(
         self,
         verb: Verb | str,
@@ -1969,7 +1991,7 @@ class Client:
 
         Raises:
           Error: The call was refused and will not complete, such as `Status.CONTENDED` once
-            `calls` are in flight, or `Status.INVALID_ARGUMENT` from another thread.
+            `max_concurrent_calls` are in flight, or `Status.INVALID_ARGUMENT` from another thread.
 
         Example:
           >>> for index in range(4):
