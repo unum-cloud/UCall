@@ -1005,9 +1005,186 @@ static case_result_t test_batches_skip_abandoned([[maybe_unused]] sweep_cell_t c
     serving.join();
     poller.join();
     ucall_server_free(server);
+
     return {};
 #else
     return case_result_t::skipped(needs_posix_sockets_k);
+#endif
+}
+
+#if UCALL_WITH_POSIX
+
+/** A POSIX queue whose three peers live only in its script, which lands the second peer's request
+ *  and the first peer's reset in one poll. */
+template <typename allocator_type_ = uc::st::default_allocator<byte_t>,
+          template <typename> class atomic_ref_template_ = uc::fu::standard_atomic_ref,
+          typename row_kit_type_ = uc::st::serial_row_kit_t>
+struct scripted_batch_queue {
+    using allocator_t = allocator_type_;
+    using inner_t = uc::io::posix_queue<allocator_type_, atomic_ref_template_, row_kit_type_>;
+    template <typename other_allocator_, template <typename> class other_atomic_ref_, typename other_row_kit_>
+    using rebind = scripted_batch_queue<other_allocator_, other_atomic_ref_, other_row_kit_>;
+    static constexpr ucall_io_backend_t backend_k = inner_t::backend_k;
+    static constexpr uc::io::io_receive_memory_t receive_memory_k = inner_t::receive_memory_k;
+    static constexpr uc::io::descriptor_t first_peer_k = 10000;
+
+    inner_t inner;
+    uc::io::io_statistics_t& statistics {inner.statistics};
+    uc::io::io_request_t* accept {};
+    uc::io::io_request_t* receives[3] {};
+    std::vector<uc::io::io_completion_t> due {};
+    unsigned round {};
+
+    static bool scripted(uc::io::descriptor_t descriptor) noexcept {
+        return descriptor >= first_peer_k && descriptor < first_peer_k + 3;
+    }
+    explicit scripted_batch_queue(allocator_t const& allocator = {}) noexcept : inner(allocator) {}
+    uc::io::descriptor_t open_socket(int family) noexcept { return inner.open_socket(family); }
+    uc::io::descriptor_t import_socket(uc::io::descriptor_t descriptor) noexcept {
+        return inner.import_socket(descriptor);
+    }
+    int close_socket(uc::io::descriptor_t descriptor) noexcept {
+        return scripted(descriptor) ? 0 : inner.close_socket(descriptor);
+    }
+    void copy_sends(uc::io::descriptor_t descriptor) noexcept {
+        if (!scripted(descriptor)) inner.copy_sends(descriptor);
+    }
+    [[nodiscard]] ucall_status_t reset_on_close(uc::io::descriptor_t descriptor) noexcept {
+        return scripted(descriptor) ? ucall_status_success_k : inner.reset_on_close(descriptor);
+    }
+    uc::io::memory_registration_t register_memory(span<byte_t> memory) noexcept {
+        return inner.register_memory(memory);
+    }
+    void release(uc::io::io_completion_t const& completion) noexcept { inner.release(completion); }
+    ucall_status_t open(std::size_t depth, std::size_t capacity,
+                        uc::io::io_issuer_scope_t scope = uc::io::io_issuer_scope_t::one_thread_k) noexcept {
+        return inner.open(depth, capacity, scope);
+    }
+    void submit(uc::io::io_request_t& request) noexcept {
+        if (request.operation == uc::io::io_operation_t::accept_k) accept = &request;
+        else if (!scripted(request.descriptor)) inner.submit(request);
+        else if (request.operation == uc::io::io_operation_t::receive_k)
+            receives[request.descriptor - first_peer_k] = &request;
+        else due.push_back({&request, 0});
+    }
+    ucall_status_t cancel(uc::io::io_request_t& request) noexcept {
+        if (&request == accept) accept = nullptr;
+        else if (!scripted(request.descriptor)) return inner.cancel(request);
+        else if (request.operation == uc::io::io_operation_t::receive_k)
+            receives[request.descriptor - first_peer_k] = nullptr;
+        due.push_back({&request, -ECANCELED});
+        return ucall_status_success_k;
+    }
+    void accepted(span<uc::io::io_completion_t> completions, std::size_t& count, uc::io::descriptor_t peer) noexcept {
+        if (!accept) return;
+        if (accept->data) std::memset(accept->data, 0, sizeof(uc::io::io_peer_address_t));
+        completions[count++] = {std::exchange(accept, nullptr), first_peer_k + peer};
+    }
+
+    /** Lands @p peer's request carrying @p body, or its reset for an empty one. */
+    void landed(span<uc::io::io_completion_t> completions, std::size_t& count, std::size_t peer,
+                std::string_view body) noexcept {
+        auto* receive = std::exchange(receives[peer], nullptr);
+        if (!receive) return;
+        if (body.empty()) {
+            completions[count++] = {receive, -ECONNRESET};
+            return;
+        }
+        std::string const text = fmt::format("POST /local HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{}",
+                                             body.size(), body);
+        auto const room = uc::io::io_vectors(*receive);
+        if (room.empty() || room.front().iov_len < text.size()) {
+            completions[count++] = {receive, -ENOBUFS};
+            return;
+        }
+        std::memcpy(room.front().iov_base, text.data(), text.size());
+        completions[count++] = {receive, static_cast<uc::io::descriptor_t>(text.size())};
+    }
+    int poll(span<uc::io::io_completion_t> completions, uc::io::io_wait_t, std::uint64_t = 0) noexcept {
+        // No round scripts more than two completions.
+        if (completions.size() < due.size() + 2) return -ENOBUFS;
+        std::size_t count = 0;
+        for (auto const& completion : due) completions[count++] = completion;
+        due.clear();
+        switch (round++) {
+        case 1: accepted(completions, count, 0); break;
+        case 2:
+            landed(completions, count, 0, "gone");
+            accepted(completions, count, 1);
+            break;
+        case 3:
+            // The loop readies connections last in, first out, so the reset ahead of the live
+            // request detaches its peer first.
+            landed(completions, count, 1, "live");
+            landed(completions, count, 0, {});
+            break;
+        case 4: accepted(completions, count, 2); break;
+        case 5: landed(completions, count, 2, "next"); break;
+        default: break;
+        }
+        return static_cast<int>(count);
+    }
+    void stop() noexcept {
+        due.clear();
+        inner.stop();
+    }
+};
+
+#endif
+
+/** A local batch never takes a request whose peer reset in the poll whose next request fills it:
+ *  the batch waits, then fires with live requests alone. */
+static case_result_t test_local_batches_skip_abandoned() {
+#if UCALL_WITH_POSIX
+    using network_t = serial_network<uc::io::io_queue_variant<scripted_batch_queue<>>>;
+    ucall_server_t server {};
+    ucall_outcome_t outcome {};
+    ucall_network_interface_t network_interface {};
+    network_interface.address = bytes_view("127.0.0.1:0");
+    network_interface.max_concurrent_connections = 4;
+    // A second request slot keeps a receive armed behind the deposited one, so the reset is seen.
+    network_interface.max_pipelined_requests = 2;
+    ucall_server_options_t config {};
+    config.interfaces = &network_interface;
+    config.interfaces_count = 1;
+    config.backend = ucall_io_backend_posix_k;
+    ucall_server_init_t init {&server, &outcome, &config, nullptr};
+    network_t::server_t::server_init(&init, {});
+    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return {};
+    batch_context_t batches;
+    ucall_http_batch_endpoint_t endpoint {};
+    ucall_server_add_http_local_batch_endpoint_t add {
+        server,   &outcome, bytes_view("/local"), ucall_verb_post_k, batch_context_t::receive, &batches, 2, 2,
+        10000000, &endpoint};
+    ucall_server_add_http_local_batch_endpoint(&add);
+    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return {};
+    auto const rounds = [&](std::size_t count) {
+        for (std::size_t round = 0; round != count; ++round) {
+            ucall_outcome_t served {};
+            ucall_server_take_call_t take {server, &served, 0, 0};
+            ucall_server_take_call(&take);
+            expect_true(served.status == ucall_status_success_k, "a round ended with {}",
+                        ucall_status_name(served.status));
+        }
+        return batches.completed.load(std::memory_order_acquire);
+    };
+    // The accept arms, the first peer connects, its request lands beside the second peer's accept,
+    // and the second peer's request lands beside the first one's reset.
+    expect_true(rounds(4) == 0, "a batch fired with a request whose peer reset");
+    std::size_t const fired = rounds(2);
+    expect_true(fired == 1 && batches.sizes[0] == 2, "{} batches fired, the first of {}", fired, batches.sizes[0]);
+    std::string_view const expected[] = {"live", "next"};
+    for (std::size_t index = 0; index != std::size(expected) && fired == 1; ++index) {
+        ucall_bytes_view_t body {};
+        ucall_server_request_body_t extract {server, &outcome, batches.requests[index], &body};
+        ucall_server_request_body(&extract);
+        expect_true(outcome.status == ucall_status_success_k && text_view(body) == expected[index],
+                    "request {} carried {:?}", index, text_view(body));
+    }
+    ucall_server_free(server);
+    return {};
+#else
+    return case_result_t::skipped("built without UCALL_WITH_POSIX");
 #endif
 }
 
@@ -1177,6 +1354,9 @@ void run_serving_cases(sweep_cell_t const& cell, std::string const& cell_label) 
         run_cell_case(cell_label, "test_batch_slots_free_before_firing", test_batch_slots_free_before_firing, cell);
         run_cell_case(cell_label, "test_batches_skip_abandoned", test_batches_skip_abandoned, cell);
     }
+    if (cell.security == ucall_security_none_k && cell.cpu_class_ceiling == ucall_cpu_class_unknown_k &&
+        cell.backend == ucall_io_backend_posix_k)
+        run_cell_case(cell_label, "test_local_batches_skip_abandoned", test_local_batches_skip_abandoned);
 }
 
 } // namespace unum::ucall::test::network
