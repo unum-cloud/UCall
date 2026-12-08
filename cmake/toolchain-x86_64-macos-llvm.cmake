@@ -1,37 +1,28 @@
-# macOS x86-64, compiled with the host's Clang against a macOS SDK's headers, as far as the static library: linking
-# needs Apple's linker and libraries, so executables build on a Mac.
+# macOS 26 x86-64, compiled by Clang against a macOS SDK as far as static libraries, as linking needs Apple's tools.
 #
 # ~~~
-#   cmake -B build_macos -D CMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64-macos-llvm.cmake \
-#       -D UCALL_MACOS_SDK=/path/to/MacOSX.sdk
-#   cmake --build build_macos --target ucall_static
+#   sudo apt install clang llvm
+#   export SDKROOT=/path/to/MacOSX.sdk
+#   cmake --preset macos_x86_64
+#   cmake --build --preset macos_x86_64
 # ~~~
+if ("$ENV{SDKROOT}" STREQUAL "" OR NOT IS_DIRECTORY "$ENV{SDKROOT}/usr/include")
+    message(FATAL_ERROR "Set SDKROOT to a macOS SDK, or a tree holding its usr/include")
+endif ()
 set(CMAKE_SYSTEM_NAME Darwin)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
-
-set(UCALL_MACOS_SDK
-    "$ENV{UCALL_MACOS_SDK}"
-    CACHE PATH "A macOS SDK, or a tree holding its `usr/include`"
-)
-# Compiler checks re-read this file in a project of their own, which needs the path forwarded.
-set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES UCALL_MACOS_SDK)
-if (NOT IS_DIRECTORY "${UCALL_MACOS_SDK}/usr/include")
-    message(FATAL_ERROR "UCALL_MACOS_SDK must name a macOS SDK, not '${UCALL_MACOS_SDK}'")
-endif ()
-set(CMAKE_OSX_SYSROOT "${UCALL_MACOS_SDK}")
+set(CMAKE_OSX_SYSROOT "$ENV{SDKROOT}")
 set(CMAKE_OSX_DEPLOYMENT_TARGET 26.0)
-
-find_program(CMAKE_C_COMPILER clang REQUIRED)
-find_program(CMAKE_CXX_COMPILER clang++ REQUIRED)
+# CC and CXX pick the compiler, as for any CMake build; Clang is the default.
+find_program(CMAKE_C_COMPILER NAMES $ENV{CC} clang REQUIRED)
+find_program(CMAKE_CXX_COMPILER NAMES $ENV{CXX} clang++ REQUIRED)
 find_program(CMAKE_AR llvm-ar REQUIRED)
 find_program(CMAKE_RANLIB llvm-ranlib REQUIRED)
-
 set(CMAKE_C_COMPILER_TARGET x86_64-apple-macos26)
 set(CMAKE_CXX_COMPILER_TARGET x86_64-apple-macos26)
 set(CMAKE_ASM_COMPILER_TARGET x86_64-apple-macos26)
-set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)

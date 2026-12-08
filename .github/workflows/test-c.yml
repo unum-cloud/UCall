@@ -11,7 +11,7 @@ jobs:
     name: Test Debug Build on Ubuntu with GCC 16
     runs-on: ubuntu-26.04
     container:
-      image: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+      image: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
       options: --security-opt seccomp=unconfined
     timeout-minutes: 30
     env:
@@ -45,7 +45,7 @@ jobs:
     name: Test on Ubuntu with Clang 23
     runs-on: ubuntu-26.04
     container:
-      image: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+      image: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
       options: --security-opt seccomp=unconfined
     timeout-minutes: 30
     defaults:
@@ -86,7 +86,7 @@ jobs:
     name: Test ${{ matrix.preset }} Preset on Ubuntu with Clang 23
     runs-on: ubuntu-26.04
     container:
-      image: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+      image: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
       options: ${{ matrix.preset == 'tsan' && '--privileged' || '--security-opt seccomp=unconfined' }}
     timeout-minutes: 30
     strategy:
@@ -183,7 +183,7 @@ jobs:
   test_c_qemu_riscv64_clang:
     name: Test RISC-V under QEMU
     runs-on: ubuntu-26.04
-    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+    container: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
     timeout-minutes: 60
     defaults:
       run:
@@ -210,11 +210,8 @@ jobs:
   test_c_qemu_ppc64le_gcc:
     name: Test POWER10 under QEMU
     runs-on: ubuntu-26.04
-    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+    container: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
     timeout-minutes: 60
-    env:
-      CC: powerpc64le-linux-gnu-gcc-15
-      CXX: powerpc64le-linux-gnu-g++-15
     defaults:
       run:
         shell: bash
@@ -240,7 +237,7 @@ jobs:
   check_c_ubuntu_clang:
     name: Check Every Target on Ubuntu with Clang 23
     runs-on: ubuntu-26.04
-    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+    container: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
     timeout-minutes: 30
     steps:
       - name: Checkout Repository
@@ -256,7 +253,7 @@ jobs:
   fuzz_c_ubuntu_clang:
     name: Fuzz ${{ matrix.target }} Parser on Ubuntu with Clang 23
     runs-on: ubuntu-26.04
-    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+    container: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -291,7 +288,7 @@ jobs:
     name: Install And Consume On Ubuntu
     runs-on: ubuntu-26.04
     container:
-      image: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+      image: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
       options: --security-opt seccomp=unconfined
     timeout-minutes: 30
     defaults:
@@ -338,7 +335,7 @@ jobs:
   test_c_ubuntu_clang_stub:
     name: Test the C Stub on Ubuntu with Clang 23
     runs-on: ubuntu-26.04
-    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+    container: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
     timeout-minutes: 15
     steps:
       - name: Checkout Repository
@@ -357,7 +354,7 @@ jobs:
     name: Build C Library on Old Kernel Headers
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    container: ghcr.io/ashvardanian/fatwheels:manylinux@sha256:f08685bc9e84427752fa4d4a5f8f43470387de56aaa4e0a3d1f41a8f2bf0da2b
+    container: ghcr.io/ashvardanian/fatwheels:sdk-python@sha256:4fbf4a19dc07a18553d82740c6e31152d0a6807604c82bca8cfb5e57bc696001
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -375,7 +372,7 @@ jobs:
   build_c_ubuntu_clang_profiles:
     name: Build Machine Profile ${{ matrix.preset }}
     runs-on: ${{ contains(fromJSON('["grace", "vera"]'), matrix.preset) && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
-    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+    container: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -395,7 +392,7 @@ jobs:
   build_c_android_ndk:
     name: Build for Android ARM64
     runs-on: ubuntu-26.04
-    container: ghcr.io/ashvardanian/fatwheels:android@sha256:32fd2eb236311bd664258c190beaf62173e567e5772abbfe70fea2b6664380cd
+    container: ghcr.io/ashvardanian/fatwheels:sdk-android@sha256:6bc194f0d4fc0d4cb5ec274ad01b8125dce91c290086f8794b039e27c954779b
     timeout-minutes: 30
     steps:
       - name: Checkout Repository
@@ -410,7 +407,7 @@ jobs:
   verify_models:
     name: Check Promela Models and GenMC Clients
     runs-on: ubuntu-26.04
-    container: ghcr.io/ashvardanian/fatwheels:verify@sha256:0b01113c29c05c399ab4366a0e7f656002597959ee8c30f6ebcd51da39a96326
+    container: ghcr.io/ashvardanian/fatwheels:core-verify@sha256:02df3e0ac8523be3af2b5068deb1b2b2c983cd1ddac450a0a7606079d7113265
     timeout-minutes: 30
     steps:
       - name: Checkout Repository
@@ -419,3 +416,32 @@ jobs:
         run: git submodule update --init forkunion
       - name: Check Models and Clients
         run: verification/check.sh
+
+  test_odd_builds:
+    name: Test Odd Build with ${{ matrix.selection }}
+    runs-on: ubuntu-26.04
+    container: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - selection: epoll without io_uring
+            flags: >-
+              -D UCALL_WITH_LINUX_URING=OFF -D UCALL_BUILD_TEST=ON
+            tests: "."
+            targets: all
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Build
+        run: |
+          cmake --preset relwithdebinfo -B build_odd ${{ matrix.flags }}
+          cmake --build build_odd --target ${{ matrix.targets }}
+      - name: Test C
+        run: ctest --test-dir build_odd --output-on-failure --tests-regex '${{ matrix.tests }}'

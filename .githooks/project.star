@@ -1,7 +1,7 @@
 # UCall's own checks, behind the settings the shared checks read.
 
 settings(
-    shared_sha256 = "0c784effea3787127e1567be5c163908f4d364a1062e715474497a66202ec2f8",
+    shared_sha256 = "ffb989aa6f512a828fae90806e0c7990cfeb3e1eaa05097c273f59420cf9bdbe",
     project_name = "UCall",
     project_namespace = "unum::ucall",
     project_include_prefix = "ucall",
@@ -22,7 +22,7 @@ settings(
     # The static objects that predate the hardening rules; every static UCall keeps is a const table.
     static_objects_kept = [],
     # Name prefixes of third-party APIs the code calls, whose abbreviations are not this project's to spell out.
-    third_party_identifier_prefixes = ["yyjson_"],
+    third_party_identifier_prefixes = ["yyjson_", "Py"],
     rustfmt_command = "cargo +stable fmt",
     std_collections_baseline_paths = [],
     # Uppercase non-cache CMake names this project publishes, and the third-party and toolchain inputs it sets.
@@ -672,7 +672,7 @@ check("call_value_unwrap", paths = UCALL_CPP_SOURCES, exclude = ["*.cxx"], view 
 example(rejects = "call_value_unwrap", path = "include/ucall/probe.hpp",
         text = source_file("include/ucall/probe.hpp", "inline int probe(text_t text) { return parse(text).value; }\n"))
 example(accepts = "call_value_unwrap", path = "include/ucall/probe.hpp", text = source_file("include/ucall/probe.hpp",
-        "inline int probe(text_t text) { auto [value, status] = parse(text); static_assert(std::is_same_v<int, int> && std::is_integral<int>::value); return value; }\n"))
+        "inline int probe(text_t text) { auto [value, status] = parse(text); static_assert(std::is_same_v<int, int> && std::is_integral<int>::value, \"The parsed value stays an int, so callers read it as one\"); return value; }\n"))
 
 check("expected_local_binding", paths = UCALL_CPP_SOURCES, exclude = ["*.cxx"], view = "code", unless = ["keyword"], patterns = {
     "local": r"^\s*([A-Za-z_]+::)?expected<[^()]*>(\s+const)?\s+[A-Za-z_][A-Za-z0-9_]*\s*(=|\{)\s*[A-Za-z_]",

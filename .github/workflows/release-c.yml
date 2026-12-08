@@ -20,43 +20,39 @@ jobs:
 
   # Each archive holds what `cmake --install` lays out: the C headers, both libraries, `ucall.pc`, the CMake package
   # and the `ucall` command-line client.
-  release_c_linux_clang:
-    name: Create Library for Linux ${{ matrix.platform }}
+  build_core:
+    name: Build Portable Core
     needs: hooks
-    runs-on: ${{ matrix.os }}
-    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
-    timeout-minutes: 60
+    uses: ./.github/workflows/build-core.yml
+
+  release_c_linux_clang:
+    name: Create Library for Linux ${{ matrix.machine }}
+    needs: build_core
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
     permissions:
       contents: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { platform: linux_x86_64, os: ubuntu-26.04 }
-          - { platform: linux_aarch64, os: ubuntu-26.04-arm }
-    defaults:
-      run:
-        shell: bash
+        machine: [x86_64, aarch64]
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
+      - name: Download the Portable Core
+        uses: actions/download-artifact@v8
         with:
-          submodules: recursive
-      - name: Install the GitHub CLI
-        run: apt-get update && apt-get install -y --no-install-recommends gh
-      - name: Build
-        run: |
-          cmake --preset release -DUCALL_INSTALL=ON -DUCALL_BUILD_TEST=OFF
-          cmake --build --preset release
+          name: core-linux-${{ matrix.machine }}
+          path: core
       - name: Archive the Headers, Libraries and CMake Package
         run: |
-          archive="ucall_${{ matrix.platform }}_$(cat VERSION)"
-          cmake --install build_release --prefix "$archive"
+          archive="ucall_linux_${{ matrix.machine }}_$(cat VERSION)"
+          mv core "$archive"
           tar -czf "$archive.tar.gz" "$archive"
       - name: Upload Archive
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" ucall_${{ matrix.platform }}_*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$GITHUB_REF_NAME" ucall_linux_*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
 
   release_c_windows_msvc:
     name: Create Library for Windows ${{ matrix.platform }}

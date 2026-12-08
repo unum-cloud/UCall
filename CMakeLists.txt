@@ -12,6 +12,23 @@ project(
     HOMEPAGE_URL "https://www.unum.cloud/docs/ucall"
 )
 
+# The floors are the newest GCC and Clang an Ubuntu LTS packages; the Android NDK pins a Clang of its own.
+foreach (language_ C CXX)
+    set(compiler_ "${CMAKE_${language_}_COMPILER_ID}")
+    set(version_ "${CMAKE_${language_}_COMPILER_VERSION}")
+    if (compiler_ STREQUAL "GNU" AND version_ VERSION_LESS 15)
+        message(FATAL_ERROR "${language_} needs GCC 15 or newer, not ${version_}")
+    elseif (
+        compiler_ STREQUAL "Clang"
+        AND NOT ANDROID
+        AND version_ VERSION_LESS 22
+    )
+        message(FATAL_ERROR "${language_} needs Clang 22 or newer, not ${version_}")
+    elseif (compiler_ STREQUAL "MSVC" AND MSVC_VERSION VERSION_LESS 1950)
+        message(FATAL_ERROR "${language_} needs Visual Studio 2026 or newer, not MSVC ${version_}")
+    endif ()
+endforeach ()
+
 # Each UCall target declares its own language level, so fetched dependencies build at the standard they pick.
 set(CMAKE_CXX_EXTENSIONS NO)
 # No target uses C++20 modules, and a Clang installed without `clang-scan-deps` would fail every C++ unit.
@@ -104,6 +121,20 @@ find_package(Threads REQUIRED)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# An installed core's imported targets would collide with in-tree ones, so a binding over it builds nothing else.
+set(UCALL_LIBRARY_DIR
+    ""
+    CACHE PATH "The lib/ of an installed portable core, which bindings wrap instead of a build"
+)
+if (UCALL_LIBRARY_DIR)
+    find_package(ucall CONFIG REQUIRED PATHS "${UCALL_LIBRARY_DIR}/cmake/ucall" NO_DEFAULT_PATH)
+    if (UCALL_BUILD_PYTHON)
+        include(cmake/yyjson.cmake)
+        add_subdirectory(python)
+    endif ()
+    return()
+endif ()
+
 include(cmake/ucall_siblings.cmake)
 # The floor lands after the siblings, so MSVC's `native` reads which capabilities StringZilla found this host runs.
 set(ucall_native_probe_library_ stringzilla)
@@ -160,6 +191,9 @@ add_library(ucall::header ALIAS ucall_header)
 set_target_properties(ucall_header PROPERTIES EXPORT_NAME header)
 target_link_libraries(ucall_header INTERFACE ucall_engine_)
 target_compile_definitions(ucall_header INTERFACE UCALL_HEADER_ONLY=1 ${ucall_facility_definitions_})
+if (CMAKE_SIZEOF_VOID_P EQUAL 4 AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
+    target_compile_definitions(ucall_engine_ INTERFACE _FILE_OFFSET_BITS=64)
+endif ()
 if (WIN32)
     set(ucall_windows_libraries_ bcrypt ws2_32 mswsock ntdll iphlpapi)
     target_link_libraries(ucall_header INTERFACE ${ucall_windows_libraries_})

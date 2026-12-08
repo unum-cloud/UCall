@@ -40,9 +40,7 @@
       "inherits": "base",
       "displayName": "Host Check with every target and warnings as errors",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O0 -g0 -DNDEBUG",
-        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O0 -g0 -DNDEBUG",
+        "CMAKE_BUILD_TYPE": "Check",
         "UCALL_BUILD_EXAMPLES": "ON",
         "UCALL_BUILD_BENCH": "ON",
         "UCALL_BUILD_TOOLS": "ON",
@@ -62,8 +60,6 @@
       "description": "The suites and the shared library, with build paths remapped so the binaries name none.",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_C_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
-        "CMAKE_CXX_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
         "UCALL_BUILD_LIBRARIES": "ON",
         "UCALL_BUILD_TOOLS": "ON"
       }
@@ -74,9 +70,7 @@
       "displayName": "Host Profile - benchmarks under perf",
       "description": "The profiling tree behind bench/README.md: full optimization, plus the symbols `perf` needs to attribute samples.",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
-        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
+        "CMAKE_BUILD_TYPE": "Profile",
         "UCALL_BUILD_BENCH": "ON",
         "UCALL_BUILD_LIBRARIES": "ON"
       }
@@ -128,6 +122,14 @@
       }
     },
     {
+      "name": "android_armv7",
+      "inherits": "android_arm64",
+      "displayName": "Android ARMv7 - compile only",
+      "cacheVariables": {
+        "ANDROID_ABI": "armeabi-v7a"
+      }
+    },
+    {
       "name": "linux_arm64",
       "inherits": ["base", "linux"],
       "displayName": "Linux ARM64 under QEMU through Clang and LLD",
@@ -135,9 +137,16 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
     },
     {
+      "name": "linux_armv7",
+      "inherits": ["base", "linux"],
+      "displayName": "Linux ARMv7 under QEMU through GCC",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-armv7-gnu.cmake",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+    },
+    {
       "name": "macos_x86_64",
       "inherits": ["base", "linux"],
-      "displayName": "macOS x86-64 through Clang against the macOS SDK UCALL_MACOS_SDK names, as far as the static library",
+      "displayName": "macOS x86-64 through Clang against the macOS SDK SDKROOT names, as far as the static library",
       "toolchainFile": "${sourceDir}/cmake/toolchain-x86_64-macos-llvm.cmake",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "UCALL_BUILD_TEST": "OFF" }
     },
@@ -151,7 +160,7 @@
     {
       "name": "linux_ppc64le",
       "inherits": ["base", "linux"],
-      "displayName": "Linux POWER under QEMU through GCC 15",
+      "displayName": "Linux POWER under QEMU through GCC",
       "toolchainFile": "${sourceDir}/cmake/toolchain-ppc64le-gnu.cmake",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
     },
@@ -267,12 +276,25 @@
     { "name": "release", "configurePreset": "release" },
     { "name": "profile", "configurePreset": "profile" },
     { "name": "asan", "configurePreset": "asan" },
-    { "name": "fuzz", "configurePreset": "fuzz", "targets": ["ucall_fuzz_dns", "ucall_fuzz_http", "ucall_fuzz_multipart", "ucall_fuzz_routes", "ucall_fuzz_tunnel", "ucall_fuzz_url"] },
+    {
+      "name": "fuzz",
+      "configurePreset": "fuzz",
+      "targets": [
+        "ucall_fuzz_dns",
+        "ucall_fuzz_http",
+        "ucall_fuzz_multipart",
+        "ucall_fuzz_routes",
+        "ucall_fuzz_tunnel",
+        "ucall_fuzz_url"
+      ]
+    },
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "msvc2026_x64", "configurePreset": "msvc2026_x64", "configuration": "Release" },
     { "name": "msvc2026_arm64", "configurePreset": "msvc2026_arm64", "configuration": "Release" },
     { "name": "android_arm64", "configurePreset": "android_arm64" },
+    { "name": "android_armv7", "configurePreset": "android_armv7" },
     { "name": "linux_arm64", "configurePreset": "linux_arm64" },
+    { "name": "linux_armv7", "configurePreset": "linux_armv7" },
     { "name": "macos_x86_64", "configurePreset": "macos_x86_64", "targets": ["ucall_static"] },
     { "name": "linux_riscv64", "configurePreset": "linux_riscv64" },
     { "name": "linux_ppc64le", "configurePreset": "linux_ppc64le" },
@@ -307,6 +329,7 @@
     { "name": "msvc2026_x64", "inherits": "base", "configurePreset": "msvc2026_x64", "configuration": "Release" },
     { "name": "msvc2026_arm64", "inherits": "base", "configurePreset": "msvc2026_arm64", "configuration": "Release" },
     { "name": "linux_arm64", "inherits": "base", "configurePreset": "linux_arm64" },
+    { "name": "linux_armv7", "inherits": "base", "configurePreset": "linux_armv7" },
     { "name": "linux_riscv64", "inherits": "base", "configurePreset": "linux_riscv64" },
     { "name": "linux_ppc64le", "inherits": "base", "configurePreset": "linux_ppc64le" }
   ],

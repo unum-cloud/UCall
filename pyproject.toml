@@ -84,6 +84,7 @@ sdist.include = [
   "/forkunion/src/**",
 ]
 wheel.packages = ["python/ucall"]
+wheel.py-api = "cp312"
 
 [tool.scikit-build.cmake.define]
 UCALL_BUILD_PYTHON = "ON"
@@ -134,7 +135,7 @@ known-first-party = ["ucall"]
 combine-as-imports = true
 
 [tool.cibuildwheel]
-build = ["cp312-*", "cp313-*", "cp314-*", "cp314t-*", "cp315-*", "cp315t-*"]
+build = ["cp312-*", "cp314t-*", "cp315t-*"]
 build-verbosity = 0
 skip = ["*musllinux*"]
 test-command = "python -X faulthandler -m pytest -x {project}/test"
@@ -145,8 +146,8 @@ test-groups = ["test"]
 archs = ["x86_64", "aarch64"]
 before-build = ["rm -rf {project}/build_python"]
 # FatWheels' manylinux_2_28 with GCC 15 first on the path, keeping the wheels' glibc floor.
-manylinux-aarch64-image = "ghcr.io/ashvardanian/fatwheels:manylinux@sha256:f08685bc9e84427752fa4d4a5f8f43470387de56aaa4e0a3d1f41a8f2bf0da2b"
-manylinux-x86_64-image = "ghcr.io/ashvardanian/fatwheels:manylinux@sha256:f08685bc9e84427752fa4d4a5f8f43470387de56aaa4e0a3d1f41a8f2bf0da2b"
+manylinux-aarch64-image = "ghcr.io/ashvardanian/fatwheels:sdk-python@sha256:4fbf4a19dc07a18553d82740c6e31152d0a6807604c82bca8cfb5e57bc696001"
+manylinux-x86_64-image = "ghcr.io/ashvardanian/fatwheels:sdk-python@sha256:4fbf4a19dc07a18553d82740c6e31152d0a6807604c82bca8cfb5e57bc696001"
 repair-wheel-command = "auditwheel repair -w {dest_dir} {wheel}"
 
 [tool.cibuildwheel.macos]

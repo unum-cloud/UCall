@@ -37,6 +37,11 @@ Machine specifics such as a compiler path go into a gitignored `CMakeUserPresets
 ## Compiling C and C++
 
 Building takes CMake 4.3 and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026.
+CMake stops below those compilers, so no build file names a compiler version.
+A toolchain file states one target for any project: target facts, inputs through standard names such as `CC`, `CXX`, `CMAKE_SYSROOT` and one SDK root variable, limits and a runner.
+Presets set this project's options and cache knobs, never raw compiler or linker flags, and `cmake/ucall_flags.cmake` turns those options into target flags.
+It also defines the `Check` and `Profile` build types that the `check` and `profile` presets name, and keeps build paths out of every Release build.
+The hooks refuse a compiler version in a build file, raw flags in a preset, and a toolchain file that lacks its usage block or names a `UCALL_` option.
 Initialize the sibling submodules before configuring:
 
 ```bash
@@ -48,6 +53,7 @@ ctest --preset debug
 
 The `relwithdebinfo` and `release` presets build the same suites with optimization, `asan` and `tsan` build them under a sanitizer, and `check` builds every target with Clang and `UCALL_WERROR=ON`.
 Tests, examples and benchmarks are off unless a preset or a `-D` switch asks for them.
+The cross-compiling presets build through `cmake/toolchain-<target>.cmake`, each opening with the commands that install or locate its compiler, SDK and runner.
 StringZilla, ForkUnion, SmashTable, and the inference example's NumKong resolve from their submodules or pinned fetches; `FETCHCONTENT_SOURCE_DIR_STRINGZILLA`, `FETCHCONTENT_SOURCE_DIR_FORKUNION`, `FETCHCONTENT_SOURCE_DIR_SMASHTABLE`, and `FETCHCONTENT_SOURCE_DIR_NUMKONG` select existing checkouts.
 The build exposes `ucall::static`, which the tests, tools, bindings and the Rust crate link, `ucall::shared`, `ucall::abi`, the C headers alone, and `ucall::cpp`, the C++ SDK linking the C headers and the archive.
 `UCALL_WITH_POSIX`, `UCALL_WITH_LINUX_EPOLLAIO`, `UCALL_WITH_BSD_KQUEUE`, `UCALL_WITH_WINDOWS_IOCP`, and `UCALL_WITH_WINDOWS_RIO` take `AUTO`, `ON`, or `OFF`; `AUTO` leaves `c/ucall/types.h` to compile each queue where the target operating system has it, and the header refuses one forced on elsewhere.
@@ -525,7 +531,7 @@ The `linux_riscv64` preset cross-compiles with Clang over the GNU sysroot, as GC
 CC=clang CXX=clang++ cmake --preset linux_riscv64
 cmake --build --preset linux_riscv64
 ctest --preset linux_riscv64
-CC=powerpc64le-linux-gnu-gcc-15 CXX=powerpc64le-linux-gnu-g++-15 cmake --preset linux_ppc64le
+cmake --preset linux_ppc64le
 cmake --build --preset linux_ppc64le
 ctest --preset linux_ppc64le
 qemu-ppc64le -L /usr/powerpc64le-linux-gnu -cpu power10 build_linux_ppc64le/ucall_test --backend posix --cpu-class-ceiling ibm-power10
@@ -537,10 +543,9 @@ The IOCP and kqueue backends compile on Linux with the host's Clang through one 
 
 ```bash
 cmake -B build_mingw -D CMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64-mingw-llvm.cmake -D UCALL_BUILD_TEST=ON  # needs g++-mingw-w64-x86-64-posix
-cmake -B build_freebsd -D CMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64-freebsd-llvm.cmake -D UCALL_BUILD_TEST=ON \
-    -D UCALL_FREEBSD_SYSROOT=/path/to/unpacked/base.txz
-cmake -B build_macos -D CMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64-macos-llvm.cmake \
-    -D UCALL_MACOS_SDK=/path/to/MacOSX.sdk
+FREEBSD_SYSROOT=/path/to/unpacked/base.txz \
+    cmake -B build_freebsd -D CMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64-freebsd-llvm.cmake -D UCALL_BUILD_TEST=ON
+SDKROOT=/path/to/MacOSX.sdk cmake -B build_macos -D CMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64-macos-llvm.cmake
 cmake --build build_macos --target ucall_static
 ```
 

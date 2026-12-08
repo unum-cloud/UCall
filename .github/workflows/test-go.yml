@@ -11,7 +11,7 @@ jobs:
     name: Test Go on Ubuntu with GCC 16
     runs-on: ubuntu-26.04
     container:
-      image: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+      image: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
       options: --security-opt seccomp=unconfined
     env: { CC: gcc-16.2, CXX: g++-16.2 }
     steps:
