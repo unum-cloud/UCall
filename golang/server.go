@@ -10,8 +10,10 @@ import (
 	"iter"
 	"runtime"
 	"runtime/cgo"
+	"sync/atomic"
 	"time"
 	"unsafe"
+	"weak"
 )
 
 /*
@@ -56,9 +58,14 @@ import (
 #cgo nocallback ucall_server_event_loop_statistics
 #cgo noescape ucall_server_batch_endpoint_statistics
 #cgo nocallback ucall_server_batch_endpoint_statistics
+#cgo noescape ucall_server_options
+#cgo nocallback ucall_server_options
+#cgo noescape ucall_server_identity
+#cgo nocallback ucall_server_identity
 
-// Starting a server and adding endpoints carry the callbacks they register, and polling runs them
-// with no callback field of its own, so each claims only noescape.
+// Starting a server and adding endpoints carry the callbacks they register, and polling and the
+// close's drain run them with no callback field of their own, so each claims only noescape.
+#cgo noescape ucall_server_close
 #cgo noescape ucall_server_init
 #cgo noescape ucall_server_add_http_endpoint
 #cgo noescape ucall_server_add_http_pooled_batch_endpoint
@@ -157,35 +164,93 @@ type ServerOptions struct {
 	Log *Log
 	// Metrics is where StatsD datagrams go; nil sends none.
 	Metrics *Metrics
+	// ReplyTimeout is how long a request may stay unreplied before its loop answers it 504 itself;
+	// zero takes 30 seconds, and a negative one fails with StatusInvalidArgument.
+	ReplyTimeout time.Duration
 }
 
 // endregion: Options
 
 // region: Server
 
-// Server is an HTTP server over one or more interfaces, polled by application goroutines.
+// Server is an HTTP server over one or more interfaces, polled by application goroutines, whose
+// verbs read and answer the requests it hands out.
 //
-// Register every route before any loop is polled, then poll each event loop from one goroutine at
-// a time, as `go server.TakeCalls(0)` does. Close it once its polling goroutines returned.
+// Register every endpoint before the first loop opens, then poll each event loop from one goroutine
+// locked to its thread, as the README's WaitGroup does. Close it once those goroutines returned.
 type Server struct {
-	handle   C.ucall_server_t
-	resolved C.ucall_server_options_t
-	handles  []cgo.Handle
+	handle C.ucall_server_t
+	// identity is the process-unique number every Request the server hands out carries.
+	identity uint64
+	owned    *serverOwned
 }
 
-// started is what initialization reads and writes: the options, the server, and the options with
-// every default filled.
+// serverOwned is what freeing a server lets go of. Its finalizer frees the server once neither the
+// Server nor a bound client's owner, which the runtime finalizes first, references it.
+type serverOwned struct {
+	handle      C.ucall_server_t
+	log         cgo.Handle
+	authorizers []cgo.Handle
+	// routes is pushed to without a lock, as endpoints may be registered from several goroutines.
+	routes atomic.Pointer[routeHandle]
+}
+
+// routeHandle is the callback context of one endpoint, deleted once the server is freed.
+type routeHandle struct {
+	handle cgo.Handle
+	next   *routeHandle
+}
+
+// free frees the server, then deletes the handles the library called back through.
+func (owned *serverOwned) free() {
+	C.ucall_server_free(owned.handle)
+	owned.release()
+}
+
+// route keeps the handle of an endpoint's callback context until the server is freed.
+func (owned *serverOwned) route(handle cgo.Handle) {
+	route := &routeHandle{handle: handle}
+	for {
+		route.next = owned.routes.Load()
+		if owned.routes.CompareAndSwap(route.next, route) {
+			return
+		}
+	}
+}
+
+// release deletes the handles the library calls back through, after the handle they serve is freed.
+func (owned *serverOwned) release() {
+	deleteHandles(owned.log)
+	deleteHandles(owned.authorizers...)
+	for route := owned.routes.Swap(nil); route != nil; route = route.next {
+		route.handle.Delete()
+	}
+	owned.log, owned.authorizers = 0, nil
+}
+
+// routedHandler is what an endpoint's callback context names: its handler, and the server it hands
+// over, held weakly, as the server's own handles would otherwise never let it go; a polling verb
+// keeps the server alive while its callbacks run.
+type routedHandler[Handler any] struct {
+	handler Handler
+	server  weak.Pointer[Server]
+}
+
+// started is what initialization reads and writes: the options and the server.
 type started struct {
-	server            C.ucall_server_t
-	options, resolved C.ucall_server_options_t
+	server  C.ucall_server_t
+	options C.ucall_server_options_t
 }
 
 // NewServer starts a server answering on interfaces, with the backend, CPU class, log sink and
 // StatsD endpoint options name; nil options take every default.
 func NewServer(interfaces []Interface, config *ServerOptions) (*Server, error) {
 	options := configOf(config)
+	if options.ReplyTimeout < 0 {
+		return nil, fail(StatusInvalidArgument, "the reply timeout is negative")
+	}
 	metrics := configOf(options.Metrics)
-	server := &Server{}
+	server := &Server{owned: &serverOwned{}}
 	var call callWithResult[started]
 	arguments := open[C.ucall_server_init_t](&call)
 	lowered := make([]C.ucall_network_interface_t, len(interfaces))
@@ -193,10 +258,12 @@ func NewServer(interfaces []Interface, config *ServerOptions) (*Server, error) {
 		lowered[position] = server.lower(&call.call, &interfaces[position])
 	}
 	tags, tagsCount := call.texts(metrics.Tags)
+	log, logHandle := options.Log.lowered()
+	server.owned.log = logHandle
 	call.result.options = C.ucall_server_options_t{
 		interfaces:                    (*C.ucall_network_interface_t)(call.pinSlice(unsafe.Pointer(unsafe.SliceData(lowered)), len(lowered))),
 		interfaces_count:              C.size_t(len(lowered)),
-		log:                           options.Log.lowered(&server.handles),
+		log:                           log,
 		metrics_address:               call.text(metrics.Address),
 		metrics_sample_rate:           C.float(metrics.SampleRate),
 		metrics_prefix:                call.text(metrics.Prefix),
@@ -205,20 +272,22 @@ func NewServer(interfaces []Interface, config *ServerOptions) (*Server, error) {
 		metrics_interval_microseconds: microseconds(metrics.Interval),
 		backend:                       C.ucall_io_backend_t(options.Backend),
 		cpu_class_ceiling:             C.ucall_cpu_class_t(options.CPUClassCeiling),
+		reply_timeout_microseconds:    microseconds(options.ReplyTimeout),
 	}
 	*arguments = C.ucall_server_init_t{
-		server:   &call.result.server,
-		outcome:  call.outcome(),
-		options:  &call.result.options,
-		resolved: &call.result.resolved,
+		server:  &call.result.server,
+		outcome: call.outcome(),
+		options: &call.result.options,
 	}
 	C.ucall_server_init(arguments)
 	result, err := block(&call, nil)
 	if err != nil {
-		server.release()
+		server.owned.release()
 		return nil, err
 	}
-	server.handle, server.resolved = result.server, result.resolved
+	server.handle, server.owned.handle = result.server, result.server
+	server.identity = uint64(C.ucall_server_identity(server.handle))
+	runtime.SetFinalizer(server.owned, (*serverOwned).free)
 	return server, nil
 }
 
@@ -226,7 +295,8 @@ func NewServer(interfaces []Interface, config *ServerOptions) (*Server, error) {
 // keeps its authorizer behind a handle the server deletes.
 func (server *Server) lower(call *call, network *Interface) C.ucall_network_interface_t {
 	directories, directoriesCount := call.texts(network.ReplyDirectories)
-	authorize, authorizeContext := authorizer(network.PeerAuthorizer, &server.handles)
+	authorize, authorizeContext, authorizeHandle := authorizer(network.PeerAuthorizer)
+	server.owned.authorizers = append(server.owned.authorizers, authorizeHandle)
 	var descriptor *C.intptr_t
 	if network.ListenDescriptor != nil {
 		descriptor = (*C.intptr_t)(call.pin(unsafe.Pointer(network.ListenDescriptor)))
@@ -252,32 +322,27 @@ func (server *Server) lower(call *call, network *Interface) C.ucall_network_inte
 	}
 }
 
-// release deletes the handles the library calls back through, after the handle they serve is freed.
-func (server *Server) release() {
-	for _, handle := range server.handles {
-		handle.Delete()
-	}
-	server.handles = nil
-}
-
-// Close frees the server once its polling goroutines returned and its bound clients are closed.
-// It is idempotent.
+// Close stops the server accepting requests and drains it: the requests it handed out stay
+// answerable, and each loop retires once it answered them, polled by the goroutine polling it,
+// which keeps polling until TakeCall answers PollingRetired, or by Close itself when none did; then
+// it releases what the loops and the server hold. Later calls on the server, on the requests it
+// handed out and on its bound clients fail with StatusUninitialized, and a finalizer frees the rest
+// once the server, every client bound to it and every request it handed out are unreachable, the
+// clients first. Never call it from a handler, as the drain waits for the call running it. It is
+// idempotent.
 func (server *Server) Close() error {
-	if server.handle == nil {
-		return nil
-	}
-	C.ucall_server_free(server.handle)
-	server.handle = nil
-	server.release()
+	C.ucall_server_close(server.handle)
+	runtime.KeepAlive(server)
 	return nil
 }
 
 // interfaces views the interfaces as the library resolved them, every default filled in.
 func (server *Server) interfaces() []C.ucall_network_interface_t {
-	if server.handle == nil {
+	resolved := C.ucall_server_options(server.handle)
+	if resolved == nil {
 		return nil
 	}
-	return unsafe.Slice(server.resolved.interfaces, int(server.resolved.interfaces_count))
+	return unsafe.Slice(resolved.interfaces, int(resolved.interfaces_count))
 }
 
 // EventLoops is how many event loops the server runs, each polled by one goroutine at a time.
@@ -286,14 +351,31 @@ func (server *Server) EventLoops() uint {
 	for _, network := range server.interfaces() {
 		count = max(count, uint(network.event_loops))
 	}
+	runtime.KeepAlive(server)
 	return count
 }
 
-// Backend is the I/O backend the server resolved to.
-func (server *Server) Backend() Backend { return Backend(server.resolved.backend) }
+// Backend is the I/O backend the server resolved to, and BackendAutomatic for a server never
+// started.
+func (server *Server) Backend() Backend {
+	var backend Backend
+	if resolved := C.ucall_server_options(server.handle); resolved != nil {
+		backend = Backend(resolved.backend)
+	}
+	runtime.KeepAlive(server)
+	return backend
+}
 
-// CPUClassCeiling is the CPU class the server resolved to under its ceiling.
-func (server *Server) CPUClassCeiling() CPUClass { return CPUClass(server.resolved.cpu_class_ceiling) }
+// CPUClassCeiling is the CPU class the server resolved to under its ceiling, and CPUClassUnknown
+// for a server never started.
+func (server *Server) CPUClassCeiling() CPUClass {
+	var class CPUClass
+	if resolved := C.ucall_server_options(server.handle); resolved != nil {
+		class = CPUClass(resolved.cpu_class_ceiling)
+	}
+	runtime.KeepAlive(server)
+	return class
+}
 
 // Address is the numeric address interface index listens on, with the port it bound, and false
 // past the last interface.
@@ -302,7 +384,9 @@ func (server *Server) Address(index uint) (string, bool) {
 	if index >= uint(len(interfaces)) {
 		return "", false
 	}
-	return string(viewed(interfaces[index].address)), true
+	address := string(viewed(interfaces[index].address))
+	runtime.KeepAlive(server)
+	return address, true
 }
 
 // MemoryDomain is the NUMA node the kernel ties interface index's device to, or -1, and false past
@@ -312,30 +396,28 @@ func (server *Server) MemoryDomain(index uint) (int32, bool) {
 	if index >= uint(len(interfaces)) {
 		return 0, false
 	}
-	return int32(interfaces[index].memory_domain), true
+	domain := int32(interfaces[index].memory_domain)
+	runtime.KeepAlive(server)
+	return domain, true
 }
 
 //export ucallServes
-func ucallServes(server C.ucall_server_t, request C.ucall_received_http_request_t, context unsafe.Pointer) {
-	received := &Request{server: server, handle: request}
-	handled[func(request *Request)](context)(received)
-	received.drop()
+func ucallServes(_ C.ucall_server_t, request C.ucall_received_http_request_t, context unsafe.Pointer) {
+	route := handled[routedHandler[func(*Server, *Request)]](context)
+	server := route.server.Value()
+	route.handler(server, &Request{handle: request, identity: server.identity, owned: server.owned})
 }
 
-// Route sends requests matching path and verb to handler, which runs on the polling goroutine.
+// AddHTTPEndpoint sends requests matching path and verb to handler, which runs on the polling
+// goroutine, once the body is buffered, or with BodyStreamed as soon as the headers arrived, the
+// body still to be pulled through Server.RequestBodyChunk.
 //
 // Templates capture {name} segments and a greedy {*name} tail, read back through
-// Request.PathParameter; literal segments match before captures. A handler that neither replies
-// nor detaches its request answers 500, and one that panics crashes the process.
-func (server *Server) Route(path string, verb Verb, handler func(request *Request)) error {
-	return server.RouteWith(path, verb, BodyBuffered, handler)
-}
-
-// RouteWith routes like Server.Route, running handler once the body is buffered, or with
-// BodyStreamed as soon as the headers arrived, the body still to be pulled through
-// DetachedRequest.BodyChunk.
-func (server *Server) RouteWith(path string, verb Verb, delivery BodyDelivery, handler func(request *Request)) error {
-	handle := cgo.NewHandle(handler)
+// Server.RequestPathParameter; literal segments match before captures. A request the handler
+// neither answers nor keeps is answered 504 at the reply deadline, and a handler that panics
+// crashes the process.
+func (server *Server) AddHTTPEndpoint(path string, verb Verb, delivery BodyDelivery, handler func(*Server, *Request)) error {
+	handle := cgo.NewHandle(routedHandler[func(*Server, *Request)]{handler, weak.Make(server)})
 	// A missing handler crosses as a missing callback, which C refuses after a closed server.
 	callback := C.ucall_go_serves()
 	if handler == nil {
@@ -357,33 +439,33 @@ func (server *Server) RouteWith(path string, verb Verb, delivery BodyDelivery, h
 		handle.Delete()
 		return err
 	}
-	server.handles = append(server.handles, handle)
+	server.owned.route(handle)
 	return nil
 }
 
-// Get routes GET requests on path to handler.
-func (server *Server) Get(path string, handler func(request *Request)) error {
-	return server.Route(path, VerbGet, handler)
+// Get routes buffered GET requests on path to handler.
+func (server *Server) Get(path string, handler func(*Server, *Request)) error {
+	return server.AddHTTPEndpoint(path, VerbGet, BodyBuffered, handler)
 }
 
-// Post routes POST requests on path to handler.
-func (server *Server) Post(path string, handler func(request *Request)) error {
-	return server.Route(path, VerbPost, handler)
+// Post routes buffered POST requests on path to handler.
+func (server *Server) Post(path string, handler func(*Server, *Request)) error {
+	return server.AddHTTPEndpoint(path, VerbPost, BodyBuffered, handler)
 }
 
-// Put routes PUT requests on path to handler.
-func (server *Server) Put(path string, handler func(request *Request)) error {
-	return server.Route(path, VerbPut, handler)
+// Put routes buffered PUT requests on path to handler.
+func (server *Server) Put(path string, handler func(*Server, *Request)) error {
+	return server.AddHTTPEndpoint(path, VerbPut, BodyBuffered, handler)
 }
 
-// Delete routes DELETE requests on path to handler.
-func (server *Server) Delete(path string, handler func(request *Request)) error {
-	return server.Route(path, VerbDelete, handler)
+// Delete routes buffered DELETE requests on path to handler.
+func (server *Server) Delete(path string, handler func(*Server, *Request)) error {
+	return server.AddHTTPEndpoint(path, VerbDelete, BodyBuffered, handler)
 }
 
-// Patch routes PATCH requests on path to handler.
-func (server *Server) Patch(path string, handler func(request *Request)) error {
-	return server.Route(path, VerbPatch, handler)
+// Patch routes buffered PATCH requests on path to handler.
+func (server *Server) Patch(path string, handler func(*Server, *Request)) error {
+	return server.AddHTTPEndpoint(path, VerbPatch, BodyBuffered, handler)
 }
 
 // Polling is what Server.TakeCall found of its event loop.
@@ -409,6 +491,7 @@ func (server *Server) TakeCall(eventLoop uint, timeout time.Duration) (Polling, 
 		timeout_microseconds: microseconds(timeout),
 	}
 	C.ucall_server_take_call(arguments)
+	runtime.KeepAlive(server)
 	_, err := block(&call, nil)
 	if Status(call.slots.outcome.status) == StatusConnectionClosed {
 		return PollingRetired, nil
@@ -426,13 +509,18 @@ func (server *Server) TakeCalls(eventLoop uint) error {
 		event_loop_index: C.size_t(eventLoop),
 	}
 	C.ucall_server_take_calls(arguments)
+	runtime.KeepAlive(server)
 	_, err := block(&call, nil)
 	return err
 }
 
 // Stop requests shutdown from any goroutine, handlers included: the first call drains, answering
-// the requests already held, and a second one cuts the replies still in flight.
-func (server *Server) Stop() { C.ucall_server_stop(server.handle) }
+// the requests already held, those no handler replied to included, and a second one cuts the
+// replies still in flight.
+func (server *Server) Stop() {
+	C.ucall_server_stop(server.handle)
+	runtime.KeepAlive(server)
+}
 
 // EventLoopStatistics are the counters of one event loop since the server started; divided by
 // Requests, they price one call.
@@ -458,6 +546,7 @@ type EventLoopStatistics struct {
 	BytesRead              uint64
 	FileWindowOverlaps     uint64
 	LingerResets           uint64
+	RepliesTimedOut        uint64
 	ReadyPasses            uint64
 	ReplicaDequeues        uint64
 	RefusedRequests        uint64
@@ -481,6 +570,7 @@ func (server *Server) EventLoopStatistics(eventLoop uint) (EventLoopStatistics, 
 		statistics:       (*C.ucall_event_loop_statistics_t)(unsafe.Pointer(call.result)),
 	}
 	C.ucall_server_event_loop_statistics(arguments)
+	runtime.KeepAlive(server)
 	return block(&call, nil)
 }
 
@@ -488,11 +578,20 @@ func (server *Server) EventLoopStatistics(eventLoop uint) (EventLoopStatistics, 
 
 // region: Requests
 
-// Request is one received request, answered at most once. Its reads view the received bytes until
-// the reply, which consumes it; a handler that neither replies nor detaches it answers 500.
+// Request is one received request: a handle the server's verbs read and answer, kept anywhere and
+// dropped freely, as its loop answers a forgotten one 504 at the reply deadline and the stop
+// answers every one still held. A dropped request then holds its slot until the server is freed,
+// and a loop holding too many answers new requests 503. Its reads view the received bytes until the
+// reply, which consumes it.
 type Request struct {
-	server C.ucall_server_t
 	handle C.ucall_received_http_request_t
+	// identity is the identity of the server that received it, which every verb compares with its own.
+	identity uint64
+	// owned keeps the server that received it from being freed while the request is reachable.
+	owned *serverOwned
+	// reply is the outcome ReplyBegin answered, whose pins hold every memory part ReplyAppend
+	// queued until the reply is final.
+	reply *Deferred[struct{}]
 }
 
 // Peer is who sent a request: the interface it arrived on, the client's authenticated static
@@ -535,105 +634,140 @@ type RequestPart struct {
 	Data        []byte
 }
 
-// drop answers 500 for a request its handler neither replied to nor detached.
-func (request *Request) drop() {
-	if request.handle == nil {
-		return
+// received refuses a missing request and one another server received, before its handle is read.
+func (server *Server) received(request *Request) error {
+	if request == nil {
+		return fail(StatusUninitialized, "the request is nil")
 	}
-	_ = request.ReplyError(HTTPStatusInternalError, "The request was dropped without a reply")
-	request.handle = nil
+	if request.identity != server.identity {
+		return fail(StatusInvalidArgument, "the request was received by another server")
+	}
+	return nil
 }
 
-// Verb is the HTTP method, which tells apart the requests of a VerbAny route.
-func (request *Request) Verb() Verb {
-	return Verb(C.ucall_server_request_verb(request.server, request.handle))
+// RequestVerb is the HTTP method, which tells apart the requests of a VerbAny endpoint.
+func (server *Server) RequestVerb(request *Request) (Verb, error) {
+	if err := server.received(request); err != nil {
+		return VerbUnknown, err
+	}
+	verb := Verb(C.ucall_server_request_verb(server.handle, request.handle))
+	runtime.KeepAlive(server)
+	return verb, nil
 }
 
-// Path is the path as sent, still percent-encoded, without the query.
-func (request *Request) Path() ([]byte, error) {
+// RequestPath is the path as sent, still percent-encoded, without the query.
+func (server *Server) RequestPath(request *Request) ([]byte, error) {
+	if err := server.received(request); err != nil {
+		return nil, err
+	}
 	var call callWithResult[C.ucall_bytes_view_t]
 	arguments := open[C.ucall_server_request_path_t](&call)
 	*arguments = C.ucall_server_request_path_t{
-		server: request.server, outcome: call.outcome(), request: request.handle, path: call.result}
+		server: server.handle, outcome: call.outcome(), request: request.handle, path: call.result}
 	C.ucall_server_request_path(arguments)
+	runtime.KeepAlive(server)
 	path, err := block(&call, nil)
 	return viewed(path), err
 }
 
-// QueryString is the query after the first '?', still percent-encoded, or empty without one.
-func (request *Request) QueryString() ([]byte, error) {
+// RequestQuery is the query after the first '?', still percent-encoded, or empty without one.
+func (server *Server) RequestQuery(request *Request) ([]byte, error) {
+	if err := server.received(request); err != nil {
+		return nil, err
+	}
 	var call callWithResult[C.ucall_bytes_view_t]
 	arguments := open[C.ucall_server_request_query_t](&call)
 	*arguments = C.ucall_server_request_query_t{
-		server: request.server, outcome: call.outcome(), request: request.handle, query: call.result}
+		server: server.handle, outcome: call.outcome(), request: request.handle, query: call.result}
 	C.ucall_server_request_query(arguments)
+	runtime.KeepAlive(server)
 	query, err := block(&call, nil)
 	return viewed(query), err
 }
 
-// Body is the body, decoded from chunked framing if it arrived that way; a streamed route refuses
-// it, as DetachedRequest.BodyChunk pulls its body.
-func (request *Request) Body() ([]byte, error) {
+// RequestBody is the body, decoded from chunked framing if it arrived that way; a streamed
+// endpoint refuses it, as Server.RequestBodyChunk pulls its body.
+func (server *Server) RequestBody(request *Request) ([]byte, error) {
+	if err := server.received(request); err != nil {
+		return nil, err
+	}
 	var call callWithResult[C.ucall_bytes_view_t]
 	arguments := open[C.ucall_server_request_body_t](&call)
 	*arguments = C.ucall_server_request_body_t{
-		server: request.server, outcome: call.outcome(), request: request.handle, body: call.result}
+		server: server.handle, outcome: call.outcome(), request: request.handle, body: call.result}
 	C.ucall_server_request_body(arguments)
+	runtime.KeepAlive(server)
 	body, err := block(&call, nil)
 	return viewed(body), err
 }
 
-// PathParameter is the value the route's template captured under name, case-sensitive, failing
-// with StatusNotFound without one.
-func (request *Request) PathParameter(name string) ([]byte, error) {
+// RequestPathParameter is the value the endpoint's template captured under name, case-sensitive,
+// failing with StatusNotFound without one.
+func (server *Server) RequestPathParameter(request *Request, name string) ([]byte, error) {
+	if err := server.received(request); err != nil {
+		return nil, err
+	}
 	var call callWithResult[C.ucall_bytes_view_t]
 	arguments := open[C.ucall_server_request_path_parameter_t](&call)
 	*arguments = C.ucall_server_request_path_parameter_t{
-		server: request.server, outcome: call.outcome(), request: request.handle,
+		server: server.handle, outcome: call.outcome(), request: request.handle,
 		name: call.text(name), value: call.result}
 	C.ucall_server_request_path_parameter(arguments)
+	runtime.KeepAlive(server)
 	value, err := block(&call, nil)
 	return viewed(value), err
 }
 
-// Query is the value of query parameter name, case-sensitive and still percent-encoded, failing
-// with StatusNotFound without one.
-func (request *Request) Query(name string) ([]byte, error) {
+// RequestQueryParameter is the value of query parameter name, case-sensitive and still
+// percent-encoded, failing with StatusNotFound without one.
+func (server *Server) RequestQueryParameter(request *Request, name string) ([]byte, error) {
+	if err := server.received(request); err != nil {
+		return nil, err
+	}
 	var call callWithResult[C.ucall_bytes_view_t]
 	arguments := open[C.ucall_server_request_query_parameter_t](&call)
 	*arguments = C.ucall_server_request_query_parameter_t{
-		server: request.server, outcome: call.outcome(), request: request.handle,
+		server: server.handle, outcome: call.outcome(), request: request.handle,
 		name: call.text(name), value: call.result}
 	C.ucall_server_request_query_parameter(arguments)
+	runtime.KeepAlive(server)
 	value, err := block(&call, nil)
 	return viewed(value), err
 }
 
-// Header is the value of header name, matched case-insensitively, failing with StatusNotFound
-// without one.
-func (request *Request) Header(name string) ([]byte, error) {
+// RequestHeader is the value of header name, matched case-insensitively, failing with
+// StatusNotFound without one.
+func (server *Server) RequestHeader(request *Request, name string) ([]byte, error) {
+	if err := server.received(request); err != nil {
+		return nil, err
+	}
 	var call callWithResult[C.ucall_bytes_view_t]
 	arguments := open[C.ucall_server_request_header_t](&call)
 	*arguments = C.ucall_server_request_header_t{
-		server: request.server, outcome: call.outcome(), request: request.handle,
+		server: server.handle, outcome: call.outcome(), request: request.handle,
 		name: call.text(name), value: call.result}
 	C.ucall_server_request_header(arguments)
+	runtime.KeepAlive(server)
 	value, err := block(&call, nil)
 	return viewed(value), err
 }
 
-// Fields yields every header field line in arrival order, repeated names apart, each name
-// lowercased as the parser keeps it and its value trimmed.
-func (request *Request) Fields() iter.Seq2[[]byte, []byte] {
+// RequestFields yields every header field line in arrival order, repeated names apart, each name
+// lowercased as the parser keeps it and its value trimmed; another server's request yields none.
+func (server *Server) RequestFields(request *Request) iter.Seq2[[]byte, []byte] {
 	return func(yield func(name, value []byte) bool) {
-		count := C.ucall_server_request_fields_count(request.server, request.handle)
+		if server.received(request) != nil {
+			return
+		}
+		count := C.ucall_server_request_fields_count(server.handle, request.handle)
 		for index := C.size_t(0); index < count; index++ {
 			var call callWithResult[[2]C.ucall_bytes_view_t]
 			arguments := open[C.ucall_server_request_field_t](&call)
 			*arguments = C.ucall_server_request_field_t{
-				server: request.server, outcome: call.outcome(), request: request.handle, index: index,
+				server: server.handle, outcome: call.outcome(), request: request.handle, index: index,
 				name: &call.result[0], value: &call.result[1]}
 			C.ucall_server_request_field(arguments)
+			runtime.KeepAlive(server)
 			field, err := block(&call, nil)
 			if err != nil || !yield(viewed(field[0]), viewed(field[1])) {
 				return
@@ -642,108 +776,171 @@ func (request *Request) Fields() iter.Seq2[[]byte, []byte] {
 	}
 }
 
-// Peer is the interface the request arrived on, the client's key and its address, readable after
-// its connection closed.
-func (request *Request) Peer() (Peer, error) {
+// RequestPeer is the interface the request arrived on, the client's key and its address, readable
+// after its connection closed.
+func (server *Server) RequestPeer(request *Request) (Peer, error) {
+	if err := server.received(request); err != nil {
+		return Peer{}, err
+	}
 	var call callWithResult[Peer]
 	arguments := open[C.ucall_server_request_peer_t](&call)
 	*arguments = C.ucall_server_request_peer_t{
-		server: request.server, outcome: call.outcome(), request: request.handle,
+		server: server.handle, outcome: call.outcome(), request: request.handle,
 		network_interface_index: (*C.size_t)(unsafe.Pointer(&call.result.NetworkInterfaceIndex)),
 		static_key:              (*C.ucall_noise_key_t)(unsafe.Pointer(&call.result.StaticKey)),
 		address:                 (*C.ucall_peer_address_t)(unsafe.Pointer(&call.result.Address))}
 	C.ucall_server_request_peer(arguments)
+	runtime.KeepAlive(server)
 	return block(&call, nil)
 }
 
-// PathSegmentsCount is how many path components the request has, as sent.
-func (request *Request) PathSegmentsCount() uint {
-	return uint(C.ucall_server_request_path_segments_count(request.server, request.handle))
+// RequestPathSegmentsCount is how many path components the request has, as sent, and zero for
+// another server's request.
+func (server *Server) RequestPathSegmentsCount(request *Request) uint {
+	if server.received(request) != nil {
+		return 0
+	}
+	count := uint(C.ucall_server_request_path_segments_count(server.handle, request.handle))
+	runtime.KeepAlive(server)
+	return count
 }
 
-// PathSegment is path component index, counting from zero, failing with StatusNotFound past the
-// last one.
-func (request *Request) PathSegment(index uint) ([]byte, error) {
+// RequestPathSegment is path component index, counting from zero, failing with StatusNotFound
+// past the last one.
+func (server *Server) RequestPathSegment(request *Request, index uint) ([]byte, error) {
+	if err := server.received(request); err != nil {
+		return nil, err
+	}
 	var call callWithResult[C.ucall_bytes_view_t]
 	arguments := open[C.ucall_server_request_path_segment_t](&call)
 	*arguments = C.ucall_server_request_path_segment_t{
-		server: request.server, outcome: call.outcome(), request: request.handle,
+		server: server.handle, outcome: call.outcome(), request: request.handle,
 		index: C.size_t(index), segment: call.result}
 	C.ucall_server_request_path_segment(arguments)
+	runtime.KeepAlive(server)
 	segment, err := block(&call, nil)
 	return viewed(segment), err
 }
 
-// PartsCount is how many parts a multipart/form-data body has, zero for any other body.
-func (request *Request) PartsCount() uint {
-	return uint(C.ucall_server_request_parts_count(request.server, request.handle))
+// RequestPartsCount is how many parts a multipart/form-data body has, zero for any other body and
+// for another server's request.
+func (server *Server) RequestPartsCount(request *Request) uint {
+	if server.received(request) != nil {
+		return 0
+	}
+	count := uint(C.ucall_server_request_parts_count(server.handle, request.handle))
+	runtime.KeepAlive(server)
+	return count
 }
 
-// Part is part index of a multipart/form-data body, its payload undecoded.
-func (request *Request) Part(index uint) (RequestPart, error) {
+// RequestPart is part index of a multipart/form-data body, its payload undecoded.
+func (server *Server) RequestPart(request *Request, index uint) (RequestPart, error) {
+	if err := server.received(request); err != nil {
+		return RequestPart{}, err
+	}
 	var call callWithResult[[3]C.ucall_bytes_view_t]
 	arguments := open[C.ucall_server_request_part_t](&call)
 	*arguments = C.ucall_server_request_part_t{
-		server: request.server, outcome: call.outcome(), request: request.handle, index: C.size_t(index),
+		server: server.handle, outcome: call.outcome(), request: request.handle, index: C.size_t(index),
 		name: &call.result[0], content_type: &call.result[1], data: &call.result[2]}
 	C.ucall_server_request_part(arguments)
+	runtime.KeepAlive(server)
 	part, err := block(&call, nil)
 	return RequestPart{Name: viewed(part[0]), ContentType: viewed(part[1]), Data: viewed(part[2])}, err
 }
 
-// taken passes a request handle to a reply, which clears it once it took the request, so a handle
-// still held after a refusal answers 500 when dropped.
-func (call *call) taken(handle *C.ucall_received_http_request_t) *C.ucall_received_http_request_t {
-	return (*C.ucall_received_http_request_t)(call.pin(unsafe.Pointer(handle)))
+// BodyChunk is the body bytes a pull answered, valid until the next pull.
+type BodyChunk struct {
+	view C.ucall_bytes_view_t
 }
 
-// Reply answers with status, full header lines like "content-type: text/plain" and body, and
-// consumes the request; the length, date and server lines are generated.
-func (request *Request) Reply(status HTTPStatus, headers []string, body []byte) error {
+// Bytes are the pulled bytes, empty once the body ended.
+func (chunk BodyChunk) Bytes() []byte { return viewed(chunk.view) }
+
+// RequestBodyChunk pulls the body bytes decoded since the last pull, final once they arrive and
+// empty once the body ended; on a buffered endpoint the first pull is the whole body. A pull inside
+// a handler finding nothing fails with StatusWouldBlock instead, so a worker goroutine pulls.
+func (server *Server) RequestBodyChunk(request *Request) (*Deferred[BodyChunk], error) {
+	deferred := new(Deferred[BodyChunk])
+	if err := server.received(request); err != nil {
+		return submitted(deferred, err)
+	}
+	call := &deferred.call
+	arguments := open[C.ucall_server_request_body_chunk_t](call)
+	*arguments = C.ucall_server_request_body_chunk_t{
+		server: server.handle, outcome: call.outcome(), request: request.handle, data: &call.result.view}
+	C.ucall_server_request_body_chunk(arguments)
+	runtime.KeepAlive(server)
+	return submitted(deferred, nil)
+}
+
+// taken passes a request's handle to a reply through the frame, which the reply clears once it took
+// the request, so the Request itself, holding Go pointers, never crosses to C.
+func (call *call) taken(request *Request) *C.ucall_received_http_request_t {
+	call.slots.request = request.handle
+	return &call.slots.request
+}
+
+// kept reads back the handle a reply left in the frame, so a handle still held after a refusal
+// answers a later reply.
+func (call *call) kept(server *Server, request *Request) {
+	request.handle = call.slots.request
+	runtime.KeepAlive(server)
+}
+
+// ReplyContent answers request with status, full header lines like "content-type: text/plain"
+// and body, and consumes it; the length, date and server lines are generated. A request its loop
+// answered past the deadline fails with StatusAlreadyExists.
+func (server *Server) ReplyContent(request *Request, status HTTPStatus, headers []string, body []byte) error {
+	if err := server.received(request); err != nil {
+		return err
+	}
 	var call callWithResult[struct{}]
 	lines, linesCount := call.texts(headers)
 	arguments := open[C.ucall_server_reply_content_t](&call)
 	*arguments = C.ucall_server_reply_content_t{
-		server: request.server, outcome: call.outcome(), request: call.taken(&request.handle),
+		server: server.handle, outcome: call.outcome(), request: call.taken(request),
 		http_status: C.ucall_http_status_t(status), headers: lines, headers_count: linesCount,
 		body: call.bytes(body)}
 	C.ucall_server_reply_content(arguments)
+	call.kept(server, request)
 	_, err := block(&call, nil)
 	return err
 }
 
-// ReplyError answers with an error status, 400 or above, and a plain-text message, and consumes
-// the request.
-func (request *Request) ReplyError(status HTTPStatus, message string) error {
+// ReplyError answers request with an error status, 400 or above, and a plain-text message, and
+// consumes it.
+func (server *Server) ReplyError(request *Request, status HTTPStatus, message string) error {
+	if err := server.received(request); err != nil {
+		return err
+	}
 	var call callWithResult[struct{}]
 	arguments := open[C.ucall_server_reply_error_t](&call)
 	*arguments = C.ucall_server_reply_error_t{
-		server: request.server, outcome: call.outcome(), request: call.taken(&request.handle),
+		server: server.handle, outcome: call.outcome(), request: call.taken(request),
 		http_status: C.ucall_http_status_t(status), message: call.text(message)}
 	C.ucall_server_reply_error(arguments)
+	call.kept(server, request)
 	_, err := block(&call, nil)
 	return err
 }
 
-// Detach hands the request to a goroutine that may wait, where it gains the replies that may
-// finish later; the polling goroutine itself must never wait on them.
-func (request *Request) Detach() *DetachedRequest {
-	detached := &DetachedRequest{Request: *request}
-	request.handle = nil
-	return detached
-}
-
-// DetachedRequest is a request taken off its polling goroutine, and the only owner of the verbs
-// that may finish later: ReplyParts, ReplyStream and BodyChunk. Close answers 500 for one never
-// replied to.
-type DetachedRequest struct {
-	Request
-}
-
-// Close answers 500 if the request was never replied to. It is idempotent.
-func (detached *DetachedRequest) Close() error {
-	detached.drop()
-	return nil
+// Release answers 500 at once for a request never replied to, rather than at its reply deadline,
+// and consumes it. A begun stream fails with StatusAlreadyExists and stays for ReplyEnd, and a
+// request of a closed server fails with StatusUninitialized.
+func (server *Server) Release(request *Request) error {
+	if err := server.received(request); err != nil {
+		return err
+	}
+	status := Status(C.ucall_server_release(server.handle, request.handle))
+	runtime.KeepAlive(server)
+	if status != StatusUninitialized && status != StatusAlreadyExists {
+		request.handle = nil
+	}
+	if status == StatusSuccess || status == StatusConnectionClosed {
+		return nil
+	}
+	return fail(status, "the request could not be released")
 }
 
 // ReplyPart is one part of a reply body: bytes copied now, bytes sent in place, a range of the
@@ -824,121 +1021,99 @@ func (call *call) parts(parts []ReplyPart) (*C.ucall_reply_part_t, C.size_t) {
 	return (*C.ucall_reply_part_t)(call.pinSlice(unsafe.Pointer(unsafe.SliceData(lowered)), len(lowered))), C.size_t(len(lowered))
 }
 
-// ReplyParts answers with status, header lines and parts concatenated into the body, its length
-// measured from the files, and consumes the request. It is final at once for bytes alone, and with
-// a memory, file or path part stays deferred until every part is sent; a part failing before the
-// head left replaces the reply with 404, 416 or 500, and the Deferred reports the cause.
-func (detached *DetachedRequest) ReplyParts(status HTTPStatus, headers []string, parts []ReplyPart) (*Deferred[struct{}], error) {
+// ReplyVectored answers request with status, header lines and parts concatenated into the body,
+// its length measured from the files, and consumes it. It is final at once for bytes alone, and
+// with a memory, file or path part stays deferred until every part is sent; a part failing before
+// the head left replaces the reply with 404, 416 or 500, and the Deferred reports the cause.
+func (server *Server) ReplyVectored(request *Request, status HTTPStatus, headers []string, parts []ReplyPart) (*Deferred[struct{}], error) {
 	deferred := new(Deferred[struct{}])
+	if err := server.received(request); err != nil {
+		return submitted(deferred, err)
+	}
 	call := &deferred.call
 	lines, linesCount := call.texts(headers)
 	lowered, loweredCount := call.parts(parts)
 	arguments := open[C.ucall_server_reply_vectored_t](call)
 	*arguments = C.ucall_server_reply_vectored_t{
-		server: detached.server, outcome: call.outcome(), request: call.taken(&detached.handle),
+		server: server.handle, outcome: call.outcome(), request: call.taken(request),
 		http_status: C.ucall_http_status_t(status), headers: lines, headers_count: linesCount,
 		parts: lowered, parts_count: loweredCount}
 	C.ucall_server_reply_vectored(arguments)
+	call.kept(server, request)
+	if status := call.status(); status != StatusSuccess && status != StatusDeferred {
+		return nil, call.settle()
+	}
 	return submitted(deferred, nil)
 }
 
-// ReplyStream sends the status line and header lines and opens a body appended part by part, which
-// is chunked unless a Content-Length line declares its length.
-func (detached *DetachedRequest) ReplyStream(status HTTPStatus, headers []string) (*ReplyStream, error) {
-	var call callWithResult[struct{}]
+// ReplyBegin sends the status line and header lines and opens a body ReplyAppend extends part by
+// part, chunked unless a Content-Length line declares its length, until ReplyEnd. Its Deferred is
+// final once the last part is sent, or once a cut, the reply deadline or a stop ended the reply.
+func (server *Server) ReplyBegin(request *Request, status HTTPStatus, headers []string) (*Deferred[struct{}], error) {
+	deferred := new(Deferred[struct{}])
+	if err := server.received(request); err != nil {
+		return submitted(deferred, err)
+	}
+	call := &deferred.call
 	lines, linesCount := call.texts(headers)
-	arguments := open[C.ucall_server_reply_begin_t](&call)
+	arguments := open[C.ucall_server_reply_begin_t](call)
 	*arguments = C.ucall_server_reply_begin_t{
-		server: detached.server, outcome: call.outcome(), request: call.taken(&detached.handle),
+		server: server.handle, outcome: call.outcome(), request: call.taken(request),
 		http_status: C.ucall_http_status_t(status), headers: lines, headers_count: linesCount}
 	C.ucall_server_reply_begin(arguments)
-	if _, err := block(&call, nil); err != nil {
-		return nil, err
+	call.kept(server, request)
+	if status := call.status(); status != StatusSuccess && status != StatusDeferred {
+		return nil, call.settle()
 	}
-	stream := &ReplyStream{server: detached.server, request: detached.handle}
-	detached.handle = nil
-	return stream, nil
-}
-
-// BodyChunk is the body bytes a pull answered, valid until the next pull.
-type BodyChunk struct {
-	view C.ucall_bytes_view_t
-}
-
-// Bytes are the pulled bytes, empty once the body ended.
-func (chunk BodyChunk) Bytes() []byte { return viewed(chunk.view) }
-
-// BodyChunk pulls the body bytes decoded since the last pull, final once they arrive and empty once
-// the body ended; on a buffered route the first pull is the whole body. A pull on the polling
-// goroutine finding nothing fails with StatusWouldBlock instead.
-func (detached *DetachedRequest) BodyChunk() (*Deferred[BodyChunk], error) {
-	deferred := new(Deferred[BodyChunk])
-	call := &deferred.call
-	arguments := open[C.ucall_server_request_body_chunk_t](call)
-	*arguments = C.ucall_server_request_body_chunk_t{
-		server: detached.server, outcome: call.outcome(), request: detached.handle, data: &call.result.view}
-	C.ucall_server_request_body_chunk(arguments)
+	request.reply = deferred
 	return submitted(deferred, nil)
 }
 
-// ReplyStream is a reply whose head left and whose body is appended part by part until End.
-type ReplyStream struct {
-	server  C.ucall_server_t
-	request C.ucall_received_http_request_t
-	// memory holds the bytes of every memory part appended so far, which End hands to its Deferred.
-	memory []unsafe.Pointer
-	pinner runtime.Pinner
-}
-
-// Append queues parts on the body together, or none of them, failing with StatusWouldBlock while
-// the peer lags behind the parts already queued. Memory parts stay pinned until End is final.
-func (stream *ReplyStream) Append(parts []ReplyPart) error {
+// ReplyAppend queues parts on the body ReplyBegin opened, all of them or none, failing with
+// StatusWouldBlock while the peer lags behind the parts already queued. Memory parts stay pinned
+// by ReplyBegin's Deferred until it is final.
+func (server *Server) ReplyAppend(request *Request, parts []ReplyPart) error {
+	if err := server.received(request); err != nil {
+		return err
+	}
 	var call callWithResult[struct{}]
 	lowered, loweredCount := call.parts(parts)
 	arguments := open[C.ucall_server_reply_append_t](&call)
 	*arguments = C.ucall_server_reply_append_t{
-		server: stream.server, outcome: call.outcome(), request: stream.request,
+		server: server.handle, outcome: call.outcome(), request: request.handle,
 		parts: lowered, parts_count: loweredCount}
-	C.ucall_server_reply_append(arguments)
-	if _, err := block(&call, nil); err != nil {
-		return err
-	}
 	for _, part := range parts {
-		if part.kind == C.ucall_reply_part_memory_k && len(part.bytes) != 0 {
-			data := unsafe.Pointer(unsafe.SliceData(part.bytes))
-			stream.pinner.Pin(data)
-			stream.memory = append(stream.memory, data)
+		if part.kind == C.ucall_reply_part_memory_k && len(part.bytes) != 0 && request.reply != nil {
+			request.reply.call.pin(unsafe.Pointer(unsafe.SliceData(part.bytes)))
 		}
 	}
-	return nil
+	C.ucall_server_reply_append(arguments)
+	runtime.KeepAlive(server)
+	_, err := block(&call, nil)
+	return err
 }
 
-// End ends the body, final once its memory and file parts are sent.
-func (stream *ReplyStream) End() (*Deferred[struct{}], error) {
-	deferred := new(Deferred[struct{}])
-	call := &deferred.call
-	for _, data := range stream.memory {
-		call.pin(data)
-	}
-	stream.memory = nil
-	stream.pinner.Unpin()
-	arguments := open[C.ucall_server_reply_end_t](call)
-	*arguments = C.ucall_server_reply_end_t{
-		server: stream.server, outcome: call.outcome(), request: call.taken(&stream.request)}
-	C.ucall_server_reply_end(arguments)
-	return submitted(deferred, nil)
-}
-
-// Close ends a stream not yet ended and waits for its memory and file parts. It is idempotent.
-func (stream *ReplyStream) Close() error {
-	if stream.request == nil {
-		return nil
-	}
-	ended, err := stream.End()
-	if err != nil {
+// ReplyEnd ends the body ReplyBegin opened and consumes the request; ReplyBegin's Deferred turns
+// final once the last part is sent.
+func (server *Server) ReplyEnd(request *Request) error {
+	if err := server.received(request); err != nil {
 		return err
 	}
-	return ended.Close()
+	var call callWithResult[struct{}]
+	arguments := open[C.ucall_server_reply_end_t](&call)
+	*arguments = C.ucall_server_reply_end_t{server: server.handle, request: call.taken(request)}
+	status := Status(C.ucall_server_reply_end(arguments))
+	call.kept(server, request)
+	if request.handle == nil {
+		request.reply = nil
+	}
+	if err := call.settle(); err != nil {
+		return err
+	}
+	if status != StatusSuccess && status != StatusConnectionClosed {
+		return fail(status, "the streamed reply could not end")
+	}
+	return nil
 }
 
 // endregion: Requests
@@ -955,37 +1130,40 @@ type Batching struct {
 	MaxLatency time.Duration
 }
 
-// Batch holds the requests one batch callback received, in arrival order, each taken once. A
-// request never taken stays unanswered until the server is closed.
+// Batch views the requests one batch callback received, in arrival order, each taken once. A
+// request never taken is answered 504 at the reply deadline.
 type Batch struct {
-	server   C.ucall_server_t
 	requests []C.ucall_received_http_request_t
+	identity uint64
+	owned    *serverOwned
 }
 
 // Len is how many requests the batch holds.
 func (batch Batch) Len() int { return len(batch.requests) }
 
-// Take hands over request index, which its taker replies to.
+// Take hands over request index, which its taker answers through the server.
 func (batch Batch) Take(index int) *Request {
-	return &Request{server: batch.server, handle: batch.requests[index]}
+	return &Request{handle: batch.requests[index], identity: batch.identity, owned: batch.owned}
 }
 
 //export ucallBatches
-func ucallBatches(server C.ucall_server_t, requests *C.ucall_received_http_request_t, count C.size_t, context unsafe.Pointer) {
-	handled[func(batch Batch)](context)(Batch{server: server, requests: unsafe.Slice(requests, int(count))})
+func ucallBatches(_ C.ucall_server_t, requests *C.ucall_received_http_request_t, count C.size_t, context unsafe.Pointer) {
+	batches := handled[routedHandler[func(*Server, Batch)]](context)
+	server := batches.server.Value()
+	batches.handler(server, Batch{requests: unsafe.Slice(requests, int(count)), identity: server.identity, owned: server.owned})
 }
 
-// PooledBatchEndpoint is one pooled batch endpoint, drained by one goroutine at a time until its
-// server closes.
-type PooledBatchEndpoint struct {
-	server C.ucall_server_t
-	handle C.ucall_http_batch_endpoint_t
+// BatchEndpoint is the handle of one pooled or local batch endpoint, which the server's batch verbs
+// take, as the C interface keeps one handle type for both.
+type BatchEndpoint struct {
+	handle   C.ucall_http_batch_endpoint_t
+	identity uint64
 }
 
-// PooledBatch collects requests matching path and verb from every event loop into one queue, which
-// the returned endpoint drains into handler on whichever goroutine polls it.
-func (server *Server) PooledBatch(path string, verb Verb, options Batching, handler func(batch Batch)) (*PooledBatchEndpoint, error) {
-	handle := cgo.NewHandle(handler)
+// addBatchEndpoint registers handler through add, the pooled or the local registration.
+func (server *Server) addBatchEndpoint(path string, verb Verb, options Batching, handler func(*Server, Batch),
+	add func(*C.ucall_server_add_http_pooled_batch_endpoint_t)) (BatchEndpoint, error) {
+	handle := cgo.NewHandle(routedHandler[func(*Server, Batch)]{handler, weak.Make(server)})
 	// A missing handler crosses as a missing callback, which C refuses after a closed server.
 	callback := C.ucall_go_batches()
 	if handler == nil {
@@ -1005,36 +1183,70 @@ func (server *Server) PooledBatch(path string, verb Verb, options Batching, hand
 		max_latency_microseconds: microseconds(options.MaxLatency),
 		endpoint:                 call.result,
 	}
-	C.ucall_server_add_http_pooled_batch_endpoint(arguments)
+	add(arguments)
 	endpoint, err := block(&call, nil)
 	if err != nil {
 		handle.Delete()
-		return nil, err
+		return BatchEndpoint{}, err
 	}
-	server.handles = append(server.handles, handle)
-	return &PooledBatchEndpoint{server: server.handle, handle: endpoint}, nil
+	server.owned.route(handle)
+	return BatchEndpoint{handle: endpoint, identity: server.identity}, nil
 }
 
-// TakeBatch runs the handler on this goroutine if a batch is due, waiting up to timeout for one;
-// zero performs one nonblocking round.
-func (endpoint *PooledBatchEndpoint) TakeBatch(timeout time.Duration) error {
+// AddHTTPPooledBatchEndpoint collects requests matching path and verb from every event loop into
+// one queue, which Server.TakePooledBatches drains into handler on whichever goroutine polls it.
+func (server *Server) AddHTTPPooledBatchEndpoint(path string, verb Verb, options Batching, handler func(*Server, Batch)) (BatchEndpoint, error) {
+	return server.addBatchEndpoint(path, verb, options, handler, func(arguments *C.ucall_server_add_http_pooled_batch_endpoint_t) {
+		C.ucall_server_add_http_pooled_batch_endpoint(arguments)
+	})
+}
+
+// AddHTTPLocalBatchEndpoint batches requests matching path and verb per event loop into handler,
+// which each loop runs on its own requests inside TakeCall or TakeCalls, where it may reply; it
+// must not take calls itself. Every polling loop may run it at once.
+func (server *Server) AddHTTPLocalBatchEndpoint(path string, verb Verb, options Batching, handler func(*Server, Batch)) (BatchEndpoint, error) {
+	return server.addBatchEndpoint(path, verb, options, handler, func(arguments *C.ucall_server_add_http_pooled_batch_endpoint_t) {
+		C.ucall_server_add_http_local_batch_endpoint(arguments)
+	})
+}
+
+// registered refuses an endpoint another server registered.
+func (server *Server) registered(endpoint BatchEndpoint) error {
+	if endpoint.identity != server.identity {
+		return fail(StatusInvalidArgument, "the endpoint was registered on another server")
+	}
+	return nil
+}
+
+// TakePooledBatch runs the pooled endpoint's handler on this goroutine if a batch is due, waiting
+// up to timeout for one; zero performs one nonblocking round.
+func (server *Server) TakePooledBatch(endpoint BatchEndpoint, timeout time.Duration) error {
+	if err := server.registered(endpoint); err != nil {
+		return err
+	}
 	var call callWithResult[struct{}]
 	arguments := open[C.ucall_server_take_pooled_batch_t](&call)
 	*arguments = C.ucall_server_take_pooled_batch_t{
-		server: endpoint.server, outcome: call.outcome(), endpoint: endpoint.handle,
+		server: server.handle, outcome: call.outcome(), endpoint: endpoint.handle,
 		timeout_microseconds: microseconds(timeout)}
 	C.ucall_server_take_pooled_batch(arguments)
+	runtime.KeepAlive(server)
 	_, err := block(&call, nil)
 	return err
 }
 
-// TakeBatches runs the handler on this goroutine for every due batch until the server stops.
-func (endpoint *PooledBatchEndpoint) TakeBatches() error {
+// TakePooledBatches runs the pooled endpoint's handler on this goroutine for every due batch until
+// the server stops.
+func (server *Server) TakePooledBatches(endpoint BatchEndpoint) error {
+	if err := server.registered(endpoint); err != nil {
+		return err
+	}
 	var call callWithResult[struct{}]
 	arguments := open[C.ucall_server_take_pooled_batches_t](&call)
 	*arguments = C.ucall_server_take_pooled_batches_t{
-		server: endpoint.server, outcome: call.outcome(), endpoint: endpoint.handle}
+		server: server.handle, outcome: call.outcome(), endpoint: endpoint.handle}
 	C.ucall_server_take_pooled_batches(arguments)
+	runtime.KeepAlive(server)
 	_, err := block(&call, nil)
 	return err
 }
@@ -1049,66 +1261,18 @@ type BatchEndpointStatistics struct {
 	ExpiredBatches uint64
 }
 
-// Statistics copies the endpoint's counters, from any goroutine while it is polled.
-func (endpoint *PooledBatchEndpoint) Statistics() (BatchEndpointStatistics, error) {
+// BatchEndpointStatistics copies the endpoint's counters, from any goroutine while it is polled.
+func (server *Server) BatchEndpointStatistics(endpoint BatchEndpoint) (BatchEndpointStatistics, error) {
+	if err := server.registered(endpoint); err != nil {
+		return BatchEndpointStatistics{}, err
+	}
 	var call callWithResult[BatchEndpointStatistics]
 	arguments := open[C.ucall_server_batch_endpoint_statistics_t](&call)
 	*arguments = C.ucall_server_batch_endpoint_statistics_t{
-		server: endpoint.server, outcome: call.outcome(), endpoint: endpoint.handle,
+		server: server.handle, outcome: call.outcome(), endpoint: endpoint.handle,
 		statistics: (*C.ucall_batch_endpoint_statistics_t)(unsafe.Pointer(call.result))}
 	C.ucall_server_batch_endpoint_statistics(arguments)
-	return block(&call, nil)
-}
-
-// LocalBatchEndpoint is one local batch endpoint whose event loops each fire their own batches, so
-// nothing drains it; it answers statistics until its server closes.
-type LocalBatchEndpoint struct {
-	server C.ucall_server_t
-	handle C.ucall_http_batch_endpoint_t
-}
-
-// LocalBatch batches requests matching path and verb per event loop into handler, which each loop
-// runs on its own requests inside TakeCall or TakeCalls, where it may reply; it must not take calls
-// itself. Every polling loop may run it at once.
-func (server *Server) LocalBatch(path string, verb Verb, options Batching, handler func(batch Batch)) (*LocalBatchEndpoint, error) {
-	handle := cgo.NewHandle(handler)
-	// A missing handler crosses as a missing callback, which C refuses after a closed server.
-	callback := C.ucall_go_batches()
-	if handler == nil {
-		callback = nil
-	}
-	var call callWithResult[C.ucall_http_batch_endpoint_t]
-	arguments := open[C.ucall_server_add_http_local_batch_endpoint_t](&call)
-	*arguments = C.ucall_server_add_http_local_batch_endpoint_t{
-		server:                   server.handle,
-		outcome:                  call.outcome(),
-		uri_template:             call.text(path),
-		verb:                     C.ucall_verb_t(verb),
-		callback:                 callback,
-		context:                  contextOf(handle),
-		min_batch_size:           C.size_t(options.MinSize),
-		max_batch_size:           C.size_t(options.MaxSize),
-		max_latency_microseconds: microseconds(options.MaxLatency),
-		endpoint:                 call.result,
-	}
-	C.ucall_server_add_http_local_batch_endpoint(arguments)
-	endpoint, err := block(&call, nil)
-	if err != nil {
-		handle.Delete()
-		return nil, err
-	}
-	server.handles = append(server.handles, handle)
-	return &LocalBatchEndpoint{server: server.handle, handle: endpoint}, nil
-}
-
-// Statistics copies the endpoint's counters, from any goroutine while its loops run.
-func (endpoint *LocalBatchEndpoint) Statistics() (BatchEndpointStatistics, error) {
-	var call callWithResult[BatchEndpointStatistics]
-	arguments := open[C.ucall_server_batch_endpoint_statistics_t](&call)
-	*arguments = C.ucall_server_batch_endpoint_statistics_t{
-		server: endpoint.server, outcome: call.outcome(), endpoint: endpoint.handle,
-		statistics: (*C.ucall_batch_endpoint_statistics_t)(unsafe.Pointer(call.result))}
-	C.ucall_server_batch_endpoint_statistics(arguments)
+	runtime.KeepAlive(server)
 	return block(&call, nil)
 }
 

@@ -317,7 +317,7 @@ struct test_settings_t : common_settings_t {
     bool refuse_skips = false;
     ucall_io_backend_t backend = ucall_io_backend_automatic_k;
     ucall_cpu_class_t cpu_class_ceiling = ucall_cpu_class_unknown_k;
-    char const* direct_directory = ".";
+    char const* direct_directory = nullptr;
 };
 
 /** Reads every @c test_settings_t field, each from its flag or else its variable. */
@@ -855,9 +855,10 @@ struct scratch_directory_t {
 };
 
 /** A fresh directory whose filesystem serves unbuffered reads, for cases that read files with
- *  @c O_DIRECT: under @c UCALL_TEST_DIRECT_DIRECTORY, else the working directory, which CTest sets
- *  to the build tree, since @c /tmp is often tmpfs. It probes with one aligned read, and @c reason
- *  says why a filesystem cannot serve, naming the path and the filesystem. */
+ *  @c O_DIRECT: under @c UCALL_TEST_DIRECT_DIRECTORY, which CTest sets to the build tree, since
+ *  @c /tmp is often tmpfs, else the system's temporary folder, so a run never leaves files in the
+ *  checkout. It probes with one aligned read, and @c reason says why a filesystem cannot serve,
+ *  naming the path and the filesystem. */
 struct direct_directory_t {
     std::string path;
     std::string reason;
@@ -865,7 +866,11 @@ struct direct_directory_t {
     std::uint32_t alignment = 0;
 
     direct_directory_t() {
-        std::string pattern = fmt::format("{}/ucall-direct-XXXXXX", test_run.settings.direct_directory);
+        char const* const base = test_run.settings.direct_directory;
+        std::error_code ignored;
+        std::string pattern = fmt::format(
+            "{}/ucall-direct-XXXXXX",
+            base ? std::string {base} : std::filesystem::temp_directory_path(ignored).string());
         if (!mkdtemp(pattern.data())) {
             reason = fmt::format("no directory could be made as {}", pattern);
             return;

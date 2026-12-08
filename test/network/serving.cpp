@@ -27,6 +27,9 @@ struct polling_fixture_t {
     std::array<ucall_client_t, 2> clients {};
     ucall_received_http_request_t held {};
     std::size_t echoes {};
+
+    /** The outcome of the stream <tt>/abandon</tt> opens, which outlives the server's free. */
+    ucall_outcome_t streamed {};
     std::string address;
 
     /** The first setup step that failed, which every case checks before it starts. */
@@ -47,13 +50,28 @@ struct polling_fixture_t {
         ++fixture.echoes;
         fixture.reply(request);
     }
+
+    /** Opens a stream, appends one part, and keeps the request as @c held without ending it. */
+    static void abandon(ucall_server_t server, ucall_received_http_request_t request, void* context) {
+        auto& fixture = *static_cast<polling_fixture_t*>(context);
+        ucall_server_reply_begin_t begin {server, &fixture.streamed, &request, ucall_http_status_ok_k, nullptr, 0};
+        ucall_server_reply_begin(&begin);
+        expect_true(ucall_outcome_status(&fixture.streamed) == ucall_status_deferred_k, "begin: {}",
+                    ucall_status_name(ucall_outcome_status(&fixture.streamed)));
+        ucall_outcome_t outcome {};
+        ucall_reply_part_t const part = bytes_part("partial");
+        ucall_server_reply_append_t append {server, &outcome, request, &part, 1};
+        ucall_server_reply_append(&append);
+        expect_true(outcome.status == ucall_status_success_k, "append: {}", ucall_status_name(outcome.status));
+        fixture.held = request;
+    }
     static void hold(ucall_server_t, ucall_received_http_request_t request, void* context) {
         auto& fixture = *static_cast<polling_fixture_t*>(context);
         expect_true(!fixture.held, "a second request arrived while one is held");
         fixture.held = request;
     }
     polling_fixture_t(sweep_cell_t const& cell, ucall_received_http_batch_callback_t batch_callback = nullptr,
-                      void* batch_context = nullptr) {
+                      void* batch_context = nullptr, std::size_t reply_timeout_microseconds = 0) {
         ucall_outcome_t outcome {};
         ucall_network_interface_t network_interface {};
         network_interface.address = bytes_view("127.0.0.1:0");
@@ -63,13 +81,15 @@ struct polling_fixture_t {
         config.interfaces_count = 1;
         config.backend = cell.backend;
         config.cpu_class_ceiling = cell.cpu_class_ceiling;
+        config.reply_timeout_microseconds = reply_timeout_microseconds;
         ucall_server_options_t resolved {};
         ucall_server_init_t init {&server, &outcome, &config, &resolved};
         ucall_server_init(&init);
         if ((status = outcome.status) != ucall_status_success_k) return;
         address = fmt::format("http://{}", text_view(resolved.interfaces[0].address));
         using route_t = std::pair<char const*, ucall_received_http_request_callback_t>;
-        for (auto [route, callback] : {route_t {"/echo", echo}, route_t {"/hold", hold}}) {
+        for (auto [route, callback] :
+             {route_t {"/echo", echo}, route_t {"/hold", hold}, route_t {"/abandon", abandon}}) {
             ucall_server_add_http_endpoint_t add {server,   &outcome, bytes_view(route), ucall_verb_post_k,
                                                   callback, this};
             ucall_server_add_http_endpoint(&add);
@@ -284,6 +304,309 @@ static void test_second_poller_is_refused(sweep_cell_t const& cell) {
                 ucall_status_name(outcome.status));
     ucall_server_stop(fixture.server);
     owner.join();
+}
+
+/** Registrations on another thread race the first poll: each one before the refusal routes, the
+ *  first refused one does not, and none after it registers. Batch registrations racing the close
+ *  of a server whose loops never opened end before the close wakes the batch endpoints, and a
+ *  second close and a bound client's takes racing it see the server closed once, released once. */
+static void test_registration_races_first_poll(sweep_cell_t const& cell) {
+    polling_fixture_t fixture {cell};
+    if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
+    constexpr std::size_t registrations_limit_k = 1 << 16;
+    std::atomic<bool> racing {};
+    std::size_t registered = 0;
+    ucall_status_t refusal {ucall_status_success_k};
+    std::thread registering {[&] {
+        ucall_outcome_t outcome {};
+        for (; registered != registrations_limit_k; ++registered) {
+            std::string const path = fmt::format("/race/{}", registered);
+            ucall_server_add_http_endpoint_t add {
+                fixture.server, &outcome, bytes_view(path), ucall_verb_post_k, polling_fixture_t::echo, &fixture};
+            ucall_server_add_http_endpoint(&add);
+            if ((refusal = outcome.status) != ucall_status_success_k) break;
+            racing.store(true, std::memory_order_release);
+        }
+        // A first registration refused frees the poll too, which the checks below then fail.
+        racing.store(true, std::memory_order_release);
+    }};
+    while (!racing.load(std::memory_order_acquire)) std::this_thread::yield();
+    fixture.serve();
+    registering.join();
+    if (!expect_true(registered && refusal == ucall_status_contended_k, "registration ended with {} after {}",
+                     ucall_status_name(refusal), registered))
+        return;
+    call_t last, refused;
+    std::string const last_path = fmt::format("/race/{}", registered - 1),
+                      refused_path = fmt::format("/race/{}", registered);
+    last.submit(fixture, 0, last_path.c_str());
+    if (last.success(fixture.wait(0)))
+        expect_true(ucall_client_response_status(last.response) == ucall_http_status_ok_k, "the last route answered {}",
+                    ucall_client_response_status(last.response));
+    refused.submit(fixture, 1, refused_path.c_str());
+    if (refused.success(fixture.wait(1)))
+        expect_true(ucall_client_response_status(refused.response) == 404, "the refused route answered {}",
+                    ucall_client_response_status(refused.response));
+
+    polling_fixture_t closing {cell};
+    if (!expect_true(closing.status == ucall_status_success_k, "setup: {}", ucall_status_name(closing.status))) return;
+    ucall_client_t bound {};
+    ucall_client_options_t bound_options {};
+    bound_options.max_concurrent_connections = 1;
+    bound_options.backend = cell.backend;
+    bound_options.cpu_class_ceiling = cell.cpu_class_ceiling;
+    bound_options.server = closing.server;
+    ucall_outcome_t bound_outcome {};
+    ucall_client_init_t bound_init {&bound, &bound_outcome, &bound_options, nullptr};
+    ucall_client_init(&bound_init);
+    if (!expect_true(bound_outcome.status == ucall_status_success_k, "binding: {}",
+                     ucall_status_name(bound_outcome.status)))
+        return;
+    std::atomic<bool> batching {};
+    std::size_t batched = 0;
+    ucall_status_t batch_refusal {ucall_status_success_k};
+    std::thread adding {[&] {
+        ucall_outcome_t outcome {};
+        for (; batched != registrations_limit_k; ++batched) {
+            std::string const path = fmt::format("/batch/{}", batched);
+            ucall_http_batch_endpoint_t endpoint {};
+            ucall_server_add_http_pooled_batch_endpoint_t add {
+                closing.server,
+                &outcome,
+                bytes_view(path),
+                ucall_verb_post_k,
+                [](ucall_server_t, ucall_received_http_request_t const*, std::size_t, void*) {},
+                nullptr,
+                2,
+                2,
+                100000,
+                &endpoint};
+            ucall_server_add_http_pooled_batch_endpoint(&add);
+            if ((batch_refusal = outcome.status) != ucall_status_success_k) break;
+            batching.store(true, std::memory_order_release);
+        }
+        batching.store(true, std::memory_order_release);
+    }};
+    std::thread taking {[&] {
+        ucall_outcome_t taken {};
+        std::size_t count = 0;
+        ucall_client_take_completed_t take {bound, &taken, nullptr, 0, &count, 0};
+        do ucall_client_take_completed(&take);
+        while (taken.status != ucall_status_uninitialized_k);
+    }};
+    while (!batching.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::thread second_close {[&] { ucall_server_close(closing.server); }};
+    ucall_server_close(closing.server);
+    second_close.join();
+    taking.join();
+    adding.join();
+    ucall_client_free(bound);
+    expect_true(batched && (batch_refusal == ucall_status_contended_k || batch_refusal == ucall_status_uninitialized_k),
+                "batch registration ended with {} after {}", ucall_status_name(batch_refusal), batched);
+}
+
+/** A request its handler keeps past a 10 ms deadline is answered 504 by its loop, which counts it,
+ *  and the holder's later reply answers @c ucall_status_already_exists_k and hands it back, so the
+ *  connection serves on. */
+static void test_reply_deadline(sweep_cell_t const& cell) {
+    constexpr std::size_t ten_milliseconds_us_k = 10'000;
+    polling_fixture_t fixture {cell, nullptr, nullptr, ten_milliseconds_us_k};
+    if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
+    call_t held, next;
+    held.submit(fixture, 0, "/hold");
+    if (!expect_true(fixture.await_held(0), "the held request never arrived")) return;
+    if (held.success(fixture.wait(0)))
+        expect_true(ucall_client_response_status(held.response) == 504, "the held request was answered {}",
+                    ucall_client_response_status(held.response));
+    ucall_outcome_t outcome {};
+    ucall_server_reply_content_t late {fixture.server, &outcome, &fixture.held,     ucall_http_status_ok_k,
+                                       nullptr,        0,        bytes_view("late")};
+    ucall_server_reply_content(&late);
+    expect_true(outcome.status == ucall_status_already_exists_k, "the late reply answered {}",
+                ucall_status_name(outcome.status));
+    expect_true(!fixture.held, "the late reply kept the request");
+    fixture.held = nullptr;
+    ucall_event_loop_statistics_t statistics {};
+    ucall_server_event_loop_statistics_t read {fixture.server, &outcome, 0, &statistics};
+    ucall_server_event_loop_statistics(&read);
+    expect_true(statistics.replies_timed_out == 1, "{} replies timed out", statistics.replies_timed_out);
+    next.submit(fixture);
+    next.success(fixture.wait(0));
+}
+
+/** A drain waits for a request its handler forgot only until its 10 ms reply deadline, when its
+ *  loop answers it 504, so the close returns, and the holder's reads and reply after the close
+ *  answer @c ucall_status_uninitialized_k without touching what the close released. */
+static void test_reply_deadline_at_stop(sweep_cell_t const& cell) {
+    constexpr std::size_t ten_milliseconds_us_k = 10'000;
+    polling_fixture_t fixture {cell, nullptr, nullptr, ten_milliseconds_us_k};
+    if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
+    call_t held;
+    held.submit(fixture, 0, "/hold");
+    if (!expect_true(fixture.await_held(0), "the held request never arrived")) return;
+    ucall_server_stop(fixture.server);
+    ucall_completed_call_t completed {};
+    steady_clock::time_point const deadline = steady_clock::now() + wait_limit_k;
+    ucall_outcome_t polled {};
+    ucall_server_take_call_t poll {fixture.server, &polled, 0, 1000};
+    do ucall_server_take_call(&poll);
+    while (!fixture.take(0, &completed, 1) && steady_clock::now() <= deadline);
+    if (held.success(completed))
+        expect_true(ucall_client_response_status(held.response) == 504, "the held request was answered {}",
+                    ucall_client_response_status(held.response));
+    ucall_server_close(fixture.server);
+    ucall_outcome_t outcome {};
+    ucall_bytes_view_t body {};
+    ucall_server_request_body_t read {fixture.server, &outcome, fixture.held, &body};
+    ucall_server_request_body(&read);
+    expect_true(outcome.status == ucall_status_uninitialized_k, "the read after the close answered {}",
+                ucall_status_name(outcome.status));
+    ucall_server_reply_content_t late {fixture.server, &outcome, &fixture.held,     ucall_http_status_ok_k,
+                                       nullptr,        0,        bytes_view("late")};
+    ucall_server_reply_content(&late);
+    expect_true(outcome.status == ucall_status_uninitialized_k, "the reply after the close answered {}",
+                ucall_status_name(outcome.status));
+    expect_true(ucall_server_release(fixture.server, fixture.held) == ucall_status_uninitialized_k,
+                "the release after the close took the request");
+    fixture.held = nullptr;
+}
+
+/** A stream its holder keeps unended after its head and one part is cut once a 10 ms deadline
+ *  passes without another: its peer reads the body cut short, its outcome reports the timeout, a
+ *  release answers @c ucall_status_already_exists_k and leaves it, and its end hands it back. */
+static void test_reply_deadline_cuts_streams(sweep_cell_t const& cell) {
+    constexpr std::size_t ten_milliseconds_us_k = 10'000;
+    polling_fixture_t fixture {cell, nullptr, nullptr, ten_milliseconds_us_k};
+    if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
+    for (std::size_t stream = 0; stream != 2; ++stream) {
+        call_t abandoned;
+        abandoned.submit(fixture, stream % 2, "/abandon");
+        ucall_completed_call_t const completed = fixture.wait(stream % 2);
+        expect_true(completed.context == &abandoned && completed.outcome.status != ucall_status_success_k &&
+                        completed.outcome.status != ucall_status_timeout_k,
+                    "the cut stream completed {}", ucall_status_name(completed.outcome.status));
+        steady_clock::time_point const deadline = steady_clock::now() + wait_limit_k;
+        while (ucall_outcome_status(&fixture.streamed) == ucall_status_deferred_k && steady_clock::now() <= deadline)
+            fixture.serve();
+        expect_true(ucall_outcome_status(&fixture.streamed) == ucall_status_timeout_k, "the stream ended {}",
+                    ucall_status_name(ucall_outcome_status(&fixture.streamed)));
+        ucall_status_t const released = ucall_server_release(fixture.server, fixture.held);
+        expect_true(released == ucall_status_already_exists_k, "the release of the cut stream answered {}",
+                    ucall_status_name(released));
+        ucall_server_reply_end_t end {fixture.server, &fixture.held};
+        ucall_status_t const ended = ucall_server_reply_end(&end);
+        expect_true(ended != ucall_status_invalid_argument_k && !fixture.held, "the end of the cut stream answered {}",
+                    ucall_status_name(ended));
+    }
+    ucall_outcome_t outcome {};
+    ucall_event_loop_statistics_t statistics {};
+    ucall_server_event_loop_statistics_t read {fixture.server, &outcome, 0, &statistics};
+    ucall_server_event_loop_statistics(&read);
+    expect_true(statistics.replies_timed_out == 2, "{} replies timed out", statistics.replies_timed_out);
+}
+
+/** Requests their holders forget past a 10 ms deadline are answered 504, and each keeps its record
+ *  for a hand-back that never comes, counted against the loop's budget for abandoned requests;
+ *  once it is spent, later requests are answered 503 without reaching their handler, so forgetting
+ *  more requests than the budget, deadline after deadline, parks no further records. */
+static void test_reply_deadline_bounds_forgotten_requests(sweep_cell_t const& cell) {
+    constexpr std::size_t ten_milliseconds_us_k = 10'000;
+    // Two connections of one pipelined request each make the loop's budget two.
+    constexpr std::size_t budget_k = 2, forgotten_k = 3 * budget_k;
+    polling_fixture_t fixture {cell, nullptr, nullptr, ten_milliseconds_us_k};
+    if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
+    std::size_t timed_out = 0, refused = 0;
+    for (std::size_t round = 0; round != forgotten_k; ++round) {
+        call_t forgotten;
+        forgotten.submit(fixture, round % 2, "/hold");
+        if (!forgotten.success(fixture.wait(round % 2))) return;
+        unsigned const status = ucall_client_response_status(forgotten.response);
+        timed_out += status == 504;
+        refused += status == 503;
+        // Dropped without a reply or a release.
+        fixture.held = nullptr;
+    }
+    expect_true(timed_out == budget_k && refused == forgotten_k - budget_k, "{} answered 504 and {} answered 503",
+                timed_out, refused);
+    ucall_outcome_t outcome {};
+    ucall_event_loop_statistics_t statistics {};
+    ucall_server_event_loop_statistics_t read {fixture.server, &outcome, 0, &statistics};
+    ucall_server_event_loop_statistics(&read);
+    expect_true(statistics.replies_timed_out == budget_k && statistics.refused_requests == forgotten_k - budget_k,
+                "{} replies timed out and {} requests were refused", statistics.replies_timed_out,
+                statistics.refused_requests);
+}
+
+/** A bound client freed on another thread while its call waits at the server retires under its
+ *  loop's claim before the free returns, so the URL it was called with may go at once, and the loop
+ *  serves on: the held request's reply finds the client gone, and an echo still answers. */
+static void test_bound_client_free_off_the_loop(sweep_cell_t const& cell) {
+    polling_fixture_t fixture {cell};
+    if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
+    ucall_client_t bound {};
+    ucall_client_options_t options {};
+    options.max_concurrent_connections = 1;
+    options.backend = cell.backend;
+    options.cpu_class_ceiling = cell.cpu_class_ceiling;
+    options.server = fixture.server;
+    ucall_outcome_t outcome {};
+    ucall_client_init_t init {&bound, &outcome, &options, nullptr};
+    ucall_client_init(&init);
+    if (!expect_true(outcome.status == ucall_status_success_k, "binding: {}", ucall_status_name(outcome.status)))
+        return;
+    std::string url = fmt::format("{}/hold", fixture.address);
+    ucall_client_call_t call {};
+    call.client = bound;
+    call.outcome = &outcome;
+    call.url = bytes_view(url);
+    call.verb = ucall_verb_post_k;
+    ucall_client_call(&call);
+    if (!expect_true(outcome.status == ucall_status_success_k, "call: {}", ucall_status_name(outcome.status))) return;
+    steady_clock::time_point const deadline = steady_clock::now() + wait_limit_k;
+    while (!fixture.held && steady_clock::now() <= deadline) fixture.serve();
+    if (!expect_true(fixture.held != nullptr, "the bound call never arrived")) return;
+    std::thread freeing {[&] { ucall_client_free(bound); }};
+    freeing.join();
+    url.assign(url.size(), 'x');
+    ucall_server_reply_content_t reply {.server = fixture.server,
+                                        .outcome = &outcome,
+                                        .request = &fixture.held,
+                                        .http_status = ucall_http_status_ok_k,
+                                        .body = bytes_view("late")};
+    ucall_server_reply_content(&reply);
+    for (std::size_t round = 0; round != 8; ++round) fixture.serve();
+    call_t next;
+    next.submit(fixture);
+    if (next.success(fixture.wait(0)))
+        expect_true(ucall_client_response_status(next.response) == ucall_http_status_ok_k, "the echo answered {}",
+                    ucall_client_response_status(next.response));
+}
+
+/** A close on a thread other than the one polling the loop drains a request held when it began:
+ *  that thread keeps taking until its take answers the loop retired, which a ring only it may enter
+ *  needs, and the held request's reply arrives whole. */
+static void test_close_off_the_polling_thread(sweep_cell_t const& cell) {
+    polling_fixture_t fixture {cell};
+    if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
+    call_t held;
+    held.submit(fixture, 0, "/hold");
+    if (!expect_true(fixture.await_held(0), "the held request never arrived")) return;
+    std::thread closing {[&] { ucall_server_close(fixture.server); }};
+    fixture.reply(std::exchange(fixture.held, nullptr));
+    ucall_completed_call_t completed {};
+    ucall_outcome_t polled {};
+    ucall_server_take_call_t poll {fixture.server, &polled, 0, 1000};
+    steady_clock::time_point const deadline = steady_clock::now() + wait_limit_k;
+    bool answered = false, retired = false;
+    while ((!answered || !retired) && steady_clock::now() <= deadline) {
+        if (!retired) ucall_server_take_call(&poll);
+        retired |= polled.status == ucall_status_connection_closed_k || polled.status == ucall_status_uninitialized_k;
+        answered |= fixture.take(0, &completed, 1) != 0;
+    }
+    closing.join();
+    if (expect_true(answered, "the held request was never answered") && held.success(completed))
+        expect_true(ucall_client_response_status(held.response) == ucall_http_status_ok_k, "answered {}",
+                    ucall_client_response_status(held.response));
 }
 
 #pragma endregion Progress
@@ -714,7 +1037,7 @@ static void test_batch_timeout_sleeps(sweep_cell_t const& cell) {
     ucall_outcome_t outcome {};
     ucall_server_take_pooled_batch_t missing {fixture.server, &outcome, nullptr, 0};
     ucall_server_take_pooled_batch(&missing);
-    expect_true(outcome.status == ucall_status_invalid_argument_k, "{}", ucall_status_name(outcome.status));
+    expect_true(outcome.status == ucall_status_uninitialized_k, "{}", ucall_status_name(outcome.status));
     // No event loop is ever polled, so only the polling owner's own wait can end the call.
     // The Windows `clock` counts wall time, so there the process's processor time is read.
     auto const processor_now = [] {
@@ -1327,6 +1650,14 @@ static void test_fresh_connection_kept(sweep_cell_t const& cell, split_mix_gener
 
 void test_serving_cell(sweep_cell_t const& cell, split_mix_generator_t& generator) {
     if (cell.security == ucall_security_none_k) {
+        using serving_t = serial_network<uc::io_queues_t>::serving_t;
+        constexpr std::size_t ten_seconds_us_k = 10'000'000;
+        constexpr std::uint64_t ten_seconds_ns_k = std::uint64_t {10'000'000'000};
+        std::uint64_t const before = util::monotonic_ns();
+        std::uint64_t const deadline = util::deadline_after(ten_seconds_us_k);
+        expect_true(deadline >= before + ten_seconds_ns_k, "10 s deadline wrapped: {} vs {}", deadline, before);
+        expect_true(serving_t::batch_due_after(100, ten_seconds_us_k) == 100 + ten_seconds_ns_k,
+                    "10 s batch_due_after wrapped");
         test_progress_and_retention(cell);
         test_completion_credits(cell);
         test_timeout_and_cancel(cell);
@@ -1353,6 +1684,14 @@ void run_serving_cases(sweep_cell_t const& cell, std::string const& cell_label) 
         run_cell_case(cell_label, "test_pipelined_batches", test_pipelined_batches, cell);
         run_cell_case(cell_label, "test_batch_slots_free_before_firing", test_batch_slots_free_before_firing, cell);
         run_cell_case(cell_label, "test_batches_skip_abandoned", test_batches_skip_abandoned, cell);
+        run_cell_case(cell_label, "test_registration_races_first_poll", test_registration_races_first_poll, cell);
+        run_cell_case(cell_label, "test_reply_deadline", test_reply_deadline, cell);
+        run_cell_case(cell_label, "test_reply_deadline_at_stop", test_reply_deadline_at_stop, cell);
+        run_cell_case(cell_label, "test_reply_deadline_cuts_streams", test_reply_deadline_cuts_streams, cell);
+        run_cell_case(cell_label, "test_reply_deadline_bounds_forgotten_requests",
+                      test_reply_deadline_bounds_forgotten_requests, cell);
+        run_cell_case(cell_label, "test_bound_client_free_off_the_loop", test_bound_client_free_off_the_loop, cell);
+        run_cell_case(cell_label, "test_close_off_the_polling_thread", test_close_off_the_polling_thread, cell);
     }
     if (cell.security == ucall_security_none_k && cell.cpu_class_ceiling == ucall_cpu_class_unknown_k &&
         cell.backend == ucall_io_backend_posix_k)

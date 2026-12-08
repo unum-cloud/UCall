@@ -141,6 +141,10 @@ struct fixture_t {
     std::vector<ucall_received_http_request_t> held {};
     std::vector<std::thread> pollers {};
 
+    /** The outcomes of the streamed replies a case opens, one per stream at a time, which the
+     *  server's free in the destructor still finds alive. */
+    std::array<ucall_outcome_t, 2> streamed {};
+
     /** The query parameter @p name of @p request, empty when absent. */
     std::string query(ucall_received_http_request_t request, std::string_view name) {
         ucall_outcome_t outcome {};

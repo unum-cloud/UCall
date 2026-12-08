@@ -30,7 +30,7 @@
 #include <numkong/vector.hpp>          // `nk::vector_view`
 #include <smashtable/basic_vector.hpp> // `st::basic_vector`, `st::default_allocator`
 
-#include "ucall/ucall.hpp" // `uc::request_t`, `uc::batch_t`, `uc::status_t`
+#include "ucall/ucall.hpp" // `uc::server_t`, `uc::request_t`, `uc::batch_t`, `uc::status_t`
 #include "server.hpp"
 
 namespace fu = ashvardanian::forkunion;
@@ -159,8 +159,9 @@ struct batch_scratch_t {
 };
 
 /** Answers @p request with an error @p status and a plain-text @p message. */
-static void reply_error(uc::request_t request, ucall_http_status_t status, std::string_view message) noexcept {
-    [[maybe_unused]] uc::status_t const replied = std::move(request).reply_error(status, message);
+static void reply_error(uc::server_t const& server, uc::request_t request, ucall_http_status_t status,
+                        std::string_view message) noexcept {
+    [[maybe_unused]] uc::status_t const replied = server.reply_error(std::move(request), status, message);
 }
 
 struct service_t {
@@ -215,8 +216,8 @@ struct service_t {
     }
 
     /** The body as one query, or an empty view for a body of another size or none buffered. */
-    nk::vector_view<query_t> query_of(uc::request_t const& request) const noexcept {
-        auto [bytes, bytes_status] = request.body();
+    nk::vector_view<query_t> query_of(uc::server_t const& server, uc::request_t const& request) const noexcept {
+        auto [bytes, bytes_status] = server.request_body(request);
         if (bytes_status.failed() || bytes.size() != dimensions) return {};
         return {bytes.data(), bytes.size(), sizeof(query_t)};
     }
@@ -257,47 +258,49 @@ struct service_t {
         return true;
     }
 
-    void refuse_query(uc::request_t request) const noexcept {
-        reply_error(std::move(request), ucall_http_status_bad_request_k,
+    void refuse_query(uc::server_t const& server, uc::request_t request) const noexcept {
+        reply_error(server, std::move(request), ucall_http_status_bad_request_k,
                     "The body must be exactly one i8 query of --dimensions bytes\n");
     }
 
-    void refuse(uc::request_t request) const noexcept {
-        reply_error(std::move(request), ucall_http_status_internal_error_k, "The model failed to score the query\n");
+    void refuse(uc::server_t const& server, uc::request_t request) const noexcept {
+        reply_error(server, std::move(request), ucall_http_status_internal_error_k,
+                    "The model failed to score the query\n");
     }
 
-    void reply(uc::request_t request, top_rows_t const& top) const noexcept {
+    void reply(uc::server_t const& server, uc::request_t request, top_rows_t const& top) const noexcept {
         char bytes[results_per_query_k * sizeof(scored_row_t)] {};
         char* output = bytes;
         for (scored_row_t const& scored : top.rows)
             for (std::uint32_t const word : {scored.row, static_cast<std::uint32_t>(scored.score.raw())})
                 for (std::size_t byte = 0; byte != sizeof(word); ++byte)
                     *output++ = static_cast<char>(word >> (8 * byte));
-        [[maybe_unused]] uc::status_t const replied = std::move(request).reply(ucall_http_status_ok_k, {},
-                                                                               {bytes, sizeof(bytes)});
+        [[maybe_unused]] uc::status_t const replied = server.reply_content(std::move(request), ucall_http_status_ok_k,
+                                                                           {}, {bytes, sizeof(bytes)});
     }
 
-    void infer(uc::request_t request) noexcept {
-        nk::vector_view<query_t> const query = query_of(request);
-        if (query.empty()) return refuse_query(std::move(request));
+    void infer(uc::server_t const& server, uc::request_t request) noexcept {
+        nk::vector_view<query_t> const query = query_of(server, request);
+        if (query.empty()) return refuse_query(server, std::move(request));
         top_rows_t top;
-        if (!score_query(query, top)) return refuse(std::move(request));
-        reply(std::move(request), top);
+        if (!score_query(query, top)) return refuse(server, std::move(request));
+        reply(server, std::move(request), top);
     }
 
-    void infer_batch(uc::batch_t batch) noexcept {
+    void infer_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
         scratch.requests.clear();
         st::status_t const grown = st::first_failure(scratch.requests.reserve(batch.size()),
                                                      scratch.queries.resize(batch.size() * dimensions));
         if (st::failed(grown)) {
             for (uc::request_t request : batch)
-                reply_error(std::move(request), ucall_http_status_service_unavailable_k, "Storage unavailable\n");
+                reply_error(server, std::move(request), ucall_http_status_service_unavailable_k,
+                            "Storage unavailable\n");
             return;
         }
         for (uc::request_t request : batch) {
-            nk::vector_view<query_t> const query = query_of(request);
+            nk::vector_view<query_t> const query = query_of(server, request);
             if (query.empty()) {
-                refuse_query(std::move(request));
+                refuse_query(server, std::move(request));
                 continue;
             }
             std::memcpy(scratch.queries.data() + scratch.requests.size() * dimensions, query.data(),
@@ -309,19 +312,21 @@ struct service_t {
         if (!scored) return;
         if (st::status_t const resized = scratch.tops.resize(scored); st::failed(resized)) {
             for (uc::request_t& request : scratch.requests)
-                reply_error(std::move(request), ucall_http_status_service_unavailable_k, "Storage unavailable\n");
+                reply_error(server, std::move(request), ucall_http_status_service_unavailable_k,
+                            "Storage unavailable\n");
             return;
         }
         bool const answered = score_batch({scratch.queries.data(), scored, dimensions}, scratch.tops);
         for (std::size_t query = 0; query != scored; ++query)
-            if (answered) reply(std::move(scratch.requests[query]), scratch.tops[query]);
-            else refuse(std::move(scratch.requests[query]));
+            if (answered) reply(server, std::move(scratch.requests[query]), scratch.tops[query]);
+            else refuse(server, std::move(scratch.requests[query]));
     }
 
-    void slow_batch(uc::batch_t batch) noexcept {
+    void slow_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
         std::this_thread::sleep_for(std::chrono::microseconds(slow_batch_microseconds));
         for (uc::request_t request : batch) {
-            [[maybe_unused]] uc::status_t const replied = std::move(request).reply(ucall_http_status_ok_k, {}, {});
+            [[maybe_unused]] uc::status_t const replied = server.reply_content(std::move(request),
+                                                                               ucall_http_status_ok_k, {}, {});
         }
     }
 };
@@ -345,10 +350,10 @@ int main(int argc, char** argv) {
     std::printf("Serving a model of %zu rows of %zu i8 dimensions, seed %zu, in %zu packed slices on %zu threads\n",
                 service.rows, service.dimensions, service.seed, service.slices.size(), service.pool_scratch.size());
     uc::server_t& server = application.server;
-    auto [infer, infer_status] = server.pooled_batch<&service_t::infer_batch>("/infer/batch", ucall_verb_post_k,
-                                                                              application.batching, service);
-    auto [slow, slow_status] = server.pooled_batch<&service_t::slow_batch>("/slow/batch", ucall_verb_post_k,
-                                                                           application.batching, service);
+    auto [infer, infer_status] = server.add_http_pooled_batch_endpoint<&service_t::infer_batch>(
+        "/infer/batch", ucall_verb_post_k, application.batching, service);
+    auto [slow, slow_status] = server.add_http_pooled_batch_endpoint<&service_t::slow_batch>(
+        "/slow/batch", ucall_verb_post_k, application.batching, service);
     if (server.post<&service_t::infer>("/infer", service).failed() || infer_status.failed() || slow_status.failed())
         return 1;
     uc::pooled_batch_endpoint_t const batches[] {infer, slow};

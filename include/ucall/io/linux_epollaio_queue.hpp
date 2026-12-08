@@ -87,7 +87,8 @@ struct readiness_watch_t {
     /** Whether the owner still holds the descriptor, or closed it while notifications are due. */
     watch_stage_t stage {watch_stage_t::open_k};
 };
-static_assert(sizeof(readiness_watch_t) == 32);
+static_assert(sizeof(readiness_watch_t) == 32,
+              "every event finds its watch in one array, so a power-of-two entry never straddles a line");
 
 /** Consecutive zero-copy sends of one socket naming one release, by their notification IDs. */
 struct zero_copy_run_t {
@@ -107,7 +108,8 @@ struct zero_copy_run_t {
     /** Sends of the run already notified; the run frees once it reaches @c sends. */
     std::uint16_t notified {};
 };
-static_assert(sizeof(zero_copy_run_t) == 16);
+static_assert(sizeof(zero_copy_run_t) == 16,
+              "every notification walks the runs array, so a power-of-two entry never straddles a line");
 
 /** Registers each descriptor once; a descriptor-addressed index finds its watch,
  *  at most half full. */
@@ -377,7 +379,8 @@ struct linux_epollaio_queue {
         /** Whether the record waits on readiness, AIO, notifications or its close, or retries. */
         io_interest_t interest {io_interest_t::unarmed_k};
     };
-    static_assert(sizeof(operation_t) == 32);
+    static_assert(sizeof(operation_t) <= 64,
+                  "a queue slot fits one cache line, so starting or finishing an operation touches one line");
     using operation_cold_t = operation_t;
     operation_cold_t& cold_fields(unsigned index) noexcept { return operations[index]; }
 

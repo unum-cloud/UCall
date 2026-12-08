@@ -28,6 +28,8 @@ import (
 #cgo nocallback ucall_client_response_body
 #cgo noescape ucall_client_response_body_chunk
 #cgo nocallback ucall_client_response_body_chunk
+#cgo noescape ucall_client_close
+#cgo nocallback ucall_client_close
 
 // Starting a client carries its log sink and authorizer, and taking completions runs them with no
 // callback field of its own, so each claims only noescape.
@@ -136,11 +138,35 @@ type admitted struct {
 // budget when it starts; a blocking call takes its own completion out of the library, leaving the
 // others queued there for TakeCompleted.
 type Client struct {
-	handle    C.ucall_client_t
-	handles   []cgo.Handle
-	calls     []admitted
-	free      []int
-	retrieved []C.ucall_completed_call_t
+	handle     C.ucall_client_t
+	log        cgo.Handle
+	authorizer cgo.Handle
+	calls      []admitted
+	free       []int
+	retrieved  []C.ucall_completed_call_t
+	owned      *clientOwned
+}
+
+// clientOwned is what freeing a client lets go of. Its finalizer frees the client once the Client
+// is unreachable, and a bound client's owner references its server's, so the runtime finalizes the
+// client before the server it was bound to.
+type clientOwned struct {
+	handle     C.ucall_client_t
+	log        cgo.Handle
+	authorizer cgo.Handle
+	calls      []admitted
+	retrieved  []C.ucall_completed_call_t
+	server     *serverOwned
+}
+
+// free frees the client, then unpins the inputs its calls read and frees its completion table.
+func (owned *clientOwned) free() {
+	C.ucall_client_free(owned.handle)
+	for slot := range owned.calls {
+		owned.calls[slot].inputs.pinner.Unpin()
+	}
+	C.free(unsafe.Pointer(unsafe.SliceData(owned.retrieved)))
+	deleteHandles(owned.log, owned.authorizer)
 }
 
 // initialized is what initialization reads and writes: the client, its options, and its options
@@ -160,7 +186,9 @@ func NewClient(config *ClientOptions) (*Client, error) {
 	}
 	var call callWithResult[initialized]
 	arguments := open[C.ucall_client_init_t](&call)
-	authorize, authorizeContext := authorizer(options.PeerAuthorizer, &client.handles)
+	authorize, authorizeContext, authorizeHandle := authorizer(options.PeerAuthorizer)
+	log, logHandle := options.Log.lowered()
+	client.log, client.authorizer = logHandle, authorizeHandle
 	call.result.options = C.ucall_client_options_t{
 		max_concurrent_connections:   C.size_t(options.Connections),
 		max_pipelined_calls:          C.size_t(options.PipelinedCalls),
@@ -169,7 +197,7 @@ func NewClient(config *ClientOptions) (*Client, error) {
 		noise_private_key:            C.ucall_go_key(call.key(options.NoisePrivateKey)),
 		peer_authorizer:              authorize,
 		peer_authorizer_context:      authorizeContext,
-		log:                          options.Log.lowered(&client.handles),
+		log:                          log,
 		max_concurrent_calls:         C.size_t(options.Calls),
 		backend:                      C.ucall_io_backend_t(options.Backend),
 		cpu_class_ceiling:            C.ucall_cpu_class_t(options.CPUClassCeiling),
@@ -199,31 +227,34 @@ func NewClient(config *ClientOptions) (*Client, error) {
 	// The library writes completions into C memory, so polling pins nothing.
 	table := (*C.ucall_completed_call_t)(C.calloc(C.size_t(max(capacity, 1)), C.size_t(unsafe.Sizeof(C.ucall_completed_call_t{}))))
 	client.retrieved = unsafe.Slice(table, capacity)
+	client.owned = &clientOwned{
+		handle:     client.handle,
+		log:        client.log,
+		authorizer: client.authorizer,
+		calls:      client.calls,
+		retrieved:  client.retrieved,
+	}
+	if options.Server != nil {
+		client.owned.server = options.Server.owned
+	}
+	runtime.SetFinalizer(client.owned, (*clientOwned).free)
 	return client, nil
 }
 
 // release deletes the handles the library calls back through, after the handle they serve is freed.
 func (client *Client) release() {
-	for _, handle := range client.handles {
-		handle.Delete()
-	}
-	client.handles = nil
+	deleteHandles(client.log, client.authorizer)
+	client.log, client.authorizer = 0, 0
 }
 
-// Close cancels the calls in flight, discards completions not yet taken, and frees the client;
-// responses already taken stay readable. It is idempotent.
+// Close cancels the calls in flight, which later takes hand out with StatusConnectionClosed beside
+// the completions not yet taken, and releases the client's connections and buffers; once those are
+// taken, takes and later calls fail with StatusUninitialized, while responses already taken stay
+// readable. A finalizer frees the rest once the client is unreachable. It is idempotent.
 func (client *Client) Close() error {
-	if client.handle == nil {
-		return nil
-	}
-	C.ucall_client_free(client.handle)
+	C.ucall_client_close(client.handle)
+	// Takes go through the owner's copy of the handle, as they still hand out the cancelled calls.
 	client.handle = nil
-	for slot := range client.calls {
-		client.calls[slot].inputs.pinner.Unpin()
-	}
-	C.free(unsafe.Pointer(unsafe.SliceData(client.retrieved)))
-	client.retrieved = nil
-	client.release()
 	return nil
 }
 
@@ -287,7 +318,7 @@ func (client *Client) retrieve(capacity int, timeout time.Duration) (int, error)
 	var call callWithResult[C.size_t]
 	arguments := open[C.ucall_client_take_completed_t](&call)
 	*arguments = C.ucall_client_take_completed_t{
-		client:               client.handle,
+		client:               client.owned.handle,
 		outcome:              call.outcome(),
 		calls:                unsafe.SliceData(client.retrieved),
 		capacity:             C.size_t(min(capacity, len(client.retrieved))),
@@ -310,7 +341,7 @@ func (client *Client) complete(raw C.ucall_completed_call_t) (int, Completed) {
 		C.ucall_client_response_free(raw.response)
 		return slot, completed
 	}
-	completed.Response = newResponse(client.handle, raw.response)
+	completed.Response = newResponse(client.owned, raw.response)
 	return slot, completed
 }
 
@@ -339,7 +370,7 @@ func (client *Client) Call(request ClientCall) (*Response, error) {
 	var call callWithResult[C.ucall_completed_call_t]
 	arguments := open[C.ucall_client_take_completed_call_t](&call)
 	*arguments = C.ucall_client_take_completed_call_t{
-		client: client.handle, outcome: call.outcome(), context: C.ucall_go_context(C.uintptr_t(slot)), call: call.result}
+		client: client.owned.handle, outcome: call.outcome(), context: C.ucall_go_context(C.uintptr_t(slot)), call: call.result}
 	C.ucall_client_take_completed_call(arguments)
 	taken, err := block(&call, nil)
 	if err != nil {
@@ -381,12 +412,13 @@ func (client *Client) Patch(url string, body []byte) (*Response, error) {
 // Response is a received HTTP response, whatever its status. It owns its received bytes, so it
 // stays readable after its client is closed; Close frees it, and the collector frees one dropped.
 type Response struct {
-	client  C.ucall_client_t
+	// client keeps the client a streamed body is pulled through from being freed.
+	client  *clientOwned
 	handle  C.ucall_received_http_response_t
 	cleanup runtime.Cleanup
 }
 
-func newResponse(client C.ucall_client_t, handle C.ucall_received_http_response_t) *Response {
+func newResponse(client *clientOwned, handle C.ucall_received_http_response_t) *Response {
 	response := &Response{client: client, handle: handle}
 	response.cleanup = runtime.AddCleanup(response, freeResponse, handle)
 	return response
@@ -407,7 +439,9 @@ func (response *Response) Close() error {
 
 // StatusCode is the status code the server sent.
 func (response *Response) StatusCode() HTTPStatus {
-	return HTTPStatus(C.ucall_client_response_status(response.handle))
+	status := HTTPStatus(C.ucall_client_response_status(response.handle))
+	runtime.KeepAlive(response)
+	return status
 }
 
 // Body is the body, decoded from chunked framing if it arrived that way, valid until Close; a
@@ -418,6 +452,7 @@ func (response *Response) Body() ([]byte, error) {
 	*arguments = C.ucall_client_response_body_t{
 		response: response.handle, outcome: call.outcome(), body: call.result}
 	C.ucall_client_response_body(arguments)
+	runtime.KeepAlive(response)
 	body, err := block(&call, nil)
 	return viewed(body), err
 }
@@ -430,6 +465,7 @@ func (response *Response) Header(name string) ([]byte, error) {
 	*arguments = C.ucall_client_response_header_t{
 		response: response.handle, outcome: call.outcome(), name: call.text(name), value: call.result}
 	C.ucall_client_response_header(arguments)
+	runtime.KeepAlive(response)
 	value, err := block(&call, nil)
 	return viewed(value), err
 }
@@ -445,6 +481,7 @@ func (response *Response) Fields() iter.Seq2[[]byte, []byte] {
 				response: response.handle, outcome: call.outcome(), index: index,
 				name: &call.result[0], value: &call.result[1]}
 			C.ucall_client_response_field(arguments)
+			runtime.KeepAlive(response)
 			field, err := block(&call, nil)
 			if err != nil || !yield(viewed(field[0]), viewed(field[1])) {
 				return
@@ -460,8 +497,9 @@ func (response *Response) BodyChunk() ([]byte, error) {
 	var call callWithResult[C.ucall_bytes_view_t]
 	arguments := open[C.ucall_client_response_body_chunk_t](&call)
 	*arguments = C.ucall_client_response_body_chunk_t{
-		client: response.client, outcome: call.outcome(), response: response.handle, data: call.result}
+		client: response.client.handle, outcome: call.outcome(), response: response.handle, data: call.result}
 	C.ucall_client_response_body_chunk(arguments)
+	runtime.KeepAlive(response)
 	chunk, err := block(&call, nil)
 	return viewed(chunk), err
 }

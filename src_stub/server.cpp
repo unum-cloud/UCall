@@ -205,6 +205,7 @@ static ucall_status_t resolve(ucall_server_handle_t& server, ucall_server_option
         server.views[view++] = keep_text(server, offset, text_view(options.metrics_tags[i]));
     if (!server.config.metrics_sample_rate) server.config.metrics_sample_rate = 1.f;
     if (!server.config.metrics_interval_microseconds) server.config.metrics_interval_microseconds = 1'000'000;
+    if (!server.config.reply_timeout_microseconds) server.config.reply_timeout_microseconds = 30'000'000;
     server.config.cpu_class_ceiling = ucall_cpu_class_serial_k;
     return ucall_status_success_k;
 }
@@ -250,6 +251,9 @@ static void add_endpoint(arguments_type_* arguments, ucall_http_batch_endpoint_t
     publish(arguments->outcome, ucall_status_success_k);
 }
 
+/** The identity the next server takes, as the engine counts them. */
+constinit std::uint64_t next_server_identity = 1;
+
 extern "C" {
 
 void ucall_server_init(ucall_server_init_t* arguments) {
@@ -257,7 +261,8 @@ void ucall_server_init(ucall_server_init_t* arguments) {
     if (arguments->server) *arguments->server = nullptr;
     ucall_server_options_t const* options = arguments->options;
     if (!arguments->server || !arguments->outcome || !options || !options->interfaces || !options->interfaces_count ||
-        !metrics_valid(*options) || unrecognized(ucall_cpu_class_name(options->cpu_class_ceiling))) {
+        !metrics_valid(*options) || unrecognized(ucall_cpu_class_name(options->cpu_class_ceiling)) ||
+        !backend_valid(options->backend) || !log_valid(options->log)) {
         publish(arguments->outcome, ucall_status_invalid_argument_k);
         return;
     }
@@ -291,24 +296,35 @@ void ucall_server_init(ucall_server_init_t* arguments) {
     if (arguments->resolved) *arguments->resolved = server->config;
     // The caller's own views end with this call, so the kept configuration lets go of them.
     server->config.metrics_address = {};
+    server->identity = atomic_ref<std::uint64_t> {next_server_identity}.fetch_add(1, std::memory_order_relaxed);
     *arguments->server = server.release();
     publish(arguments->outcome, ucall_status_success_k);
 }
 
 void ucall_server_free(ucall_server_t server) {
     if (!server) return;
-    // A bound client keeps its server, as the library shares a loop's queue with it.
-    if (atomic_ref<std::size_t> {server->bound_clients}.load(std::memory_order_acquire)) return;
     allocator_delete<ucall_server_handle_t, allocator_t> {server->allocator}(server);
 }
 
 /** No loop runs and none waits, so a stop has nothing to drain or wake. */
 void ucall_server_stop(ucall_server_t) {}
 
+uint64_t ucall_server_identity(ucall_server_t server) { return server ? server->identity : 0; }
+
+ucall_server_options_t const* ucall_server_options(ucall_server_t server) { return server ? &server->config : nullptr; }
+
+/** No loop runs, so the drain a close requests has nothing to wake and nothing to release. */
+void ucall_server_close(ucall_server_t server) {
+    if (!server) return;
+    close_lifetime(server->lifetime);
+}
+
 void ucall_server_take_call(ucall_server_take_call_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
     if (arguments->event_loop_index >= arguments->server->event_loops)
         publish(arguments->outcome, ucall_status_invalid_argument_k);
+    else if (arguments->server->lifetime.closed<atomic_ref>())
+        publish(arguments->outcome, ucall_status_uninitialized_k);
     else publish(arguments->outcome, ucall_status_unsupported_k, no_network_k);
 }
 
@@ -316,6 +332,8 @@ void ucall_server_take_calls(ucall_server_take_calls_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
     if (arguments->event_loop_index >= arguments->server->event_loops)
         publish(arguments->outcome, ucall_status_invalid_argument_k);
+    else if (arguments->server->lifetime.closed<atomic_ref>())
+        publish(arguments->outcome, ucall_status_uninitialized_k);
     else publish(arguments->outcome, ucall_status_unsupported_k, no_network_k);
 }
 
@@ -323,6 +341,8 @@ void ucall_server_event_loop_statistics(ucall_server_event_loop_statistics_t* ar
     if (!arguments) return;
     if (arguments->statistics) *arguments->statistics = {};
     if (!admit(arguments->server, arguments->outcome)) return;
+    if (arguments->server->lifetime.closed<atomic_ref>())
+        return publish(arguments->outcome, ucall_status_uninitialized_k);
     if (!arguments->statistics || arguments->event_loop_index >= arguments->server->event_loops)
         publish(arguments->outcome, ucall_status_invalid_argument_k);
     else publish(arguments->outcome, ucall_status_success_k);
@@ -330,13 +350,15 @@ void ucall_server_event_loop_statistics(ucall_server_event_loop_statistics_t* ar
 
 void ucall_server_take_pooled_batch(ucall_server_take_pooled_batch_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
-    if (!arguments->endpoint) publish(arguments->outcome, ucall_status_invalid_argument_k);
+    if (!arguments->endpoint || arguments->server->lifetime.closed<atomic_ref>())
+        publish(arguments->outcome, ucall_status_uninitialized_k);
     else publish(arguments->outcome, ucall_status_unsupported_k, no_network_k);
 }
 
 void ucall_server_take_pooled_batches(ucall_server_take_pooled_batches_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
-    if (!arguments->endpoint) publish(arguments->outcome, ucall_status_invalid_argument_k);
+    if (!arguments->endpoint || arguments->server->lifetime.closed<atomic_ref>())
+        publish(arguments->outcome, ucall_status_uninitialized_k);
     else publish(arguments->outcome, ucall_status_unsupported_k, no_network_k);
 }
 
@@ -344,17 +366,28 @@ void ucall_server_batch_endpoint_statistics(ucall_server_batch_endpoint_statisti
     if (!arguments) return;
     if (arguments->statistics) *arguments->statistics = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    if (!arguments->endpoint || !arguments->statistics) publish(arguments->outcome, ucall_status_invalid_argument_k);
+    if (arguments->server->lifetime.closed<atomic_ref>())
+        return publish(arguments->outcome, ucall_status_uninitialized_k);
+    if (!arguments->endpoint) publish(arguments->outcome, ucall_status_uninitialized_k);
+    else if (!arguments->statistics) publish(arguments->outcome, ucall_status_invalid_argument_k);
     else publish(arguments->outcome, ucall_status_success_k);
 }
 
 void ucall_server_add_http_endpoint(ucall_server_add_http_endpoint_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
+    if (arguments->server->lifetime.closed<atomic_ref>())
+        return publish(arguments->outcome, ucall_status_uninitialized_k);
+    if (!body_delivery_valid(arguments->body_delivery)) {
+        publish(arguments->outcome, ucall_status_invalid_argument_k);
+        return;
+    }
     add_endpoint(arguments, nullptr);
 }
 
 void ucall_server_add_http_pooled_batch_endpoint(ucall_server_add_http_pooled_batch_endpoint_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
+    if (arguments->server->lifetime.closed<atomic_ref>())
+        return publish(arguments->outcome, ucall_status_uninitialized_k);
     std::size_t const minimum = arguments->min_batch_size ? arguments->min_batch_size : 1;
     std::size_t const maximum = arguments->max_batch_size ? arguments->max_batch_size : 32;
     if (!arguments->endpoint || minimum > maximum) {
@@ -383,46 +416,53 @@ void ucall_server_request_path(ucall_server_request_path_t* arguments) {
     if (!arguments) return;
     if (arguments->path) *arguments->path = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->path ? arguments->request : nullptr, arguments->outcome);
+    refuse_exchange(arguments->request, arguments->path ? outputs_t::valid_k : outputs_t::invalid_k,
+                    arguments->outcome);
 }
 
 void ucall_server_request_query(ucall_server_request_query_t* arguments) {
     if (!arguments) return;
     if (arguments->query) *arguments->query = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->query ? arguments->request : nullptr, arguments->outcome);
+    refuse_exchange(arguments->request, arguments->query ? outputs_t::valid_k : outputs_t::invalid_k,
+                    arguments->outcome);
 }
 
 void ucall_server_request_path_segment(ucall_server_request_path_segment_t* arguments) {
     if (!arguments) return;
     if (arguments->segment) *arguments->segment = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->segment ? arguments->request : nullptr, arguments->outcome);
+    refuse_exchange(arguments->request, arguments->segment ? outputs_t::valid_k : outputs_t::invalid_k,
+                    arguments->outcome);
 }
 
 void ucall_server_request_path_parameter(ucall_server_request_path_parameter_t* arguments) {
     if (!arguments) return;
     if (arguments->value) *arguments->value = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    bool const valid = arguments->value && http_t::valid_view(arguments->name);
-    refuse_exchange(valid ? arguments->request : nullptr, arguments->outcome);
+    outputs_t const outputs = arguments->value && http_t::valid_view(arguments->name) ? outputs_t::valid_k
+                                                                                      : outputs_t::invalid_k;
+    refuse_exchange(arguments->request, outputs, arguments->outcome);
 }
 
 void ucall_server_request_query_parameter(ucall_server_request_query_parameter_t* arguments) {
     if (!arguments) return;
     if (arguments->value) *arguments->value = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    bool const valid = arguments->value && http_t::valid_view(arguments->name);
-    refuse_exchange(valid ? arguments->request : nullptr, arguments->outcome);
+    outputs_t const outputs = arguments->value && http_t::valid_view(arguments->name) ? outputs_t::valid_k
+                                                                                      : outputs_t::invalid_k;
+    refuse_exchange(arguments->request, outputs, arguments->outcome);
 }
 
 void ucall_server_request_header(ucall_server_request_header_t* arguments) {
     if (!arguments) return;
     if (arguments->value) *arguments->value = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    bool const valid = arguments->value && http_t::valid_view(arguments->name) &&
-                       http_t::http_token(text_view(arguments->name));
-    refuse_exchange(valid ? arguments->request : nullptr, arguments->outcome);
+    outputs_t const outputs = arguments->value && http_t::valid_view(arguments->name) &&
+                                      http_t::http_token(text_view(arguments->name))
+                                  ? outputs_t::valid_k
+                                  : outputs_t::invalid_k;
+    refuse_exchange(arguments->request, outputs, arguments->outcome);
 }
 
 void ucall_server_request_field(ucall_server_request_field_t* arguments) {
@@ -430,7 +470,8 @@ void ucall_server_request_field(ucall_server_request_field_t* arguments) {
     if (arguments->name) *arguments->name = {};
     if (arguments->value) *arguments->value = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->name && arguments->value ? arguments->request : nullptr, arguments->outcome);
+    refuse_exchange(arguments->request, arguments->name && arguments->value ? outputs_t::valid_k : outputs_t::invalid_k,
+                    arguments->outcome);
 }
 
 void ucall_server_request_peer(ucall_server_request_peer_t* arguments) {
@@ -439,22 +480,26 @@ void ucall_server_request_peer(ucall_server_request_peer_t* arguments) {
     if (arguments->static_key) std::memset(*arguments->static_key, 0, sizeof(ucall_noise_key_t));
     if (arguments->address) *arguments->address = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    bool const valid = arguments->network_interface_index && arguments->static_key && arguments->address;
-    refuse_exchange(valid ? arguments->request : nullptr, arguments->outcome);
+    outputs_t const outputs = arguments->network_interface_index && arguments->static_key && arguments->address
+                                  ? outputs_t::valid_k
+                                  : outputs_t::invalid_k;
+    refuse_exchange(arguments->request, outputs, arguments->outcome);
 }
 
 void ucall_server_request_body(ucall_server_request_body_t* arguments) {
     if (!arguments) return;
     if (arguments->body) *arguments->body = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->body ? arguments->request : nullptr, arguments->outcome);
+    refuse_exchange(arguments->request, arguments->body ? outputs_t::valid_k : outputs_t::invalid_k,
+                    arguments->outcome);
 }
 
 void ucall_server_request_body_chunk(ucall_server_request_body_chunk_t* arguments) {
     if (!arguments) return;
     if (arguments->data) *arguments->data = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->data ? arguments->request : nullptr, arguments->outcome);
+    refuse_exchange(arguments->request, arguments->data ? outputs_t::valid_k : outputs_t::invalid_k,
+                    arguments->outcome);
 }
 
 void ucall_server_request_part(ucall_server_request_part_t* arguments) {
@@ -463,38 +508,47 @@ void ucall_server_request_part(ucall_server_request_part_t* arguments) {
     if (arguments->content_type) *arguments->content_type = {};
     if (arguments->data) *arguments->data = {};
     if (!admit(arguments->server, arguments->outcome)) return;
-    bool const valid = arguments->name && arguments->content_type && arguments->data;
-    refuse_exchange(valid ? arguments->request : nullptr, arguments->outcome);
+    outputs_t const outputs = arguments->name && arguments->content_type && arguments->data ? outputs_t::valid_k
+                                                                                            : outputs_t::invalid_k;
+    refuse_exchange(arguments->request, outputs, arguments->outcome);
 }
 
 void ucall_server_reply_content(ucall_server_reply_content_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->request ? *arguments->request : nullptr, arguments->outcome);
+    if (!arguments->request) publish(arguments->outcome, ucall_status_invalid_argument_k);
+    else refuse_exchange(*arguments->request, outputs_t::valid_k, arguments->outcome);
 }
 
 void ucall_server_reply_error(ucall_server_reply_error_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->request ? *arguments->request : nullptr, arguments->outcome);
+    if (!arguments->request) publish(arguments->outcome, ucall_status_invalid_argument_k);
+    else refuse_exchange(*arguments->request, outputs_t::valid_k, arguments->outcome);
 }
 
 void ucall_server_reply_vectored(ucall_server_reply_vectored_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->request ? *arguments->request : nullptr, arguments->outcome);
+    if (!arguments->request) publish(arguments->outcome, ucall_status_invalid_argument_k);
+    else refuse_exchange(*arguments->request, outputs_t::valid_k, arguments->outcome);
 }
 
 void ucall_server_reply_begin(ucall_server_reply_begin_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->request ? *arguments->request : nullptr, arguments->outcome);
+    if (!arguments->request) publish(arguments->outcome, ucall_status_invalid_argument_k);
+    else refuse_exchange(*arguments->request, outputs_t::valid_k, arguments->outcome);
 }
 
 void ucall_server_reply_append(ucall_server_reply_append_t* arguments) {
     if (!arguments || !admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->request, arguments->outcome);
+    refuse_exchange(arguments->request, outputs_t::valid_k, arguments->outcome);
 }
 
-void ucall_server_reply_end(ucall_server_reply_end_t* arguments) {
-    if (!arguments || !admit(arguments->server, arguments->outcome)) return;
-    refuse_exchange(arguments->request ? *arguments->request : nullptr, arguments->outcome);
+ucall_status_t ucall_server_reply_end(ucall_server_reply_end_t* arguments) {
+    if (!arguments || (arguments->server && !arguments->request)) return ucall_status_invalid_argument_k;
+    return arguments->server && *arguments->request ? ucall_status_invalid_argument_k : ucall_status_uninitialized_k;
+}
+
+ucall_status_t ucall_server_release(ucall_server_t server, ucall_received_http_request_t request) {
+    return server && request ? ucall_status_invalid_argument_k : ucall_status_uninitialized_k;
 }
 
 } // extern "C"

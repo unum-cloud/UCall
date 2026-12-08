@@ -195,6 +195,7 @@ struct metrics {
             {"bytes_read", &ucall_event_loop_statistics_t::bytes_read},
             {"file_window_overlaps", &ucall_event_loop_statistics_t::file_window_overlaps},
             {"linger_resets", &ucall_event_loop_statistics_t::linger_resets},
+            {"replies_timed_out", &ucall_event_loop_statistics_t::replies_timed_out},
             {"ready_passes", &ucall_event_loop_statistics_t::ready_passes},
             {"replied_dequeues", &ucall_event_loop_statistics_t::replied_dequeues},
             {"shed_connections", &ucall_event_loop_statistics_t::shed_connections},

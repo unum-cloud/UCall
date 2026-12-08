@@ -2,23 +2,22 @@
 
 A `Server` answers on one or more `Interface`s, and a `Client` calls other servers. Neither
 starts a thread: the application polls each event loop with `Server.take_calls`, drains each
-`PooledBatchEndpoint` with `take_batches`, and drives each `Client` from the thread that made
-it. Handlers registered with `Server.get` and its siblings bind typed parameters from the
-path, the query and a JSON body, and what they return becomes the reply.
+`PooledBatchEndpoint` with `Server.take_pooled_batches`, and drives each `Client` from the
+thread that made it. Handlers registered with `Server.get` and its siblings bind typed
+parameters from the path, the query and a JSON body, and what they return becomes the reply.
 
 Example:
-  >>> import threading, ucall
+  >>> import concurrent.futures, ucall
   >>> server = ucall.Server(ucall.Interface("127.0.0.1:0"))
   >>> @server.get("/sum")
   ... def sum(a: int, b: int):
   ...     return a + b
-  >>> thread = threading.Thread(target=server.run)
-  >>> thread.start()
-  >>> client = ucall.Client(max_concurrent_connections=1)
-  >>> bytes(client.get(f"http://{server.addresses[0]}/sum?a=1&b=2").body)
+  >>> with concurrent.futures.ThreadPoolExecutor(max_workers=server.event_loops) as pool:
+  ...     polling = [pool.submit(server.take_calls, loop) for loop in range(server.event_loops)]
+  ...     client = ucall.Client(max_concurrent_connections=1)
+  ...     print(bytes(client.get(f"http://{server.addresses[0]}/sum?a=1&b=2").body))
+  ...     server.stop()
   b'3'
-  >>> server.stop()
-  >>> thread.join()
 
 File: python/ucall/lib.pyi
 Author: Ash Vardanian
@@ -31,7 +30,8 @@ import os
 import socket
 from collections.abc import AsyncIterator, Awaitable, Buffer, Callable, Generator, Iterator, Sequence
 from ipaddress import IPv4Address, IPv6Address
-from typing import Any, Final, TypeVar
+from types import TracebackType
+from typing import Any, Final, Self, TypeVar, overload
 
 F = TypeVar("F", bound=Callable[..., object])
 
@@ -108,17 +108,6 @@ class Status(enum.IntEnum):
     HANDSHAKE_FAILED = 23
     PEER_REJECTED = 24
     WOULD_BLOCK = 25
-    @classmethod
-    def from_name(cls, name: str, /) -> Status:
-        """The `Status` spelled `name`, as `ucall_status_name` spells it.
-
-        Raises:
-          ValueError: No status is spelled `name`.
-
-        Example:
-          >>> ucall.Status.from_name("out-of-memory")
-          <Status.OUT_OF_MEMORY: 2>
-        """
 
 class Backend(enum.IntEnum):
     """An I/O implementation for `Server` and `Client`; `AUTOMATIC` picks the best one available.
@@ -138,14 +127,14 @@ class Backend(enum.IntEnum):
     WINDOWS_RIO = 7
 
 class CPUClass(enum.IntEnum):
-    """A bundle of CPU kernels for `Server` and `Client`, named as a ceiling; `UNKNOWN` sets none.
+    """A bundle of CPU kernels for `Server` and `Client`, named as a ceiling; `None` sets none.
 
     Example:
-      >>> ucall.Server(ucall.Interface("127.0.0.1:0"), cpu_class_ceiling="serial").cpu_class_ceiling
+      >>> server = ucall.Server(ucall.Interface("127.0.0.1:0"), cpu_class_ceiling=ucall.CPUClass.SERIAL)
+      >>> server.cpu_class_ceiling
       <CPUClass.SERIAL: 1>
     """
 
-    UNKNOWN = 0
     SERIAL = 1
     MONOVERSIONED = 2
     INTEL_HASWELL = 3
@@ -217,12 +206,12 @@ class Verb(enum.IntEnum):
 
 class BodyDelivery(enum.IntEnum):
     """When a body is handed over: once it is buffered, or at headers time with the body pulled
-    through `DetachedRequest.body_chunks` on a server and `Response.body_chunks` on a client.
+    through `Server.request_body_chunks` on a server and `Response.body_chunks` on a client.
 
     Example:
       >>> @server.post("/upload", body_delivery=ucall.BodyDelivery.STREAMED)
-      ... def upload(request: ucall.Request):
-      ...     workers.submit(store, request.detach())
+      ... def upload(server: ucall.Server, request: ucall.Request):
+      ...     uploads.put_nowait(request)  # a coroutine pulls and replies between rounds
     """
 
     BUFFERED = 0
@@ -362,8 +351,7 @@ class Interface:
 
     Raises:
       TypeError: An argument of the wrong type.
-      ValueError: A key other than 32 bytes long, or an unknown `security`, `key_exchange` or
-        `send_policy`.
+      ValueError: A key other than 32 bytes long.
 
     Example:
       >>> interface = ucall.Interface("127.0.0.1:0", max_concurrent_connections=64,
@@ -378,18 +366,18 @@ class Interface:
         *,
         descriptor: int | socket.socket | None = None,
         device_name: str | None = None,
-        security: Security | str = Security.NONE,
+        security: Security = Security.NONE,
         noise_private_key: bytes | None = None,
         peer_authorizer: Callable[[bytes], bool] | None = None,
         noise_peer_key: bytes | None = None,
         noise_pre_shared_key: bytes | None = None,
-        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
+        key_exchange: KeyExchange = KeyExchange.X25519_MLKEM768,
         event_loops: int = 0,
         max_concurrent_connections: int = 1024,
         max_pipelined_requests: int = 0,
         max_request_bytes: int = 0,
         reply_directories: Sequence[str | bytes | os.PathLike[str] | os.PathLike[bytes]] = (),
-        send_policy: SendPolicy | str = SendPolicy.AUTOMATIC,
+        send_policy: SendPolicy = SendPolicy.AUTOMATIC,
     ) -> Interface: ...
     @property
     def address(self) -> str:
@@ -470,161 +458,35 @@ class Metrics:
     def interval_microseconds(self) -> int:
         """Microseconds between datagrams."""
 
-class Request(Buffer):
-    """One received HTTP request, retained until a reply consumes it.
+class Request:
+    """One received HTTP request: a handle the `Server` verbs read and answer.
 
-    A handler taking one parameter annotated `Request` receives it on the polling thread, and may
-    keep it to answer later from any thread, once, or `detach` it to a worker for the replies that
-    may defer. `body`, `parts` and the buffer protocol view the received bytes without a copy
-    until the reply, which is refused while such a view is alive, except the `body` passed as the
-    reply body itself. A request released without a reply answers 500.
+    A handler taking `(server, request)`, the second annotated `Request`, receives it on the
+    polling thread, and may keep it anywhere to answer later from any thread, once. Every verb
+    checks that its server received the request first. Dropping one does nothing: its event loop
+    answers it 504 once the server's `reply_timeout_microseconds` passed, and the server's stop
+    answers every one still held. A dropped request then holds its slot until the server is
+    freed, and a loop holding too many answers new requests 503.
 
     Example:
       >>> @server.put("/echo/{name}")
-      ... def echo(request: ucall.Request):
-      ...     interface_index, static_key = request.peer
-      ...     greeting = f"{request.verb.name} {request.path_parameter('name')}"
-      ...     request.reply(request.body, headers=(f"x-greeting: {greeting}",))
+      ... def echo(server: ucall.Server, request: ucall.Request):
+      ...     greeting = f"{server.request_verb(request).name} "
+      ...     greeting += server.request_path_parameter(request, "name")
+      ...     server.reply_content(request, server.request_body(request),
+      ...                          headers=(f"x-greeting: {greeting}",))
     """
-    @property
-    def verb(self) -> Verb:
-        """The `Verb` it arrived with, never `Verb.ANY`."""
-    @property
-    def path(self) -> str:
-        """The path as sent, still percent-encoded, without the query."""
-    @property
-    def body(self) -> memoryview:
-        """A read-only memoryview of the body, valid until the reply."""
-    @property
-    def peer(self) -> tuple[int, bytes, tuple[IPv4Address | IPv6Address, int] | str | None]:
-        """The index of the interface it arrived on, the peer's 32-byte Noise key, zeros on plaintext, and its address: (ipaddress, port), "" for AF_UNIX, or None."""
-    @property
-    def parts(self) -> tuple[RequestPart, ...]:
-        """The `RequestPart`s of a multipart/form-data body, else empty."""
-    @property
-    def path_segments(self) -> tuple[bytes, ...]:
-        """The path's components between slashes, as sent."""
-    @property
-    def query_string(self) -> str:
-        """The query after the first `?`, still percent-encoded, or "" without one."""
-    def header(self, name: str | bytes, /) -> str | None:
-        """Looks up a header of the request by its case-insensitive name.
-
-        Args:
-          name (str | bytes): The header name, such as "Content-Type".
-
-        Returns:
-          str | None: The value as sent, or None when the request has no such header.
-
-        Example:
-          >>> @server.get("/agent")
-          ... def agent(request: ucall.Request):
-          ...     return request.header("user-agent") or "unknown"
-        """
-    def fields(self) -> list[tuple[bytes, bytes]]:
-        """Every header field line in arrival order, repeated names apart, as a proxy forwards a head.
-
-        Returns:
-          list[tuple[bytes, bytes]]: Each name, lowercased as the parser keeps it, with its value
-            trimmed.
-
-        Example:
-          >>> [name for name, _ in request.fields()]
-          [b'host', b'accept']
-        """
-    def query(self, name: str | bytes, /) -> str | None:
-        """Looks up a query parameter of the request by its case-sensitive name.
-
-        Args:
-          name (str | bytes): The parameter name.
-
-        Returns:
-          str | None: The value still percent-encoded, which `urllib.parse.unquote_plus`
-            decodes, or None when the query has no such parameter.
-
-        Example:
-          >>> @server.get("/search")
-          ... def search(request: ucall.Request):
-          ...     return urllib.parse.unquote_plus(request.query("q") or "")
-        """
-    def path_parameter(self, name: str | bytes, /) -> str | None:
-        """Looks up a placeholder the endpoint's URI template captured.
-
-        Args:
-          name (str | bytes): The placeholder name without braces, "path" for `{*path}`.
-
-        Returns:
-          str | None: The captured text as sent, or None when the template has no such
-            placeholder.
-
-        Example:
-          >>> @server.get("/files/{*path}")
-          ... def files(request: ucall.Request):
-          ...     return request.path_parameter("path")
-        """
-    def reply(self, body: Buffer = b"", status: int = 200, headers: Sequence[str | bytes] = ()) -> None:
-        """Answers the request, once, from any thread; a peer that disconnected consumes it silently.
-
-        Args:
-          body (Buffer, optional): Any bytes-like object, copied before the call returns; the
-            request's own `body` passes without a copy and is released by the reply.
-          status (int, optional): The HTTP status. Defaults to 200.
-          headers (Sequence[str | bytes], optional): "name: value" lines; the server adds
-            Content-Length, Date and Server itself.
-
-        Raises:
-          BufferError: A view over `body`, other than the one passed, is still alive.
-          Error: The request was already answered, with `Status.ALREADY_EXISTS`.
-
-        Example:
-          >>> @server.post("/echo")
-          ... def echo(request: ucall.Request):
-          ...     request.reply(request.body, headers=("content-type: application/octet-stream",))
-        """
-    def reply_error(self, status: int, message: str | bytes) -> None:
-        r"""Answers the request with an error status and a plain-text message, once.
-
-        Args:
-          status (int): The HTTP status, 400 or above.
-          message (str | bytes): The body, sent as text/plain.
-
-        Raises:
-          BufferError: A view over `body` is still alive.
-          Error: The request was already answered, with `Status.ALREADY_EXISTS`.
-
-        Example:
-          >>> @server.get("/teapot")
-          ... def teapot(request: ucall.Request):
-          ...     request.reply_error(418, "short and stout\n")
-        """
-    def detach(self) -> DetachedRequest:
-        """Hands the request to another thread, the one way to the verbs whose replies may defer.
-
-        The `DetachedRequest` owns the request from then on, and this object answers nothing. A
-        `Deferred` waits when released, and a wait on the polling thread would wait for the loop
-        running it, so pass the detached request to a worker rather than replying here.
-
-        Raises:
-          BufferError: A view over `body` or a part is still alive.
-          Error: The request was already answered or detached, with `Status.ALREADY_EXISTS`.
-
-        Example:
-          >>> @server.get("/videos/{name}")
-          ... def video(request: ucall.Request):
-          ...     workers.submit(send_video, request.detach(), request.path_parameter("name"))
-        """
-    def __buffer__(self, flags: int, /) -> memoryview: ...
 
 class RequestPart:
-    """One part of a `multipart/form-data` request body, from `Request.parts`.
+    """One part of a `multipart/form-data` request body, from `Server.request_parts`.
 
-    `data` views the received bytes without a copy and keeps the request alive, so the request
-    refuses its reply until every such view is gone, as it does for views over `body`.
+    `data` views the received bytes without a copy, so the request refuses its reply until every
+    such view is gone, as it does for views over its body.
 
     Example:
       >>> @server.post("/upload")
-      ... def upload(request: ucall.Request):
-      ...     return {part.name: len(part.data) for part in request.parts}
+      ... def upload(server: ucall.Server, request: ucall.Request):
+      ...     return {part.name: len(part.data) for part in server.request_parts(request)}
     """
     @property
     def name(self) -> str:
@@ -637,20 +499,21 @@ class RequestPart:
         """A read-only memoryview of the payload, which refuses the request's reply while alive."""
 
 class File:
-    """A byte range of a file the caller opened, as one part of `DetachedRequest.reply_parts`.
+    """A byte range of a file the caller opened, as one part of `Server.reply_vectored`.
 
     The event loop reads it unbuffered after the call returns, so the reply defers, and the
     `Deferred` keeps this part, and through it a file object, alive until it is final. UCall
     never closes the descriptor.
 
     Args:
-      descriptor (int | HasFileno): A regular file opened with `os.O_DIRECT`, or an object
-        whose `fileno()` answers one.
+      descriptor (int | HasFileno): A regular file, or an object whose `fileno()` answers one.
+        Queuing the part switches the shared open file description to unbuffered, blocking
+        reads: `O_DIRECT` on Linux and FreeBSD, `F_NOCACHE` on macOS; Windows reopens it.
       offset (int, optional): The range's first byte. Defaults to 0.
       length (int, optional): The range's byte count; 0 sends through the end of the file.
 
     Example:
-      >>> part = ucall.File(os.open("/srv/videos/intro.mp4", os.O_RDONLY | os.O_DIRECT))
+      >>> part = ucall.File(os.open("/srv/videos/intro.mp4", os.O_RDONLY))
     """
     def __new__(cls, descriptor: Any, offset: int = 0, length: int = 0) -> File: ...
     @property
@@ -664,8 +527,8 @@ class File:
         """The range's bytes; 0 runs to the end."""
 
 class Memory:
-    """A buffer the event loop sends in place, as one part of `DetachedRequest.reply_parts` or
-    `ReplyStream.append`.
+    """A buffer the event loop sends in place, as one part of `Server.reply_vectored` or
+    `Server.reply_append`.
 
     In plaintext the loop sends from the buffer after the call returns, without copying where
     the kernel allows, so the reply defers, and the `Deferred` keeps this part, and through it
@@ -687,7 +550,7 @@ class Memory:
         """The bytes the part sends."""
 
 class Path:
-    """A byte range of a file beneath a reply directory, as one part of `reply_parts`.
+    """A byte range of a file beneath a reply directory, as one part of `reply_vectored`.
 
     The event loop opens it unbuffered beneath the directory and closes it once sent, so the
     reply defers. Absolute paths, ".." and any resolution leaving the directory are refused.
@@ -723,15 +586,15 @@ class Path:
         """The range's bytes; 0 runs to the end."""
 
 class Deferred(Awaitable[None]):
-    r"""A reply still sending file or path parts, from `reply_parts` or `ReplyStream.end`.
+    r"""A reply's outcome, from `Server.reply_vectored` or `Server.reply_begin`.
 
-    It owns the reply's outcome and keeps the `File` parts it reads alive until the outcome is
-    final. `await` it in a coroutine, or call `wait()`; released unfinished, it waits, so keep it
-    off the polling thread, as `Request.detach` does.
+    It keeps the `Memory` and `File` parts the loop reads alive until the outcome is final.
+    `await` it in a coroutine running between polling rounds, or call `wait()` off the polling
+    thread; released unfinished, it waits, so never drop a pending one inside a handler.
 
     Example:
-      >>> deferred = detached.reply_parts([b"--frame\r\n", ucall.Path(0, "intro.mp4")])
-      >>> deferred.wait()  # or: await deferred
+      >>> sent = server.reply_vectored(request, [b"--frame\r\n", ucall.Path(0, "intro.mp4")])
+      >>> await sent  # or, off the polling thread: sent.wait()
     """
     @property
     def status(self) -> Status:
@@ -755,255 +618,15 @@ class Deferred(Awaitable[None]):
         """
     def __await__(self) -> Generator[Any]: ...
 
-class DetachedRequest(Buffer):
-    r"""A request taken off its polling thread by `Request.detach`, owning the replies that may defer.
-
-    It reads and answers as `Request` does, and alone offers `reply_parts`, `reply_stream` and
-    `body_chunks`, whose `Deferred` replies and waiting pulls belong on a worker thread. Released
-    without a reply, it answers 500.
-
-    Example:
-      >>> def send_video(detached: ucall.DetachedRequest, name: str):
-      ...     deferred = detached.reply_parts([b"--frame\r\n", ucall.Path(0, name)])
-      ...     deferred.wait()  # or: await deferred
-    """
-    @property
-    def verb(self) -> Verb:
-        """The `Verb` it arrived with, never `Verb.ANY`."""
-    @property
-    def path(self) -> str:
-        """The path as sent, still percent-encoded, without the query."""
-    @property
-    def body(self) -> memoryview:
-        """A read-only memoryview of the body, valid until the reply."""
-    @property
-    def peer(self) -> tuple[int, bytes, tuple[IPv4Address | IPv6Address, int] | str | None]:
-        """The index of the interface it arrived on, the peer's 32-byte Noise key, zeros on plaintext, and its address: (ipaddress, port), "" for AF_UNIX, or None."""
-    @property
-    def parts(self) -> tuple[RequestPart, ...]:
-        """The `RequestPart`s of a multipart/form-data body, else empty."""
-    @property
-    def path_segments(self) -> tuple[bytes, ...]:
-        """The path's components between slashes, as sent."""
-    @property
-    def query_string(self) -> str:
-        """The query after the first `?`, still percent-encoded, or "" without one."""
-    def header(self, name: str | bytes, /) -> str | None:
-        """Looks up a header of the request by its case-insensitive name.
-
-        Args:
-          name (str | bytes): The header name, such as "Content-Type".
-
-        Returns:
-          str | None: The value as sent, or None when the request has no such header.
-
-        Example:
-          >>> @server.get("/agent")
-          ... def agent(request: ucall.Request):
-          ...     return request.header("user-agent") or "unknown"
-        """
-    def fields(self) -> list[tuple[bytes, bytes]]:
-        """Every header field line in arrival order, repeated names apart, as a proxy forwards a head.
-
-        Returns:
-          list[tuple[bytes, bytes]]: Each name, lowercased as the parser keeps it, with its value
-            trimmed.
-
-        Example:
-          >>> [name for name, _ in request.fields()]
-          [b'host', b'accept']
-        """
-    def query(self, name: str | bytes, /) -> str | None:
-        """Looks up a query parameter of the request by its case-sensitive name.
-
-        Args:
-          name (str | bytes): The parameter name.
-
-        Returns:
-          str | None: The value still percent-encoded, which `urllib.parse.unquote_plus`
-            decodes, or None when the query has no such parameter.
-
-        Example:
-          >>> @server.get("/search")
-          ... def search(request: ucall.Request):
-          ...     return urllib.parse.unquote_plus(request.query("q") or "")
-        """
-    def path_parameter(self, name: str | bytes, /) -> str | None:
-        """Looks up a placeholder the endpoint's URI template captured.
-
-        Args:
-          name (str | bytes): The placeholder name without braces, "path" for `{*path}`.
-
-        Returns:
-          str | None: The captured text as sent, or None when the template has no such
-            placeholder.
-
-        Example:
-          >>> @server.get("/files/{*path}")
-          ... def files(request: ucall.Request):
-          ...     return request.path_parameter("path")
-        """
-    def reply(self, body: Buffer = b"", status: int = 200, headers: Sequence[str | bytes] = ()) -> None:
-        """Answers the request, once, from any thread; a peer that disconnected consumes it silently.
-
-        Args:
-          body (Buffer, optional): Any bytes-like object, copied before the call returns; the
-            request's own `body` passes without a copy and is released by the reply.
-          status (int, optional): The HTTP status. Defaults to 200.
-          headers (Sequence[str | bytes], optional): "name: value" lines; the server adds
-            Content-Length, Date and Server itself.
-
-        Raises:
-          BufferError: A view over `body`, other than the one passed, is still alive.
-          Error: The request was already answered, with `Status.ALREADY_EXISTS`.
-
-        Example:
-          >>> @server.post("/echo")
-          ... def echo(request: ucall.Request):
-          ...     request.reply(request.body, headers=("content-type: application/octet-stream",))
-        """
-    def reply_error(self, status: int, message: str | bytes) -> None:
-        r"""Answers the request with an error status and a plain-text message, once.
-
-        Args:
-          status (int): The HTTP status, 400 or above.
-          message (str | bytes): The body, sent as text/plain.
-
-        Raises:
-          BufferError: A view over `body` is still alive.
-          Error: The request was already answered, with `Status.ALREADY_EXISTS`.
-
-        Example:
-          >>> @server.get("/teapot")
-          ... def teapot(request: ucall.Request):
-          ...     request.reply_error(418, "short and stout\n")
-        """
-    def reply_parts(
-        self,
-        parts: Sequence[Buffer | Memory | File | Path],
-        status: int = 200,
-        headers: Sequence[str | bytes] = (),
-    ) -> Deferred | None:
-        r"""Answers the request, once, with `parts` concatenated into the body.
-
-        Bytes-like parts are copied before the call returns, and the reply is then final. A `Memory`
-        part is sent in place afterwards, and its reply defers until the kernel let go of it. A `File`
-        or `Path` part is read by the event loop afterwards, sized first so Content-Length is
-        measured, and its reply defers: one failing before the head replaces the reply with 404 or
-        416, and one failing after it resets the connection.
-
-        Args:
-          parts (Sequence[Buffer | Memory | File | Path]): The body, in order.
-          status (int, optional): The HTTP status. Defaults to 200.
-          headers (Sequence[str | bytes], optional): "name: value" lines; the server adds
-            Content-Length, Date and Server itself.
-
-        Returns:
-          Deferred | None: The `Deferred` of a reply with file or path parts, which may already be
-            final, or None for bytes alone, final on return.
-
-        Raises:
-          BufferError: A view over the request's bytes is still alive.
-          Error: A refused part, such as a socket for a file, or a request already
-            answered, with `Status.ALREADY_EXISTS`.
-
-        Example:
-          >>> deferred = detached.reply_parts([b"--frame\r\n", ucall.Path(0, "intro.mp4")])
-          >>> deferred.wait()  # or: await deferred
-        """
-    def reply_stream(self, status: int = 200, headers: Sequence[str | bytes] = ()) -> ReplyStream:
-        r"""Answers the request with a body sent in parts, emitting the status line and headers now.
-
-        The body is chunked for HTTP/1.1 peers, unless `headers` declare Content-Length, which the
-        parts must then sum to. A peer that left already still opens the stream, whose parts drop.
-
-        Args:
-          status (int, optional): The HTTP status. Defaults to 200.
-          headers (Sequence[str | bytes], optional): "name: value" lines.
-
-        Returns:
-          ReplyStream: The open reply, which owns the request from then on.
-
-        Raises:
-          BufferError: A view over the request's bytes is still alive.
-          Error: A malformed header, or a request already answered, with `Status.ALREADY_EXISTS`.
-
-        Example:
-          >>> stream = detached.reply_stream(headers=("content-type: text/event-stream",))
-          >>> stream.append([b"data: 1\n\n"])
-          >>> stream.end()
-        """
-    def body_chunks(self) -> BodyChunks:
-        """Iterates the request body as it arrives, each chunk the bytes decoded since the last pull.
-
-        Each chunk is a read-only memoryview valid until the next pull, which releases it, and a
-        pull waits for bytes without the interpreter lock. On a buffered endpoint the first chunk
-        is the whole body.
-
-        Returns:
-          BodyChunks: The iterator, ending once the body did.
-
-        Raises:
-          BufferError: From a pull, while a view derived from the last chunk is still alive.
-          Error: From a pull, `Status.CONNECTION_CLOSED` or `Status.MALFORMED` for a body cut short
-            or badly framed, or `Status.WOULD_BLOCK` on the polling thread with nothing decoded.
-
-        Example:
-          >>> async for chunk in detached.body_chunks():  # or: for chunk in detached.body_chunks()
-          ...     digest.update(chunk)
-        """
-    def __buffer__(self, flags: int, /) -> memoryview: ...
-
-class ReplyStream:
-    r"""A reply sent in parts, from `DetachedRequest.reply_stream`, ended once.
-
-    Released without `end()`, it ends the reply itself and waits for any file parts to send.
-
-    Example:
-      >>> stream = detached.reply_stream(headers=("content-type: application/x-ndjson",))
-      >>> for row in rows:
-      ...     stream.append([json.dumps(row).encode(), b"\n"])
-      >>> stream.end()
-    """
-    def append(self, parts: Sequence[Buffer | Memory | File | Path], /) -> None:
-        r"""Queues `parts` after the ones before, all of them or none.
-
-        Bytes-like parts are copied before the call returns; `Memory` and `File` parts stay
-        alive with the stream until its end is final.
-
-        Args:
-          parts (Sequence[Buffer | Memory | File | Path]): The next parts of the body.
-
-        Raises:
-          Error: `Status.WOULD_BLOCK` while the peer lags, to retry once it caught up, or
-            `Status.CONNECTION_CLOSED` once it left; nothing was queued either way.
-
-        Example:
-          >>> stream.append([b"data: ", payload, b"\n\n"])
-        """
-    def end(self) -> Deferred | None:
-        """Completes the reply, consuming the request whatever happens.
-
-        Returns:
-          Deferred | None: The `Deferred` of a stream that appended file or path parts, which
-            may already be final, or None for bytes alone.
-
-        Raises:
-          Error: The parts fell short of a declared Content-Length, with `Status.MALFORMED`, or
-            the stream already ended, with `Status.ALREADY_EXISTS`.
-
-        Example:
-          >>> deferred = stream.end()
-        """
 
 class BodyChunks(Iterator[memoryview], AsyncIterator[memoryview]):
-    """The iterator `DetachedRequest.body_chunks` returns, yielding memoryviews of the body.
+    """The iterator `Server.request_body_chunks` returns, yielding memoryviews of the body.
 
     `async for` returns a chunk already decoded at once and polls for one still arriving between
     the running loop's other tasks; `for` waits on the calling thread.
 
     Example:
-      >>> async for chunk in detached.body_chunks():  # or: for chunk in detached.body_chunks()
+      >>> async for chunk in server.request_body_chunks(request):
       ...     digest.update(chunk)
     """
     def __iter__(self) -> BodyChunks: ...
@@ -1012,136 +635,86 @@ class BodyChunks(Iterator[memoryview], AsyncIterator[memoryview]):
     def __anext__(self) -> Awaitable[memoryview]: ...
 
 class PooledBatchEndpoint:
-    """One pooled batching route of a server, polled by one application thread.
+    """One pooled batching route of a server, drained by one application thread.
 
-    Requests matching it from every event loop share one queue, which `take_batch` and `take_batches`
-    hand to the handler as a list once enough arrived or the oldest waited long enough. The handler
-    runs on its polling owner's thread and replies to each request, in any order.
+    Requests matching it from every event loop share one queue, which `Server.take_pooled_batch`
+    and `Server.take_pooled_batches` hand to `handler(server, requests)` once enough arrived or the
+    oldest waited long enough. The handler runs on the draining thread and replies to each
+    request, in any order.
 
     Example:
-      >>> @server.pooled_batch("/infer", min_size=8, max_size=64, max_latency_microseconds=500)
-      ... def infer(requests: list[ucall.Request]):
+      >>> @server.add_http_pooled_batch_endpoint("/infer", ucall.Verb.POST, min_size=8, max_size=64)
+      ... def infer(server: ucall.Server, requests: list[ucall.Request]):
       ...     for request in requests:
-      ...         request.reply(bytes(request.body))
+      ...         server.reply_content(request, bytes(server.request_body(request)))
       >>> infer in server.pooled_batch_endpoints
       True
     """
     @property
-    def handler(self) -> Callable[[list[Request]], object]:
+    def handler(self) -> Callable[[Server, list[Request]], object]:
         """The function handed each batch."""
-    def take_batch(self, timeout_microseconds: int = 0) -> None:
-        """Runs the handler on this thread if a batch is due, waiting for one at most `timeout_microseconds`.
-
-        Each pooled batch endpoint has one polling owner, and the wait polls no event loop.
-
-        Args:
-          timeout_microseconds (int, optional): The longest wait in microseconds; 0 checks once.
-
-        Raises:
-          Error: The server failed, or was released.
-
-        Example:
-          >>> endpoint.take_batch(timeout_microseconds=1_000)
-        """
-    def take_batches(self) -> None:
-        """Runs every due batch on this thread, sleeping in between, until `Server.stop()`.
-
-        Requests still queued at the stop are released without a call to the handler.
-
-        Raises:
-          Error: The server failed, or was released.
-
-        Example:
-          >>> poller = threading.Thread(target=endpoint.take_batches)
-          >>> poller.start()
-        """
-    def statistics(self) -> dict[str, int]:
-        """Counts the batches the endpoint handed out since registration, and why each fired.
-
-        Each counter is read on its own, so a snapshot of an endpoint being polled is not one
-        instant, and batches a stop released count nowhere.
-
-        Returns:
-          dict[str, int]: `batches` handed to the handler and the `requests` in them, then the
-            `filled_batches` that reached `max_size`, the `ready_batches` that reached `min_size`,
-            and the `expired_batches` that waited out `max_latency_microseconds`.
-
-        Example:
-          >>> counters = endpoint.statistics()
-          >>> counters["requests"] / max(counters["batches"], 1)
-          0.0
-        """
 
 class LocalBatchEndpoint:
     """One local batching route of a server, which each event loop fires on its own requests.
 
     The handler runs inside `take_call` or `take_calls` on the loop that collected the batch, so no
-    thread polls the endpoint and its batches mix no two loops; the handler must not take calls.
+    thread drains the endpoint and its batches mix no two loops; the handler must not take calls.
 
     Example:
-      >>> @server.local_batch("/infer", min_size=8, max_size=64)
-      ... def infer(requests: list[ucall.Request]):
+      >>> @server.add_http_local_batch_endpoint("/infer", ucall.Verb.POST, min_size=8, max_size=64)
+      ... def infer(server: ucall.Server, requests: list[ucall.Request]):
       ...     for request in requests:
-      ...         request.reply(bytes(request.body))
+      ...         server.reply_content(request, bytes(server.request_body(request)))
       >>> infer in server.pooled_batch_endpoints
       False
     """
     @property
-    def handler(self) -> Callable[[list[Request]], object]:
+    def handler(self) -> Callable[[Server, list[Request]], object]:
         """The function handed each batch."""
-    def statistics(self) -> dict[str, int]:
-        """Counts the batches the endpoint handed out since registration, and why each fired.
-
-        Each counter is read on its own, so a snapshot of an endpoint being polled is not one
-        instant, and batches a stop released count nowhere.
-
-        Returns:
-          dict[str, int]: `batches` handed to the handler and the `requests` in them, then the
-            `filled_batches` that reached `max_size`, the `ready_batches` that reached `min_size`,
-            and the `expired_batches` that waited out `max_latency_microseconds`.
-
-        Example:
-          >>> counters = endpoint.statistics()
-          >>> counters["requests"] / max(counters["batches"], 1)
-          0.0
-        """
 
 class Server:
     """An HTTP server over one or more interfaces, polled by threads the application starts.
 
     It starts no threads: each event loop needs one owner calling `take_calls`, and each pooled
-    batch endpoint one calling `PooledBatchEndpoint.take_batches`, while `run` serves the simplest
-    server on the calling thread. Register every endpoint before the first poll.
+    batch endpoint one calling `take_pooled_batches`, as one `ThreadPoolExecutor` worker each,
+    while `run` serves the simplest server on the calling thread. Register every endpoint before
+    the first loop opens. Its verbs read and answer the `Request` handles it hands out.
+
+    A subclass that defines `__del__` calls `super().__del__()`, which closes the server before
+    a collected cycle clears the endpoints, interfaces and log it calls into.
 
     Args:
       *interfaces (Interface): Where to answer; none answers on `DEFAULT_ADDRESS`.
       backend (Backend, optional): The I/O implementation. Defaults to `Backend.AUTOMATIC`.
       cpu_class_ceiling (CPUClass, optional): The newest CPU kernels to use; the newest compiled
-        class fitting both it and this machine runs. Defaults to `CPUClass.UNKNOWN`, no ceiling.
+        class fitting both it and this machine runs. None sets no ceiling.
       log (Callable[[LogLevel, str], object], optional): Receives every line the server writes,
         on whichever thread wrote it, holding the interpreter lock; None writes nothing.
       log_level (LogLevel, optional): The least severe line `log` receives. Defaults to DEBUG.
       log_format (LogFormat, optional): How lines are spelled. Defaults to `LogFormat.HUMAN`.
       metrics (Metrics, optional): Where to send StatsD datagrams; None sends none.
+      reply_timeout_microseconds (int, optional): How long a request may stay unreplied before its
+        event loop answers it 504 itself; 0 takes 30 seconds.
 
     Raises:
       Error: An interface that cannot be bound, such as an address in use, or a reply directory
         that cannot be opened.
 
     Example:
-      >>> server = ucall.Server(ucall.Interface("127.0.0.1:0"), backend="posix")
+      >>> server = ucall.Server(ucall.Interface("127.0.0.1:0"), backend=ucall.Backend.POSIX)
       >>> server.event_loops, server.backend
       (1, <Backend.POSIX: 1>)
     """
     def __new__(
         cls,
         *interfaces: Interface,
-        backend: Backend | str = Backend.AUTOMATIC,
-        cpu_class_ceiling: CPUClass | str = CPUClass.UNKNOWN,
+        backend: Backend = Backend.AUTOMATIC,
+        cpu_class_ceiling: CPUClass | None = None,
         log: Callable[[LogLevel, str], object] | None = None,
-        log_level: LogLevel | str = LogLevel.DEBUG,
-        log_format: LogFormat | str = LogFormat.HUMAN,
+        log_level: LogLevel = LogLevel.DEBUG,
+        log_format: LogFormat = LogFormat.HUMAN,
         metrics: Metrics | None = None,
+        reply_timeout_microseconds: int = 0,
     ) -> Server: ...
     @property
     def event_loops(self) -> int:
@@ -1150,7 +723,7 @@ class Server:
     def backend(self) -> Backend:
         """The I/O implementation initialization chose."""
     @property
-    def cpu_class_ceiling(self) -> CPUClass:
+    def cpu_class_ceiling(self) -> CPUClass | None:
         """The CPU kernels initialization chose under the ceiling."""
     @property
     def addresses(self) -> tuple[str, ...]:
@@ -1160,35 +733,55 @@ class Server:
         """The NUMA node each interface's device is tied to, or -1; init and poll from threads there."""
     @property
     def pooled_batch_endpoints(self) -> tuple[PooledBatchEndpoint, ...]:
-        """Pooled batch endpoints, each needing a polling owner."""
-    def add_endpoint(
+        """Pooled batch endpoints, each needing a draining owner."""
+    @overload
+    def add_http_endpoint(
         self,
         path: str | bytes,
-        verb: Verb | str,
+        verb: Verb,
         handler: F,
         /,
         *,
-        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
-    ) -> F:
+        body_delivery: BodyDelivery = BodyDelivery.BUFFERED,
+    ) -> F: ...
+    @overload
+    def add_http_endpoint(
+        self,
+        path: str | bytes,
+        verb: Verb,
+        /,
+        *,
+        body_delivery: BodyDelivery = BodyDelivery.BUFFERED,
+    ) -> Callable[[F], F]: ...
+    def add_http_endpoint(
+        self,
+        path: str | bytes,
+        verb: Verb,
+        handler: F | None = None,
+        /,
+        *,
+        body_delivery: BodyDelivery = BodyDelivery.BUFFERED,
+    ) -> F | Callable[[F], F]:
         """Routes `verb` requests matching the URI template `path` to `handler`, on the polling thread.
 
-        A handler taking one parameter annotated `Request` receives the request, which it may answer
-        later from any thread, and what it returns other than None is the reply. Any other handler's
-        parameters, annotated `str`, `int`, `float`, `bool` or `bytes` or left bare, bind by name from
-        a path placeholder, then the query, then a JSON object body, then their defaults; a missing
-        or malformed value answers 400, and None returned answers 204. Returned bytes-like objects
-        reply as binary, `str` as UTF-8 text, and anything else as JSON. An exception answers 500.
+        A handler taking `(server, request)`, the second annotated `Request`, receives the request,
+        which it may answer later from any thread through the server, and what it returns other than
+        None is the reply. Any other handler's parameters, annotated `str`, `int`, `float`, `bool` or
+        `bytes` or left bare, bind by name from a path placeholder, then the query, then a JSON object
+        body, then their defaults; a missing or malformed value answers 400, and None returned answers
+        204. Returned bytes-like objects reply as binary, `str` as UTF-8 text, and anything else as
+        JSON. An exception answers 500.
 
         Args:
           path (str): A URI template such as `/users/{name}` or `/files/{*path}`.
           verb (Verb): The method to answer; `Verb.ANY` answers every one.
-          handler (Callable): The function to route to.
+          handler (Callable, optional): The function to route to; omitted, the call returns a
+            decorator registering the function it decorates.
           body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` runs the handler once the
-            headers arrived, its body pulled through `DetachedRequest.body_chunks`. Defaults to
-            buffered.
+            headers arrived, its body pulled through `request_body_chunks`. Defaults to buffered.
 
         Returns:
-          Callable: `handler` itself.
+          Callable: `handler` itself, or the decorator without one.
 
         Raises:
           TypeError: A parameter that cannot bind, such as `*args` or one annotated `list`.
@@ -1197,247 +790,193 @@ class Server:
         Example:
           >>> def scale(value: float, factor: float = 2.0):
           ...     return value * factor
-          >>> server.add_endpoint("/scale/{value}", ucall.Verb.GET, scale) is scale
+          >>> server.add_http_endpoint("/scale/{value}", ucall.Verb.GET, scale) is scale
           True
         """
-    def add_pooled_batch_endpoint(
+    @overload
+    def add_http_pooled_batch_endpoint(
         self,
         path: str | bytes,
-        verb: Verb | str,
-        handler: Callable[[list[Request]], object],
+        verb: Verb,
+        handler: Callable[[Server, list[Request]], object],
         /,
         min_size: int = 0,
         max_size: int = 0,
         max_latency_microseconds: int = 0,
-    ) -> PooledBatchEndpoint:
-        """Queues matching requests from every event loop for `handler(requests)`, called in batches.
+    ) -> PooledBatchEndpoint: ...
+    @overload
+    def add_http_pooled_batch_endpoint(
+        self,
+        path: str | bytes,
+        verb: Verb,
+        /,
+        *,
+        min_size: int = 0,
+        max_size: int = 0,
+        max_latency_microseconds: int = 0,
+    ) -> Callable[[Callable[[Server, list[Request]], object]], PooledBatchEndpoint]: ...
+    def add_http_pooled_batch_endpoint(
+        self,
+        path: str | bytes,
+        verb: Verb,
+        handler: Callable[[Server, list[Request]], object] | None = None,
+        /,
+        min_size: int = 0,
+        max_size: int = 0,
+        max_latency_microseconds: int = 0,
+    ) -> PooledBatchEndpoint | Callable[[Callable[[Server, list[Request]], object]], PooledBatchEndpoint]:
+        """Queues matching requests from every event loop for `handler(server, requests)`, in batches.
 
         A batch is due once `min_size` requests arrived, `max_size` are queued, or the oldest waited
-        `max_latency_microseconds`. The handler runs on the thread polling the returned endpoint and
-        replies to each request.
+        `max_latency_microseconds`. The handler runs on the thread draining the returned endpoint with
+        `take_pooled_batch` or `take_pooled_batches`, and replies to each request.
 
         Args:
           path (str): A URI template such as "/infer".
           verb (Verb): The method to answer; `Verb.ANY` answers every one.
-          handler (Callable[[list[Request]], object]): The function handed each batch.
+          handler (Callable[[Server, list[Request]], object], optional): The function handed each
+            batch; omitted, the call returns a decorator registering the function it decorates.
           min_size (int, optional): Requests that make a batch due at once; 0 means 1.
           max_size (int, optional): Requests one batch holds at most; 0 means 32.
           max_latency_microseconds (int, optional): The longest the oldest request waits for a batch to
             fill, in microseconds; 0 means 10 ms.
 
         Returns:
-          PooledBatchEndpoint: The endpoint to drain with `take_batch` or `take_batches`.
+          PooledBatchEndpoint: The endpoint to drain, or the decorator returning it.
 
         Raises:
           Error: A duplicate route or an invalid template.
 
         Example:
-          >>> endpoint = server.add_pooled_batch_endpoint("/sizes", "POST", lambda requests: None, 4)
+          >>> endpoint = server.add_http_pooled_batch_endpoint("/sizes", ucall.Verb.POST,
+          ...                                                  lambda server, requests: None, 4)
           >>> endpoint in server.pooled_batch_endpoints
           True
         """
-    def add_local_batch_endpoint(
+    @overload
+    def add_http_local_batch_endpoint(
         self,
         path: str | bytes,
-        verb: Verb | str,
-        handler: Callable[[list[Request]], object],
+        verb: Verb,
+        handler: Callable[[Server, list[Request]], object],
         /,
         min_size: int = 0,
         max_size: int = 0,
         max_latency_microseconds: int = 0,
-    ) -> LocalBatchEndpoint:
-        """Batches matching requests on each event loop apart for `handler(requests)`.
+    ) -> LocalBatchEndpoint: ...
+    @overload
+    def add_http_local_batch_endpoint(
+        self,
+        path: str | bytes,
+        verb: Verb,
+        /,
+        *,
+        min_size: int = 0,
+        max_size: int = 0,
+        max_latency_microseconds: int = 0,
+    ) -> Callable[[Callable[[Server, list[Request]], object]], LocalBatchEndpoint]: ...
+    def add_http_local_batch_endpoint(
+        self,
+        path: str | bytes,
+        verb: Verb,
+        handler: Callable[[Server, list[Request]], object] | None = None,
+        /,
+        min_size: int = 0,
+        max_size: int = 0,
+        max_latency_microseconds: int = 0,
+    ) -> LocalBatchEndpoint | Callable[[Callable[[Server, list[Request]], object]], LocalBatchEndpoint]:
+        """Batches matching requests on each event loop apart for `handler(server, requests)`.
 
-        Takes the bounds of `add_pooled_batch_endpoint`, but each event loop runs the handler on its own
-        requests inside `take_call` or `take_calls`, so nothing polls the endpoint, its batches mix no
-        two loops, and the handler must not take calls.
-
-        Args:
-          path (str): A URI template such as "/infer".
-          verb (Verb): The method to answer; `Verb.ANY` answers every one.
-          handler (Callable[[list[Request]], object]): The function handed each batch.
-          min_size (int, optional): Requests that make a batch due at once; 0 means 1.
-          max_size (int, optional): Requests one batch holds at most; 0 means 32.
-          max_latency_microseconds (int, optional): The longest the oldest request waits for a batch to
-            fill, in microseconds; 0 means 10 ms.
+        Takes the bounds of `add_http_pooled_batch_endpoint`, but each event loop runs the handler on
+        its own requests inside `take_call` or `take_calls`, so nothing drains the endpoint, its
+        batches mix no two loops, and the handler must not take calls.
 
         Returns:
-          LocalBatchEndpoint: The endpoint to count with `statistics`.
+          LocalBatchEndpoint: The endpoint to count, or the decorator returning it.
 
         Raises:
           Error: A duplicate route or an invalid template.
 
         Example:
-          >>> endpoint = server.add_local_batch_endpoint("/sizes", "POST", lambda requests: None, 4)
+          >>> endpoint = server.add_http_local_batch_endpoint("/sizes", ucall.Verb.POST,
+          ...                                                 lambda server, requests: None, 4)
           >>> endpoint in server.pooled_batch_endpoints
           False
         """
-    def route(
-        self,
-        path: str | bytes,
-        verb: Verb | str = Verb.GET,
-        *,
-        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
-    ) -> Callable[[F], F]:
-        """Registers the decorated function for `verb` requests matching the URI template `path`.
-
-        Args:
-          path (str): A URI template such as "/users/{name}".
-          verb (Verb, optional): The method to answer. Defaults to `Verb.GET`.
-          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
-
-        Returns:
-          Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
-
-        Example:
-          >>> @server.route("/anything", ucall.Verb.ANY)
-          ... def anything(request: ucall.Request):
-          ...     return request.verb.name
-        """
-    def get(
-        self, path: str | bytes, /, *, body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED
-    ) -> Callable[[F], F]:
+    def get(self, path: str | bytes, /, *, body_delivery: BodyDelivery = BodyDelivery.BUFFERED) -> Callable[[F], F]:
         """Registers the decorated function for GET requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as "/users/{name}".
-          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_http_endpoint` takes it.
 
         Returns:
-          Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
+          Callable[[F], F]: A decorator calling `add_http_endpoint`, returning the function.
 
         Example:
           >>> @server.get("/users/{name}")
           ... def user(name: str, verbose: bool = False):
           ...     return {"name": name, "verbose": verbose}
         """
-    def post(
-        self, path: str | bytes, /, *, body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED
-    ) -> Callable[[F], F]:
+    def post(self, path: str | bytes, /, *, body_delivery: BodyDelivery = BodyDelivery.BUFFERED) -> Callable[[F], F]:
         """Registers the decorated function for POST requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as "/sum".
-          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_http_endpoint` takes it.
 
         Returns:
-          Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
+          Callable[[F], F]: A decorator calling `add_http_endpoint`, returning the function.
 
         Example:
           >>> @server.post("/sum")
           ... def sum(a: int, b: float = 0.5):
           ...     return a + b
         """
-    def put(
-        self, path: str | bytes, /, *, body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED
-    ) -> Callable[[F], F]:
+    def put(self, path: str | bytes, /, *, body_delivery: BodyDelivery = BodyDelivery.BUFFERED) -> Callable[[F], F]:
         """Registers the decorated function for PUT requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as `/files/{*path}`.
-          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_http_endpoint` takes it.
 
         Returns:
-          Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
+          Callable[[F], F]: A decorator calling `add_http_endpoint`, returning the function.
 
         Example:
           >>> @server.put("/files/{*path}")
-          ... def store(request: ucall.Request):
-          ...     return len(request.body)
+          ... def store(server: ucall.Server, request: ucall.Request):
+          ...     return len(server.request_body(request))
         """
-    def delete(
-        self, path: str | bytes, /, *, body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED
-    ) -> Callable[[F], F]:
+    def delete(self, path: str | bytes, /, *, body_delivery: BodyDelivery = BodyDelivery.BUFFERED) -> Callable[[F], F]:
         """Registers the decorated function for DELETE requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as `/files/{*path}`.
-          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_http_endpoint` takes it.
 
         Returns:
-          Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
+          Callable[[F], F]: A decorator calling `add_http_endpoint`, returning the function.
 
         Example:
           >>> @server.delete("/files/{*path}")
           ... def remove(path: str):
           ...     return None
         """
-    def patch(
-        self, path: str | bytes, /, *, body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED
-    ) -> Callable[[F], F]:
+    def patch(self, path: str | bytes, /, *, body_delivery: BodyDelivery = BodyDelivery.BUFFERED) -> Callable[[F], F]:
         """Registers the decorated function for PATCH requests matching the URI template `path`.
 
         Args:
           path (str): A URI template such as "/users/{name}".
-          body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.
+          body_delivery (BodyDelivery, optional): When the handler runs, as `add_http_endpoint` takes it.
 
         Returns:
-          Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.
+          Callable[[F], F]: A decorator calling `add_http_endpoint`, returning the function.
 
         Example:
           >>> @server.patch("/users/{name}")
           ... def rename(name: str, alias: str):
           ...     return f"{name} is {alias}"
-        """
-    def pooled_batch(
-        self,
-        path: str | bytes,
-        verb: Verb | str = Verb.POST,
-        *,
-        min_size: int = 0,
-        max_size: int = 0,
-        max_latency_microseconds: int = 0,
-    ) -> Callable[[Callable[[list[Request]], object]], PooledBatchEndpoint]:
-        """Registers the decorated `handler(requests)` as a pooled batch endpoint, replacing it with that.
-
-        Args:
-          path (str): A URI template such as "/infer".
-          verb (Verb, optional): The method to answer. Defaults to `Verb.POST`.
-          min_size (int, optional): Requests that make a batch due at once; 0 means 1.
-          max_size (int, optional): Requests one batch holds at most; 0 means 32.
-          max_latency_microseconds (int, optional): The longest the oldest request waits, in microseconds;
-            0 means 10 ms.
-
-        Returns:
-          Callable: A decorator calling `add_pooled_batch_endpoint` and returning the endpoint it made.
-
-        Example:
-          >>> @server.pooled_batch("/reverse", min_size=4, max_size=4)
-          ... def reverse(requests: list[ucall.Request]):
-          ...     for request in reversed(requests):
-          ...         request.reply(request.body)
-          >>> type(reverse).__name__
-          'PooledBatchEndpoint'
-        """
-    def local_batch(
-        self,
-        path: str | bytes,
-        verb: Verb | str = Verb.POST,
-        *,
-        min_size: int = 0,
-        max_size: int = 0,
-        max_latency_microseconds: int = 0,
-    ) -> Callable[[Callable[[list[Request]], object]], LocalBatchEndpoint]:
-        """Registers the decorated `handler(requests)` as a local batch endpoint, replacing it with that.
-
-        Args:
-          path (str): A URI template such as "/infer".
-          verb (Verb, optional): The method to answer. Defaults to `Verb.POST`.
-          min_size (int, optional): Requests that make a batch due at once; 0 means 1.
-          max_size (int, optional): Requests one batch holds at most; 0 means 32.
-          max_latency_microseconds (int, optional): The longest the oldest request waits, in microseconds;
-            0 means 10 ms.
-
-        Returns:
-          Callable: A decorator calling `add_local_batch_endpoint` and returning the endpoint it made.
-
-        Example:
-          >>> @server.local_batch("/reverse", min_size=4, max_size=4)
-          ... def reverse(requests: list[ucall.Request]):
-          ...     for request in reversed(requests):
-          ...         request.reply(request.body)
-          >>> type(reverse).__name__
-          'LocalBatchEndpoint'
         """
     def take_call(self, event_loop: int = 0, timeout_microseconds: int = 0) -> bool:
         """Advances one event loop and runs its ready handlers on this thread.
@@ -1472,8 +1011,237 @@ class Server:
           Error: An `event_loop` past the last one, or an I/O failure.
 
         Example:
-          >>> pollers = [threading.Thread(target=server.take_calls, args=(loop,))
-          ...            for loop in range(server.event_loops)]
+          >>> with concurrent.futures.ThreadPoolExecutor(max_workers=server.event_loops) as pool:
+          ...     polling = [pool.submit(server.take_calls, loop) for loop in range(server.event_loops)]
+        """
+    def take_pooled_batch(self, endpoint: PooledBatchEndpoint, timeout_microseconds: int = 0) -> None:
+        """Runs the endpoint's handler on this thread if a batch is due, waiting for one at most `timeout_microseconds`.
+
+        Each pooled batch endpoint has one polling owner, and the wait polls no event loop.
+
+        Args:
+          endpoint (PooledBatchEndpoint): An endpoint this server registered.
+          timeout_microseconds (int, optional): The longest wait in microseconds; 0 checks once.
+
+        Raises:
+          Error: The server failed, or another server registered the endpoint.
+
+        Example:
+          >>> server.take_pooled_batch(endpoint, timeout_microseconds=1_000)
+        """
+    def take_pooled_batches(self, endpoint: PooledBatchEndpoint, /) -> None:
+        """Runs every due batch on this thread, sleeping in between, until `stop()`.
+
+        Requests still queued at the stop are answered without a call to the handler.
+
+        Raises:
+          Error: The server failed, or another server registered the endpoint.
+
+        Example:
+          >>> with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+          ...     draining = pool.submit(server.take_pooled_batches, endpoint)
+        """
+    def request_verb(self, request: Request, /) -> Verb:
+        """The `Verb` the request arrived with, never `Verb.ANY`."""
+    def request_path(self, request: Request, /) -> str:
+        """The path as sent, still percent-encoded, without the query."""
+    def request_query(self, request: Request, /) -> str:
+        """The query after the first `?`, still percent-encoded, or "" without one."""
+    def request_query_parameter(self, request: Request, name: str | bytes, /) -> str | None:
+        """Looks up a query parameter of the request by its case-sensitive name.
+
+        Returns:
+          str | None: The value still percent-encoded, which `urllib.parse.unquote_plus`
+            decodes, or None when the query has no such parameter.
+
+        Example:
+          >>> @server.get("/search")
+          ... def search(server: ucall.Server, request: ucall.Request):
+          ...     return urllib.parse.unquote_plus(server.request_query_parameter(request, "q") or "")
+        """
+    def request_path_parameter(self, request: Request, name: str | bytes, /) -> str | None:
+        """Looks up a placeholder the endpoint's URI template captured, "path" for `{*path}`.
+
+        Returns:
+          str | None: The captured text as sent, or None when the template has no such
+            placeholder.
+
+        Example:
+          >>> @server.get("/files/{*path}")
+          ... def files(server: ucall.Server, request: ucall.Request):
+          ...     return server.request_path_parameter(request, "path")
+        """
+    def request_path_segments(self, request: Request, /) -> tuple[bytes, ...]:
+        """The path's components between slashes, as sent."""
+    def request_header(self, request: Request, name: str | bytes, /) -> str | None:
+        """Looks up a header of the request by its case-insensitive name.
+
+        Returns:
+          str | None: The value as sent, or None when the request has no such header.
+
+        Example:
+          >>> @server.get("/agent")
+          ... def agent(server: ucall.Server, request: ucall.Request):
+          ...     return server.request_header(request, "user-agent") or "unknown"
+        """
+    def request_fields(self, request: Request, /) -> list[tuple[bytes, bytes]]:
+        """Every header field line in arrival order, repeated names apart, as a proxy forwards a head.
+
+        Returns:
+          list[tuple[bytes, bytes]]: Each name, lowercased as the parser keeps it, with its value
+            trimmed.
+        """
+    def request_peer(self, request: Request, /) -> tuple[int, bytes, tuple[IPv4Address | IPv6Address, int] | str | None]:
+        """The index of the interface it arrived on, the peer's 32-byte Noise key, zeros on plaintext, and its address: (ipaddress, port), "" for AF_UNIX, or None."""
+    def request_body(self, request: Request, /) -> memoryview:
+        """A read-only view of the body without a copy, decoded from chunked framing.
+
+        While the view is alive the request refuses every reply but one passing this very view as
+        its body, which the reply releases; a streamed endpoint refuses it, as its body is pulled
+        through `request_body_chunks`.
+
+        Example:
+          >>> @server.post("/echo")
+          ... def echo(server: ucall.Server, request: ucall.Request):
+          ...     server.reply_content(request, server.request_body(request))
+        """
+    def request_body_chunks(self, request: Request, /) -> BodyChunks:
+        """Iterates the request body as it arrives, each chunk the bytes decoded since the last pull.
+
+        Each chunk is a read-only memoryview valid until the next pull, which releases it. `async
+        for` awaits each pull through the running loop, and `for` waits without the interpreter
+        lock. On a buffered endpoint the first chunk is the whole body.
+
+        Raises:
+          BufferError: From a pull, while a view derived from the last chunk is still alive.
+          Error: From a pull, `Status.CONNECTION_CLOSED` or `Status.MALFORMED` for a body cut short
+            or badly framed, or `Status.WOULD_BLOCK` inside a handler with nothing decoded.
+
+        Example:
+          >>> async for chunk in server.request_body_chunks(request):
+          ...     digest.update(chunk)
+        """
+    def request_parts(self, request: Request, /) -> tuple[RequestPart, ...]:
+        """The parts of a multipart/form-data body, each viewing the received bytes, else empty."""
+    def reply_content(
+        self, request: Request, body: Buffer = b"", status: int = 200, headers: Sequence[str | bytes] = ()
+    ) -> None:
+        """Answers the request, once, from any thread; a peer that disconnected consumes it silently.
+
+        Args:
+          request (Request): The request to answer.
+          body (Buffer, optional): Any bytes-like object, copied before the call returns; the
+            request's own `request_body` view passes without a copy and is released by the reply.
+          status (int, optional): The HTTP status. Defaults to 200.
+          headers (Sequence[str | bytes], optional): "name: value" lines; the server adds
+            Content-Length, Date and Server itself.
+
+        Raises:
+          BufferError: A view over the request's bytes, other than the one passed, is still alive.
+          Error: The request was already answered, with `Status.ALREADY_EXISTS`, or another server
+            received it, with `Status.INVALID_ARGUMENT`.
+
+        Example:
+          >>> @server.post("/echo")
+          ... def echo(server: ucall.Server, request: ucall.Request):
+          ...     server.reply_content(request, server.request_body(request),
+          ...                          headers=("content-type: application/octet-stream",))
+        """
+    def reply_error(self, request: Request, status: int, message: str | bytes) -> None:
+        r"""Answers the request with an error status and a plain-text message, once.
+
+        Raises:
+          BufferError: A view over the request's bytes is still alive.
+          Error: The request was already answered, with `Status.ALREADY_EXISTS`.
+
+        Example:
+          >>> @server.get("/teapot")
+          ... def teapot(server: ucall.Server, request: ucall.Request):
+          ...     server.reply_error(request, 418, "short and stout\n")
+        """
+    def reply_vectored(
+        self,
+        request: Request,
+        parts: Sequence[Buffer | Memory | File | Path],
+        status: int = 200,
+        headers: Sequence[str | bytes] = (),
+    ) -> Deferred:
+        r"""Answers the request, once, with `parts` concatenated into the body.
+
+        Bytes-like parts are copied before the call returns, and the reply is then final. A `Memory`
+        part is sent in place afterwards, and its reply defers until the kernel let go of it. A `File`
+        or `Path` part is read by the event loop afterwards, sized first so Content-Length is
+        measured, and its reply defers: one failing before the head replaces the reply with 404 or
+        416, and one failing after it resets the connection.
+
+        Returns:
+          Deferred: The reply's outcome, final at once for bytes alone, which keeps the `Memory` and
+            `File` parts alive until it is final.
+
+        Raises:
+          BufferError: A view over the request's bytes is still alive.
+          Error: A refused part, such as a socket for a file, or a request already
+            answered, with `Status.ALREADY_EXISTS`.
+
+        Example:
+          >>> sent = server.reply_vectored(request, [b"--frame\r\n", ucall.Path(0, "intro.mp4")])
+          >>> await sent  # or, off the polling thread: sent.wait()
+        """
+    def reply_begin(self, request: Request, status: int = 200, headers: Sequence[str | bytes] = ()) -> Deferred:
+        r"""Answers the request with a body sent in parts, emitting the status line and headers now.
+
+        The body is chunked for HTTP/1.1 peers, unless `headers` declare Content-Length, which the
+        parts must then sum to. `reply_append` queues the parts, and `reply_end` completes it.
+
+        Returns:
+          Deferred: The reply's outcome, final once its last part is sent after `reply_end`, or once
+            a cut, the reply deadline or a stop ended it; it keeps the appended `Memory` and `File`
+            parts alive until then.
+
+        Raises:
+          BufferError: A view over the request's bytes is still alive.
+          Error: A malformed header, a peer that left, which consumes the request, or a request
+            already answered, with `Status.ALREADY_EXISTS`.
+
+        Example:
+          >>> sent = server.reply_begin(request, headers=("content-type: text/event-stream",))
+          >>> server.reply_append(request, [b"data: 1\n\n"])
+          >>> server.reply_end(request)
+          >>> await sent
+        """
+    def reply_append(self, request: Request, parts: Sequence[Buffer | Memory | File | Path], /) -> None:
+        r"""Queues `parts` on a reply `reply_begin` opened, after the ones before, all of them or none.
+
+        Bytes-like parts are copied before the call returns; `Memory` and `File` parts stay alive
+        with the `Deferred` of `reply_begin` until it is final.
+
+        Raises:
+          Error: `Status.WOULD_BLOCK` while the peer lags, to retry once it caught up, or
+            `Status.CONNECTION_CLOSED` once it left; nothing was queued either way.
+
+        Example:
+          >>> server.reply_append(request, [b"data: ", payload, b"\n\n"])
+        """
+    def reply_end(self, request: Request, /) -> None:
+        """Completes a reply `reply_begin` opened, consuming the request whatever happens.
+
+        The `Deferred` of `reply_begin` turns final once the last part is sent.
+
+        Raises:
+          Error: The parts fell short of a declared Content-Length, with `Status.MALFORMED`,
+            or the request was already answered, with `Status.ALREADY_EXISTS`.
+
+        Example:
+          >>> server.reply_end(request)
+        """
+    def release(self, request: Request, /) -> None:
+        """Answers 500 at once for a request never replied to, rather than at its reply deadline.
+
+        A reply `reply_begin` opened stays open, and `reply_end` still ends it.
+
+        Raises:
+          BufferError: A view over the request's bytes is still alive.
+          Error: The request was already answered, with `Status.ALREADY_EXISTS`.
         """
     def run(self) -> None:
         """Serves a server of one event loop and no pooled batch endpoints on the calling thread.
@@ -1485,20 +1253,21 @@ class Server:
         Raises:
           RuntimeError: The server has more than one event loop or any pooled batch endpoint.
           KeyboardInterrupt: Ctrl+C arrived while serving.
-          Error: An I/O failure.
+          Error: An I/O failure, `Status.CONTENDED` while another call polls the loop, which keeps
+            serving, or `Status.UNINITIALIZED` once the server was closed.
 
         Example:
-          >>> runner = threading.Thread(target=server.run)
-          >>> runner.start()
-          >>> server.stop()
-          >>> runner.join()
+          >>> with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+          ...     running = pool.submit(server.run)
+          ...     server.stop()
         """
     def stop(self) -> None:
         """Asks the server to stop, waking every polling caller, of loops and batch endpoints, to return.
 
-        The first call drains: no new connections, idle ones close, and the requests
-        already held are answered before their connections close. A second call cuts the
-        replies still in flight.
+        The first call drains: no new connections, idle ones close, and it waits for the
+        requests already held, which close their connections after their replies. A second call
+        cuts: requests still held are abandoned and their connections reset. A request no handler
+        replied to is answered by the stop.
 
         Safe from any thread and from a handler. Join the polling threads before releasing
         the server.
@@ -1506,6 +1275,25 @@ class Server:
         Example:
           >>> server.stop()
         """
+    def close(self) -> None:
+        """Drains the server as a first `stop` does, so requests already received can still reply, while the
+        thread polling each loop keeps polling it until it retires, or this thread polls it when none did;
+        never call it from a handler.
+
+        Its other verbs and those of the clients bound to it raise `UninitializedError`, and `run` on another
+        thread returns. A second call does nothing, a `stop` after it still cuts, and it never raises. Once
+        the drain ends, its sockets, buffers and threads are released at once.
+
+        Example:
+          >>> with ucall.Server(ucall.Interface("127.0.0.1:0")) as server:
+          ...     server.addresses[0].startswith("127.0.0.1:")
+          True
+        """
+    def __del__(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None, /
+    ) -> None: ...
     def event_loop_statistics(self, event_loop: int, /) -> dict[str, int]:
         """Counts what one event loop did since initialization.
 
@@ -1521,8 +1309,8 @@ class Server:
             `copying_sends`, `file_reads_asynchronous`, `file_reads_blocking`, `bytes_read`,
             `file_window_overlaps`, `linger_resets`, `ready_passes`, `replied_dequeues`,
             `refused_requests`, `handshake_failures`, `authorizer_refusals`, `shed_connections`,
-            `windows_unpinned`, `receive_slices_refused`, `receive_pool_buffers` and
-            `receive_pool_buffer_bytes`, each read on its own.
+            `windows_unpinned`, `receive_slices_refused`, `receive_pool_buffers`,
+            `receive_pool_buffer_bytes` and `replies_timed_out`, each read on its own.
 
         Raises:
           Error: An `event_loop` past the last one.
@@ -1530,6 +1318,22 @@ class Server:
         Example:
           >>> server.event_loop_statistics(0)["requests"]
           0
+        """
+    def batch_endpoint_statistics(self, endpoint: PooledBatchEndpoint | LocalBatchEndpoint, /) -> dict[str, int]:
+        """Counts the batches the endpoint handed out since registration, and why each fired.
+
+        Each counter is read on its own, so a snapshot of an endpoint being polled is not one
+        instant, and batches a stop released count nowhere.
+
+        Returns:
+          dict[str, int]: `batches` handed to the handler and the `requests` in them, then the
+            `filled_batches` that reached `max_size`, the `ready_batches` that reached `min_size`,
+            and the `expired_batches` that waited out `max_latency_microseconds`.
+
+        Example:
+          >>> counters = server.batch_endpoint_statistics(endpoint)
+          >>> counters["requests"] / max(counters["batches"], 1)
+          0.0
         """
 
 class Response(Buffer):
@@ -1624,7 +1428,7 @@ class Completed:
     failure otherwise, such as `Status.TIMEOUT`, with `response` None.
 
     Example:
-      >>> client.submit("GET", "http://127.0.0.1:8545/health", context="health")
+      >>> client.submit(ucall.Verb.GET, "http://127.0.0.1:8545/health", context="health")
       >>> for completed in client.take_completed(timeout_microseconds=1_000_000):
       ...     print(completed.context, completed.status.name)
       health SUCCESS
@@ -1645,6 +1449,9 @@ class Completed:
 class Client:
     """An HTTP client that belongs to the thread creating it, which alone may submit and poll.
 
+    A subclass that defines `__del__` calls `super().__del__()`, which closes the client before
+    a collected cycle clears the log and authorizer it calls into.
+
     Args:
       max_concurrent_connections (int): Connections open at once, across every server it calls.
       max_pipelined_calls (int, optional): Calls one connection holds at once; 0 means one.
@@ -1659,7 +1466,7 @@ class Client:
         static key, required to call under `Security.NOISE_XX`.
       backend (Backend, optional): The I/O implementation. Defaults to `Backend.AUTOMATIC`.
       cpu_class_ceiling (CPUClass, optional): The newest CPU kernels to use; the newest compiled
-        class fitting both it and this machine runs. Defaults to `CPUClass.UNKNOWN`, no ceiling.
+        class fitting both it and this machine runs. None sets no ceiling.
       log (Callable[[LogLevel, str], object], optional): Receives every line the client writes,
         such as a dial that failed every address; None writes nothing.
       log_level (LogLevel, optional): The least severe line `log` receives. Defaults to DEBUG.
@@ -1690,11 +1497,11 @@ class Client:
         call_timeout_microseconds: int = 0,
         noise_private_key: bytes | None = None,
         peer_authorizer: Callable[[bytes], bool] | None = None,
-        backend: Backend | str = Backend.AUTOMATIC,
-        cpu_class_ceiling: CPUClass | str = CPUClass.UNKNOWN,
+        backend: Backend = Backend.AUTOMATIC,
+        cpu_class_ceiling: CPUClass | None = None,
         log: Callable[[LogLevel, str], object] | None = None,
-        log_level: LogLevel | str = LogLevel.DEBUG,
-        log_format: LogFormat | str = LogFormat.HUMAN,
+        log_level: LogLevel = LogLevel.DEBUG,
+        log_format: LogFormat = LogFormat.HUMAN,
         max_response_bytes: int = 0,
         server: Server | None = None,
         event_loop: int = 0,
@@ -1703,29 +1510,45 @@ class Client:
     def backend(self) -> Backend:
         """The I/O implementation initialization chose."""
     @property
-    def cpu_class_ceiling(self) -> CPUClass:
+    def cpu_class_ceiling(self) -> CPUClass | None:
         """The CPU kernels initialization chose under the ceiling."""
     @property
     def max_concurrent_calls(self) -> int:
         """Calls accepted at once, with the default filled in."""
+    def close(self) -> None:
+        """Cancels the calls in flight, which `take_completed` returns with `Status.CONNECTION_CLOSED`.
+
+        Its later verbs and pulls of its streamed bodies raise `UninitializedError`, while responses already
+        received stay readable. A second call does nothing, and it never raises.
+
+        Example:
+          >>> with ucall.Client(max_concurrent_connections=1) as client:
+          ...     client.get("http://127.0.0.1:8545/health").status_code
+          200
+        """
+    def __del__(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None, /
+    ) -> None: ...
     def request(
         self,
-        verb: Verb | str,
+        verb: Verb,
         url: str | bytes,
         /,
         body: Buffer = b"",
         *,
         json: object = None,
         headers: Sequence[str | bytes] = (),
-        security: Security | str = Security.NONE,
+        security: Security = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
         noise_pre_shared_key: bytes | None = None,
-        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
+        key_exchange: KeyExchange = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
-        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
+        body_delivery: BodyDelivery = BodyDelivery.BUFFERED,
     ) -> Response:
         """Sends one exchange and waits for its response on this thread.
 
@@ -1733,7 +1556,7 @@ class Client:
         call it finishes meanwhile for the next `take_completed`.
 
         Args:
-          verb (Verb): The method, such as `Verb.POST` or "post".
+          verb (Verb): The method, such as `Verb.POST`.
           url (str | bytes): The full URL, "http://" or "http+noise://" and the server.
           body (Buffer, optional): Any bytes-like object to send.
           json (object, optional): A value to send as JSON in place of `body`, with its content
@@ -1760,11 +1583,12 @@ class Client:
           Response: The response, whatever its HTTP status.
 
         Raises:
-          Error: The exchange failed, such as `Status.CONNECTION_FAILED` or `Status.TIMEOUT`.
+          Error: The exchange failed, such as `Status.CONNECTION_FAILED` or `Status.TIMEOUT`, or
+            `Status.WOULD_BLOCK` on a client bound to a server, whose loop alone advances it.
           KeyboardInterrupt: Ctrl+C arrived while waiting; the call completes later, unclaimed.
 
         Example:
-          >>> response = client.request("POST", "http://127.0.0.1:8545/sum", json={"a": 1, "b": 2})
+          >>> response = client.request(ucall.Verb.POST, "http://127.0.0.1:8545/sum", json={"a": 1, "b": 2})
           >>> response.status_code
           200
         """
@@ -1776,15 +1600,15 @@ class Client:
         body: Buffer = b"",
         json: object = None,
         headers: Sequence[str | bytes] = (),
-        security: Security | str = Security.NONE,
+        security: Security = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
         noise_pre_shared_key: bytes | None = None,
-        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
+        key_exchange: KeyExchange = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
-        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
+        body_delivery: BodyDelivery = BodyDelivery.BUFFERED,
     ) -> Response:
         """Sends a GET and waits for its response, as `request` does.
 
@@ -1810,15 +1634,15 @@ class Client:
         *,
         json: object = None,
         headers: Sequence[str | bytes] = (),
-        security: Security | str = Security.NONE,
+        security: Security = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
         noise_pre_shared_key: bytes | None = None,
-        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
+        key_exchange: KeyExchange = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
-        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
+        body_delivery: BodyDelivery = BodyDelivery.BUFFERED,
     ) -> Response:
         """Sends a POST and waits for its response, as `request` does.
 
@@ -1845,15 +1669,15 @@ class Client:
         *,
         json: object = None,
         headers: Sequence[str | bytes] = (),
-        security: Security | str = Security.NONE,
+        security: Security = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
         noise_pre_shared_key: bytes | None = None,
-        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
+        key_exchange: KeyExchange = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
-        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
+        body_delivery: BodyDelivery = BodyDelivery.BUFFERED,
     ) -> Response:
         """Sends a PUT and waits for its response, as `request` does.
 
@@ -1880,15 +1704,15 @@ class Client:
         body: Buffer = b"",
         json: object = None,
         headers: Sequence[str | bytes] = (),
-        security: Security | str = Security.NONE,
+        security: Security = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
         noise_pre_shared_key: bytes | None = None,
-        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
+        key_exchange: KeyExchange = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
-        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
+        body_delivery: BodyDelivery = BodyDelivery.BUFFERED,
     ) -> Response:
         """Sends a DELETE and waits for its response, as `request` does.
 
@@ -1914,15 +1738,15 @@ class Client:
         *,
         json: object = None,
         headers: Sequence[str | bytes] = (),
-        security: Security | str = Security.NONE,
+        security: Security = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
         noise_pre_shared_key: bytes | None = None,
-        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
+        key_exchange: KeyExchange = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
-        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
+        body_delivery: BodyDelivery = BodyDelivery.BUFFERED,
     ) -> Response:
         """Sends a PATCH and waits for its response, as `request` does.
 
@@ -1943,21 +1767,21 @@ class Client:
         """
     def submit(
         self,
-        verb: Verb | str,
+        verb: Verb,
         url: str | bytes,
         /,
         body: Buffer = b"",
         headers: Sequence[str | bytes] = (),
         *,
-        security: Security | str = Security.NONE,
+        security: Security = Security.NONE,
         noise_peer_key: bytes | None = None,
         noise_private_key: bytes | None = None,
         noise_pre_shared_key: bytes | None = None,
-        key_exchange: KeyExchange | str = KeyExchange.X25519_MLKEM768,
+        key_exchange: KeyExchange = KeyExchange.X25519_MLKEM768,
         timeout_microseconds: int = 0,
         max_retries: int = 0,
         max_redirects: int = 0,
-        body_delivery: BodyDelivery | str = BodyDelivery.BUFFERED,
+        body_delivery: BodyDelivery = BodyDelivery.BUFFERED,
         context: object = None,
     ) -> None:
         """Queues one exchange without driving I/O.
@@ -1965,7 +1789,7 @@ class Client:
         `take_completed` later returns exactly one `Completed` carrying `context`.
 
         Args:
-          verb (Verb): The method, such as `Verb.POST` or "post".
+          verb (Verb): The method, such as `Verb.POST`.
           url (str | bytes): The full URL, "http://" or "http+noise://" and the server.
           body (Buffer, optional): Any bytes-like object the call keeps alive until it completes.
           headers (Sequence[str | bytes], optional): "name: value" lines; the client adds Host,
@@ -1995,7 +1819,7 @@ class Client:
 
         Example:
           >>> for index in range(4):
-          ...     client.submit("POST", "http://127.0.0.1:8545/echo", b"payload", context=index)
+          ...     client.submit(ucall.Verb.POST, "http://127.0.0.1:8545/echo", b"payload", context=index)
         """
     def take_completed(self, timeout_microseconds: int = 0, capacity: int = 64) -> list[Completed]:
         """Drives the client's I/O on this thread and returns the calls that finished.

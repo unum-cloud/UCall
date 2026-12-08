@@ -245,6 +245,7 @@ class owner {
 
   public:
     owner() noexcept = default;
+    explicit owner(handle_type_ handle) noexcept : handle_(handle) {}
     owner(owner&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
     owner& operator=(owner&& other) noexcept {
         std::swap(handle_, other.handle_);
@@ -255,6 +256,9 @@ class owner {
     ~owner() noexcept { free_(handle_); }
 
     handle_type_ handle() const noexcept { return handle_; }
+
+    /** Gives the handle up unfreed, as a lent one goes back to the library. */
+    handle_type_ release() noexcept { return std::exchange(handle_, nullptr); }
 
     /** The output field a lifecycle verb writes the new handle into. */
     handle_type_* handle_field() noexcept { return &handle_; }

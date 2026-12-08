@@ -62,13 +62,15 @@ static char const doc_Backend[] =                                               
     "  >>> ucall.Server(ucall.Interface(\"127.0.0.1:0\"), backend=ucall.Backend.POSIX).backend\n"  //
     "  <Backend.POSIX: 1>";
 
-static char const doc_CPUClass[] =                                                                           //
-    "CPUClass(value)\n"                                                                                      //
-    "\n"                                                                                                     //
-    "A bundle of CPU kernels for `Server` and `Client`, named as a ceiling; `UNKNOWN` sets none.\n"          //
-    "\n"                                                                                                     //
-    "Example:\n"                                                                                             //
-    "  >>> ucall.Server(ucall.Interface(\"127.0.0.1:0\"), cpu_class_ceiling=\"serial\").cpu_class_ceiling\n" //
+static char const doc_CPUClass[] =                                                               //
+    "CPUClass(value)\n"                                                                          //
+    "\n"                                                                                         //
+    "A bundle of CPU kernels for `Server` and `Client`, named as a ceiling; `None` sets none.\n" //
+    "\n"                                                                                         //
+    "Example:\n"                                                                                 //
+    "  >>> interface = ucall.Interface(\"127.0.0.1:0\")\n"                                       //
+    "  >>> server = ucall.Server(interface, cpu_class_ceiling=ucall.CPUClass.SERIAL)\n"          //
+    "  >>> server.cpu_class_ceiling\n"                                                           //
     "  <CPUClass.SERIAL: 1>";
 
 static char const doc_Security[] =                                                             //
@@ -110,16 +112,16 @@ static char const doc_Verb[] =                                                  
     "  >>> ucall.Verb.POST == 2\n"                                                             //
     "  True";
 
-static char const doc_BodyDelivery[] =                                                            //
-    "BodyDelivery(value)\n"                                                                       //
-    "\n"                                                                                          //
-    "When a body is handed over: once it is buffered, or at headers time with the body pulled\n"  //
-    "through `DetachedRequest.body_chunks` on a server and `Response.body_chunks` on a client.\n" //
-    "\n"                                                                                          //
-    "Example:\n"                                                                                  //
-    "  >>> @server.post(\"/upload\", body_delivery=ucall.BodyDelivery.STREAMED)\n"                //
-    "  ... def upload(request: ucall.Request):\n"                                                 //
-    "  ...     workers.submit(store, request.detach())";
+static char const doc_BodyDelivery[] =                                                           //
+    "BodyDelivery(value)\n"                                                                      //
+    "\n"                                                                                         //
+    "When a body is handed over: once it is buffered, or at headers time with the body pulled\n" //
+    "through `Server.request_body_chunks` on a server and `Response.body_chunks` on a client.\n" //
+    "\n"                                                                                         //
+    "Example:\n"                                                                                 //
+    "  >>> @server.post(\"/upload\", body_delivery=ucall.BodyDelivery.STREAMED)\n"               //
+    "  ... def upload(server: ucall.Server, request: ucall.Request):\n"                          //
+    "  ...     uploads.put_nowait(request)  # a coroutine pulls and replies between rounds";
 
 static char const doc_LogFormat[] =                                                         //
     "LogFormat(value)\n"                                                                    //
@@ -146,7 +148,7 @@ ucall_py_enum_mirror_t ucall_py_backend_enum = {
     "Backend", doc_Backend, ucall_io_backend_automatic_k, ucall_io_backend_windows_rio_k, spell_backend, NULL,
 };
 ucall_py_enum_mirror_t ucall_py_cpu_class_enum = {
-    "CPUClass", doc_CPUClass, ucall_cpu_class_unknown_k, UINT8_MAX, spell_cpu_class, NULL,
+    "CPUClass", doc_CPUClass, ucall_cpu_class_serial_k, UINT8_MAX, spell_cpu_class, NULL,
 };
 ucall_py_enum_mirror_t ucall_py_security_enum = {
     "Security", doc_Security, ucall_security_none_k, ucall_security_noise_kk_k, spell_security, NULL,
@@ -201,43 +203,69 @@ static char const doc_Error[] =                                                 
     "  >>> error.status, error.message, str(error)\n"                               //
     "  (<Status.TIMEOUT: 22>, 'no reply', 'TIMEOUT: no reply')";
 
-static PyObject* Error_get_status(PyBaseExceptionObject* self, void* closure) {
+static PyObject* Error_get_status(PyObject* self, void* closure) {
     (void)closure;
-    if (!self->args || PyTuple_GET_SIZE(self->args) < 1) Py_RETURN_NONE;
-    return Py_NewRef(PyTuple_GET_ITEM(self->args, 0));
+    PyObject* const args = PyException_GetArgs(self);
+    PyObject* const status = Py_NewRef(args && PyTuple_Size(args) >= 1 ? PyTuple_GetItem(args, 0) : Py_None);
+    Py_XDECREF(args);
+    return status;
 }
 
-static PyObject* Error_get_message(PyBaseExceptionObject* self, void* closure) {
+static PyObject* Error_get_message(PyObject* self, void* closure) {
     (void)closure;
-    if (!self->args || PyTuple_GET_SIZE(self->args) < 2) Py_RETURN_NONE;
-    return Py_NewRef(PyTuple_GET_ITEM(self->args, 1));
+    PyObject* const args = PyException_GetArgs(self);
+    PyObject* const message = Py_NewRef(args && PyTuple_Size(args) >= 2 ? PyTuple_GetItem(args, 1) : Py_None);
+    Py_XDECREF(args);
+    return message;
 }
 
-static PyObject* Error_str(PyBaseExceptionObject* self) {
-    if (!self->args || PyTuple_GET_SIZE(self->args) != 2) return PyObject_Str(self->args ? self->args : Py_None);
-    PyObject* const status = PyTuple_GET_ITEM(self->args, 0);
+static PyObject* Error_str(PyObject* self) {
+    PyObject* const args = PyException_GetArgs(self);
+    if (!args || PyTuple_Size(args) != 2) {
+        PyObject* const text = PyObject_Str(args ? args : Py_None);
+        Py_XDECREF(args);
+        return text;
+    }
+    PyObject* const status = PyTuple_GetItem(args, 0);
     PyObject* const name = PyLong_Check(status) ? PyObject_GetAttrString(status, "name") : NULL;
     if (!name) PyErr_Clear();
-    PyObject* const text = PyUnicode_FromFormat("%S: %S", name ? name : status, PyTuple_GET_ITEM(self->args, 1));
+    PyObject* const text = PyUnicode_FromFormat("%S: %S", name ? name : status, PyTuple_GetItem(args, 1));
     Py_XDECREF(name);
+    Py_DECREF(args);
     return text;
 }
 
+/** Collects through @c RuntimeError, visiting the heap type every instance holds. */
+static int Error_traverse(PyObject* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    return ((traverseproc)PyType_GetSlot((PyTypeObject*)PyExc_RuntimeError, Py_tp_traverse))(self, visit, arg);
+}
+
+/** Frees through @c RuntimeError, which leaves the reference to the heap type to this one. */
+static void Error_dealloc(PyObject* self) {
+    PyTypeObject* const type = Py_TYPE(self);
+    ((destructor)PyType_GetSlot((PyTypeObject*)PyExc_RuntimeError, Py_tp_dealloc))(self);
+    Py_DECREF(type);
+}
+
 static PyGetSetDef Error_getset[] = {
-    {"status", (getter)Error_get_status, NULL, "The `Status` of the failure.", NULL},
-    {"message", (getter)Error_get_message, NULL, "The detail of the failure.", NULL},
+    {"status", Error_get_status, NULL, "The `Status` of the failure.", NULL},
+    {"message", Error_get_message, NULL, "The detail of the failure.", NULL},
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-PyTypeObject ErrorType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Error",
-    .tp_basicsize = sizeof(PyBaseExceptionObject),
-    // Collection support and its traversal are inherited from `RuntimeError` when readied.
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
-    .tp_doc = doc_Error,
-    .tp_str = (reprfunc)Error_str,
-    .tp_getset = Error_getset,
+static PyType_Slot Error_slots[] = {
+    {Py_tp_doc, (void*)doc_Error},         {Py_tp_str, (void*)Error_str}, {Py_tp_traverse, (void*)Error_traverse},
+    {Py_tp_dealloc, (void*)Error_dealloc}, {Py_tp_getset, Error_getset},  {0, NULL},
 };
+
+PyType_Spec ErrorSpec = {
+    .name = "ucall.Error",
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Error_slots,
+};
+
+PyTypeObject* ErrorType = NULL;
 
 /** The class each failing status raises, indexed by status; success and deferred never raise. */
 static PyObject* status_error_types[ucall_status_would_block_k + 1];
@@ -290,14 +318,14 @@ PyObject* ucall_py_status_error_type(ucall_status_t status) {
     PyObject* const type = (size_t)status < sizeof(status_error_types) / sizeof(status_error_types[0])
                                ? status_error_types[status]
                                : NULL;
-    return type ? type : (PyObject*)&ErrorType;
+    return type ? type : (PyObject*)ErrorType;
 }
 
 int ucall_py_errors_register(PyObject* module) {
     for (size_t row = 0; row != sizeof(status_errors) / sizeof(status_errors[0]); ++row) {
         PyObject* const bases = status_errors[row].builtin
-                                    ? PyTuple_Pack(2, (PyObject*)&ErrorType, *status_errors[row].builtin)
-                                    : Py_NewRef((PyObject*)&ErrorType);
+                                    ? PyTuple_Pack(2, (PyObject*)ErrorType, *status_errors[row].builtin)
+                                    : Py_NewRef((PyObject*)ErrorType);
         if (!bases) return -1;
         PyObject* const type = PyErr_NewExceptionWithDoc(status_errors[row].name, status_errors[row].doc, bases, NULL);
         Py_DECREF(bases);
@@ -316,7 +344,7 @@ ucall_status_t ucall_py_authorize_peer(ucall_noise_key_t const* peer_static_key,
     PyGILState_STATE const state = PyGILState_Ensure();
     PyObject* const authorizer = (PyObject*)context;
     PyObject* const key = PyBytes_FromStringAndSize((char const*)*peer_static_key, sizeof(ucall_noise_key_t));
-    PyObject* const verdict = key ? PyObject_CallOneArg(authorizer, key) : NULL;
+    PyObject* const verdict = key ? PyObject_Vectorcall(authorizer, &key, 1, NULL) : NULL;
     int const admitted = verdict ? PyObject_IsTrue(verdict) : -1;
     if (admitted < 0) ucall_py_report_handler_failure(authorizer);
     Py_XDECREF(verdict);

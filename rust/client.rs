@@ -19,10 +19,9 @@ use core::ptr;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::borrow::Cow;
-use std::sync::Arc;
 use std::thread::{self, ThreadId};
 
-use crate::server::{Server, ServerCore};
+use crate::server::Server;
 use crate::types::{
     Backend, BodyDelivery, CPUClass, HTTPStatus, KeyExchange, Log, NoiseKey, PeerAuthorizer, Result, Security, Status,
     Verb, authorizer_callback, check, fail, log_callback, microseconds, ucall_body_delivery_t, ucall_bytes_view_t,
@@ -278,14 +277,15 @@ impl ClientCall {
     }
 }
 
-/// The library's client handle and the server a bound one keeps alive.
-struct ClientCore {
+/// The library's client handle, whose `Drop` keeps the bound server, the authorizer and the log
+/// borrowed until it frees the handle.
+struct ClientCore<'handlers> {
     raw: ucall_client_t,
-    // A bound client's server must outlive the handle, which `Drop` frees before its fields.
-    server: Option<Arc<ServerCore>>,
+    bound: bool,
+    handlers: PhantomData<&'handlers ()>,
 }
 
-impl Drop for ClientCore {
+impl Drop for ClientCore<'_> {
     fn drop(&mut self) {
         unsafe { ucall_client_free(self.raw) }
     }
@@ -308,15 +308,17 @@ struct Call {
 /// ```
 /// use std::time::Duration;
 /// use ucall::*;
-/// # let echo = |request: Request| {
-/// #     let body = request.body().to_vec();
-/// #     let _ = request.reply(HTTPStatus::OK, &[], &body);
+/// # use forkunion as fu;
+/// # let echo = |server: &Server<'_>, request: Request| {
+/// #     let body = server.request_body(&request).unwrap_or_default().to_vec();
+/// #     let _ = server.reply_content(request, HTTPStatus::OK, &[], &body);
 /// # };
 /// # let mut server = Server::new(&[Interface::new("127.0.0.1:0")])?;
 /// # server.post("/echo", &echo)?;
 /// # let address = server.address(0).unwrap().to_owned();
-/// # std::thread::scope(|scope| {
-/// # scope.spawn(|| server.take_calls(0));
+/// # let topology = fu::Topology::new()?;
+/// # let mut pool = fu::ThreadPool::spawn_with_exclusivity(&topology, 1, fu::CallerExclusivity::Exclusive)?;
+/// # pool.for_threads(|_, _| { let _ = server.take_calls(0); }, |polling| {
 /// # let calls = || -> Result<()> {
 ///
 /// let mut client = Client::new(ClientOptions { connections: 2, pipelined_calls: 4, ..Default::default() })?;
@@ -340,23 +342,23 @@ struct Call {
 /// # };
 /// # let result = calls();
 /// # server.stop();
+/// # polling.join();
 /// # result
 /// # })?;
-/// # Ok::<(), ucall::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct Client<'handlers> {
     // Dropped before `calls`: the library never reads call inputs once nobody polls it.
-    core: ClientCore,
+    core: ClientCore<'handlers>,
     calls: Vec<Call>,
     free: Vec<usize>,
     retrieved: Vec<ucall_completed_call_t>,
-    handlers: PhantomData<&'handlers ()>,
 }
 
 impl<'handlers> Client<'handlers> {
     /// Starts a client; it holds no connection until the first call is polled.
     pub fn new(options: ClientOptions<'handlers>) -> Result<Client<'handlers>> {
-        let mut core = ClientCore { raw: ptr::null_mut(), server: options.server.map(Server::core) };
+        let mut core = ClientCore { raw: ptr::null_mut(), bound: options.server.is_some(), handlers: PhantomData };
         let (peer_authorizer, peer_authorizer_context) = authorizer_callback(options.peer_authorizer);
         let config = ucall_client_options_t {
             max_concurrent_connections: options.connections,
@@ -371,7 +373,7 @@ impl<'handlers> Client<'handlers> {
             backend: options.backend.to_raw(),
             cpu_class_ceiling: CPUClass::to_raw(options.cpu_class_ceiling),
             max_response_bytes: options.max_response_bytes,
-            server: core.server.as_ref().map_or(ptr::null_mut(), |server| server.raw),
+            server: options.server.map_or(ptr::null_mut(), Server::raw),
             event_loop: options.event_loop,
         };
         let mut resolved = config;
@@ -396,7 +398,6 @@ impl<'handlers> Client<'handlers> {
             calls: (0..capacity).map(|_| Call::default()).collect(),
             free: (0..capacity).rev().collect(),
             retrieved: vec![empty; capacity],
-            handlers: PhantomData,
         })
     }
 
@@ -474,7 +475,7 @@ impl<'handlers> Client<'handlers> {
                 raw: raw.response,
                 client: self.core.raw,
                 owner: thread::current().id(),
-                bound: self.core.server.is_some(),
+                bound: self.core.bound,
             }),
             Ok(()) => Err(fail(Status::Internal, "a successful call completed without a response")),
             Err(error) => {
@@ -580,14 +581,16 @@ impl Default for Completed {
 ///
 /// ```
 /// use ucall::*;
-/// # let missing = |request: Request| {
-/// #     let _ = request.reply(HTTPStatus::NOT_FOUND, &["x-reason: gone".into()], b"no such page");
+/// # use forkunion as fu;
+/// # let missing = |server: &Server<'_>, request: Request| {
+/// #     let _ = server.reply_content(request, HTTPStatus::NOT_FOUND, &["x-reason: gone".into()], b"no such page");
 /// # };
 /// # let mut server = Server::new(&[Interface::new("127.0.0.1:0")])?;
 /// # server.get("/missing", &missing)?;
 /// # let address = server.address(0).unwrap().to_owned();
-/// # std::thread::scope(|scope| {
-/// # scope.spawn(|| server.take_calls(0));
+/// # let topology = fu::Topology::new()?;
+/// # let mut pool = fu::ThreadPool::spawn_with_exclusivity(&topology, 1, fu::CallerExclusivity::Exclusive)?;
+/// # pool.for_threads(|_, _| { let _ = server.take_calls(0); }, |polling| {
 /// # let calls = || -> Result<()> {
 ///
 /// let mut client = Client::new(ClientOptions { connections: 1, ..Default::default() })?;
@@ -603,9 +606,10 @@ impl Default for Completed {
 /// # };
 /// # let result = calls();
 /// # server.stop();
+/// # polling.join();
 /// # result
 /// # })?;
-/// # Ok::<(), ucall::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct Response {
     raw: ucall_received_http_response_t,
@@ -719,21 +723,25 @@ impl Response {
     /// Every poll pulls once and, while nothing was decoded, advances a client with its own queue
     /// and yields to the executor.
     pub fn next_body_chunk(&mut self) -> ResponseBodyChunk<'_> {
-        ResponseBodyChunk { response: self }
+        ResponseBodyChunk { response: Some(self) }
     }
 }
 
 /// A pull of a response's next body bytes being awaited, from [`Response::next_body_chunk`].
 #[must_use = "a body pull does nothing unless polled"]
 pub struct ResponseBodyChunk<'r> {
-    response: &'r mut Response,
+    // Let go once a pull finished, as another pull would free the bytes that one handed out.
+    response: Option<&'r mut Response>,
 }
 
 impl<'r> Future for ResponseBodyChunk<'r> {
     type Output = Result<&'r [u8]>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let response = &*self.get_mut().response;
+        let pull = self.get_mut();
+        let Some(response) = pull.response.as_deref() else {
+            return Poll::Ready(Err(fail(Status::InvalidArgument, "the pull already finished")));
+        };
         if thread::current().id() != response.owner {
             return Poll::Ready(Err(fail(Status::InvalidArgument, "a streamed response pulls on its client's thread")));
         }
@@ -749,7 +757,10 @@ impl<'r> Future for ResponseBodyChunk<'r> {
         match check(outcome) {
             Err(error) if error.status == Status::WouldBlock => {}
             // The bytes live in the response this future refers to for `'r`, until its next pull.
-            pulled => return Poll::Ready(pulled.map(|()| unsafe { viewed(data) })),
+            pulled => {
+                pull.response = None;
+                return Poll::Ready(pulled.map(|()| unsafe { viewed(data) }));
+            }
         }
         if !response.bound {
             let (mut count, mut advanced) = (0, ucall_outcome_t::default());
@@ -788,11 +799,11 @@ mod tests {
     #[test]
     fn streamed_bodies_download_past_the_response_cap() {
         let body = pattern(4 << 20);
-        let large = |request: Request| {
-            let _ = request.reply(HTTPStatus::OK, &[], &body);
+        let large = |server: &Server<'_>, request: Request| {
+            let _ = server.reply_content(request, HTTPStatus::OK, &[], &body);
         };
-        let empty = |request: Request| {
-            let _ = request.reply(HTTPStatus::NO_CONTENT, &[], &[]);
+        let empty = |server: &Server<'_>, request: Request| {
+            let _ = server.reply_content(request, HTTPStatus::NO_CONTENT, &[], &[]);
         };
         let mut server = Server::new(&[loopback(1)]).unwrap();
         server.get("/large", &large).unwrap();
@@ -844,10 +855,10 @@ mod tests {
         });
     }
 
-    fn echo(request: Request) {
+    fn echo(server: &Server<'_>, request: Request) {
         // The reply consumes the request, so the bytes it sends cannot borrow from it.
-        let body = request.body().to_vec();
-        let _ = request.reply(HTTPStatus::OK, &[], &body);
+        let body = server.request_body(&request).unwrap().to_vec();
+        let _ = server.reply_content(request, HTTPStatus::OK, &[], &body);
     }
 
     fn echo_server() -> Server<'static> {

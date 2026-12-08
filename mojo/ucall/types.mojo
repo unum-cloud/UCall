@@ -28,6 +28,7 @@ Date: November 8, 2026
 
 from std.ffi import c_char, c_int, c_size_t
 from std.memory import stack_allocation
+from std.utils import StaticTuple
 
 from ucall.library import Library
 
@@ -402,7 +403,7 @@ struct BodyDelivery(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     comptime BUFFERED = Self(0)
     """Once the whole body is buffered."""
     comptime STREAMED = Self(1)
-    """At headers time, the body pulled through `DetachedRequest.body_chunk` or `Response.body_chunk`."""
+    """At headers time, the body pulled through `Server.request_body_chunk` or `Response.body_chunk`."""
 
 
 @fieldwise_init
@@ -525,7 +526,7 @@ struct AddressFamily(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
 struct PeerAddress(Defaultable, ImplicitlyCopyable):
     """A peer's socket address as its connection was accepted, `ucall_peer_address_t` in C."""
 
-    var bytes: SIMD[DType.uint8, 16]
+    var bytes: StaticTuple[Byte, 16]
     """The address in network order: IPv4 in the first 4 bytes, IPv6 in all 16."""
     var scope: UInt32
     """The IPv6 scope, 0 otherwise."""
@@ -538,7 +539,7 @@ struct PeerAddress(Defaultable, ImplicitlyCopyable):
 
     def __init__(out self):
         """No address, as a failed read leaves it."""
-        self = Self(SIMD[DType.uint8, 16](0), 0, 0, AddressFamily.UNKNOWN, 0)
+        self = Self(StaticTuple[Byte, 16](fill=0), 0, 0, AddressFamily.UNKNOWN, 0)
 
 
 # endregion Enumerations
@@ -630,9 +631,13 @@ struct Log(Defaultable, ImplicitlyCopyable, TrivialRegisterPassable):
 
 def _authorize_trampoline[
     handler: def(NoiseKey) thin -> Bool
-](peer_static_key: Pointer[NoiseKey, ImmUntrackedOrigin], context: Address) abi("C") -> c_int:
+](peer_static_key: Pointer[Byte, ImmUntrackedOrigin], context: Address) abi("C") -> c_int:
     """The `ucall_peer_authorizer_t` of one authorizer, instantiated per handler."""
-    if handler(peer_static_key[]):
+    # The C key is a byte array, so it is copied bytewise rather than loaded as an aligned vector.
+    var key = NoiseKey(0)
+    for index in range(32):
+        key[index] = peer_static_key[unsafe_offset=index]
+    if handler(key):
         return c_int(Status.SUCCESS.code)
     return c_int(Status.PEER_REJECTED.code)
 
@@ -721,7 +726,7 @@ struct NoiseKeyDeriveArguments(ImplicitlyCopyable):
 
 # endregion Noise Keys
 
-# region Deferred Replies
+# region Crossing
 
 
 def _cross[Arguments: ImplicitlyCopyable & Deinitable, //](arguments: Arguments, entry: Entry[Arguments]):
@@ -731,55 +736,4 @@ def _cross[Arguments: ImplicitlyCopyable & Deinitable, //](arguments: Arguments,
     entry(slot.unsafe_origin_cast[MutAnyOrigin]())
 
 
-struct Deferred:
-    """A reply that may still send a file or path part, holding inline the outcome the event loop
-    makes final.
-
-    It never moves, as the event loop writes its outcome in place: a reply verb constructs it in the
-    caller's place. `status` reads `DEFERRED` until the reply is final without blocking, and `wait`
-    blocks until then and raises its failure. Dropping one that is not final waits for it, so it
-    belongs off the polling thread, which is the one finishing it. The descriptors its parts name
-    stay open until it is final.
-    """
-
-    var library: Library
-    """The loaded library, held so the wait can still reach `ucall_outcome_wait`."""
-    var outcome: Outcome
-    """The outcome the event loop writes."""
-    var symbol: StaticString
-    """The entry point the reply went through, passed into its failure."""
-
-    def __init__(out self, library: Library, symbol: StaticString):
-        """An outcome for a verb that may finish after it returns, final until a reply verb takes it."""
-        self.library = library
-        self.outcome = Outcome()
-        self.symbol = symbol
-
-    def __deinit__(deinit self):
-        """Waits until the reply is final. Calls `ucall_outcome_wait`."""
-        _ = self.library.symbols().outcome_wait(self._outcome())
-
-    def _outcome(self) -> Pointer[Outcome, MutAnyOrigin]:
-        """The outcome, through the origin the event loop's writes need."""
-        return Pointer[Outcome, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.outcome)))
-
-    def status(self) -> Status:
-        """`DEFERRED` until the reply is final, then its final status; never blocks. Calls `ucall_outcome_status`.
-
-        Returns:
-            The status the outcome holds.
-        """
-        return Status.of(self.library.symbols().outcome_status(self._outcome()))
-
-    def wait(self) raises Error:
-        """Blocks until the reply is final, and raises its failure. Calls `ucall_outcome_wait`.
-
-        Raises:
-            `Error` carrying the reply's failure.
-        """
-        var outcome = self._outcome()
-        _ = self.library.symbols().outcome_wait(outcome)
-        self.library._check(outcome[], self.symbol)
-
-
-# endregion Deferred Replies
+# endregion Crossing

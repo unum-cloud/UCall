@@ -115,6 +115,22 @@ struct formatting {
         return send_policy >= ucall_send_policy_automatic_k && send_policy <= ucall_send_policy_copying_k;
     }
 
+    /** Whether @p backend names one, as opening a queue answers an unknown one as unsupported. */
+    static bool backend_valid(ucall_io_backend_t backend) noexcept {
+        return backend >= ucall_io_backend_automatic_k && backend <= ucall_io_backend_windows_rio_k;
+    }
+
+    /** Whether @p body_delivery names one, as routing reads any other as buffered. */
+    static bool body_delivery_valid(ucall_body_delivery_t body_delivery) noexcept {
+        return body_delivery == ucall_body_delivery_buffered_k || body_delivery == ucall_body_delivery_streamed_k;
+    }
+
+    /** Whether @p log names a format and a level, as formatting reads any other silently. */
+    static bool log_valid(ucall_log_t const& log) noexcept {
+        return log.format >= ucall_log_format_human_k && log.format <= ucall_log_format_json_k &&
+               log.level >= ucall_log_level_debug_k && log.level <= ucall_log_level_fatal_k;
+    }
+
     /** Whether @p network_interface copies its sends to @p peer, as its send policy picks. */
     static bool sends_copying_to(network_interface_t const& network_interface, ucall_peer_address_t const& peer,
                                  span<ucall_peer_address_t const> host_addresses) noexcept {

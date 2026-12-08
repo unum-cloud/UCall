@@ -12,6 +12,7 @@ typedef struct Completed Completed;
 
 typedef struct Client {
     PyObject ob_base;
+
     ucall_client_t handle;
 
     /** Every default filled in. */
@@ -142,6 +143,7 @@ static void completed_release_inputs(Client* client, Completed* call) {
 }
 
 static void Completed_dealloc(Completed* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     if (self->body.obj) PyBuffer_Release(&self->body);
     ucall_py_header_lines_release(&self->headers);
     Py_CLEAR(self->url);
@@ -149,7 +151,8 @@ static void Completed_dealloc(Completed* self) {
     Py_CLEAR(self->response);
     memset(self->noise_private_key, 0, sizeof(self->noise_private_key));
     memset(self->noise_pre_shared_key, 0, sizeof(self->noise_pre_shared_key));
-    PyObject_Free(self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static PyObject* Completed_get_status(Completed* self, void* closure) {
@@ -183,23 +186,32 @@ static char const doc_Completed[] =                                             
     "failure otherwise, such as `Status.TIMEOUT`, with `response` None.\n"                        //
     "\n"                                                                                          //
     "Example:\n"                                                                                  //
-    "  >>> client.submit(\"GET\", \"http://127.0.0.1:8545/health\", context=\"health\")\n"        //
+    "  >>> client.submit(ucall.Verb.GET, \"http://127.0.0.1:8545/health\", context=\"health\")\n" //
     "  >>> for completed in client.take_completed(timeout_microseconds=1_000_000):\n"             //
     "  ...     print(completed.context, completed.status.name)\n"                                 //
     "  health SUCCESS";
 
-PyTypeObject CompletedType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Completed",
-    .tp_basicsize = sizeof(Completed),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_Completed,
-    .tp_dealloc = (destructor)Completed_dealloc,
-    .tp_getset = Completed_getset,
+static PyType_Slot Completed_slots[] = {
+    {Py_tp_doc, (void*)doc_Completed},
+    {Py_tp_dealloc, (void*)Completed_dealloc},
+    {Py_tp_getset, Completed_getset},
+    {0, NULL},
 };
 
+PyType_Spec CompletedSpec = {
+    .name = "ucall.Completed",
+    .basicsize = sizeof(Completed),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = Completed_slots,
+};
+
+PyTypeObject* CompletedType = NULL;
+
 static void Response_dealloc(Response* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     ucall_client_response_free(self->handle);
-    PyObject_Free(self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static int Response_getbuffer(Response* self, Py_buffer* view, int flags) {
@@ -215,8 +227,6 @@ static int Response_getbuffer(Response* self, Py_buffer* view, int flags) {
     return PyBuffer_FillInfo(view, (PyObject*)self, (void*)(body.data ? body.data : empty_k), (Py_ssize_t)body.length,
                              1, flags);
 }
-
-static PyBufferProcs Response_buffer = {(getbufferproc)Response_getbuffer, NULL};
 
 static PyObject* Response_get_status_code(Response* self, void* closure) {
     (void)closure;
@@ -284,7 +294,7 @@ static PyObject* Response_fields(Response* self, [[maybe_unused]] PyObject* unus
             Py_DECREF(fields);
             return NULL;
         }
-        PyList_SET_ITEM(fields, (Py_ssize_t)index, field);
+        PyList_SetItem(fields, (Py_ssize_t)index, field);
     }
     return fields;
 }
@@ -318,9 +328,9 @@ static char const doc_Response_body_chunks[] =                                  
     "  ...     file.write(chunk)";
 
 static PyObject* Response_body_chunks(Response* self, [[maybe_unused]] PyObject* unused) {
-    ResponseBodyChunks* const chunks = PyObject_New(ResponseBodyChunks, &ResponseBodyChunksType);
+    ResponseBodyChunks* const chunks = PyObject_New(ResponseBodyChunks, ResponseBodyChunksType);
     if (!chunks) return NULL;
-    chunks->response = (Response*)Py_NewRef(self);
+    chunks->response = (Response*)Py_NewRef((PyObject*)self);
     chunks->chunk = NULL;
     chunks->outcome = (ucall_outcome_t) {0};
     chunks->data = (ucall_bytes_view_t) {0};
@@ -352,16 +362,23 @@ static char const doc_Response[] =                                              
     "  >>> response.status_code, bytes(response.body), json.loads(bytes(response))\n"          //
     "  (200, b'3', 3)";
 
-PyTypeObject ResponseType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Response",
-    .tp_basicsize = sizeof(Response),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_Response,
-    .tp_dealloc = (destructor)Response_dealloc,
-    .tp_as_buffer = &Response_buffer,
-    .tp_methods = Response_methods,
-    .tp_getset = Response_getset,
+static PyType_Slot Response_slots[] = {
+    {Py_tp_doc, (void*)doc_Response},
+    {Py_tp_dealloc, (void*)Response_dealloc},
+    {Py_bf_getbuffer, (void*)Response_getbuffer},
+    {Py_tp_methods, Response_methods},
+    {Py_tp_getset, Response_getset},
+    {0, NULL},
 };
+
+PyType_Spec ResponseSpec = {
+    .name = "ucall.Response",
+    .basicsize = sizeof(Response),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = Response_slots,
+};
+
+PyTypeObject* ResponseType = NULL;
 
 #pragma endregion Completions
 
@@ -380,21 +397,28 @@ static void ResponseBytes_releasebuffer(ResponseBytes* self, [[maybe_unused]] Py
 }
 
 static void ResponseBytes_dealloc(ResponseBytes* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     Py_CLEAR(self->response);
-    PyObject_Free(self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
-static PyBufferProcs ResponseBytes_buffer = {(getbufferproc)ResponseBytes_getbuffer,
-                                             (releasebufferproc)ResponseBytes_releasebuffer};
-
-PyTypeObject ResponseBytesType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.ResponseBytes",
-    .tp_basicsize = sizeof(ResponseBytes),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = "Bytes a response pulled, behind a memoryview that refuses the next pull while alive.",
-    .tp_dealloc = (destructor)ResponseBytes_dealloc,
-    .tp_as_buffer = &ResponseBytes_buffer,
+static PyType_Slot ResponseBytes_slots[] = {
+    {Py_tp_doc, (void*)"Bytes a response pulled, behind a memoryview that refuses the next pull while alive."},
+    {Py_tp_dealloc, (void*)ResponseBytes_dealloc},
+    {Py_bf_getbuffer, (void*)ResponseBytes_getbuffer},
+    {Py_bf_releasebuffer, (void*)ResponseBytes_releasebuffer},
+    {0, NULL},
 };
+
+PyType_Spec ResponseBytesSpec = {
+    .name = "ucall.ResponseBytes",
+    .basicsize = sizeof(ResponseBytes),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = ResponseBytes_slots,
+};
+
+PyTypeObject* ResponseBytesType = NULL;
 
 /** Releases the chunk the last pull yielded, so a view of it the caller kept reads nothing. */
 static int response_chunks_release(ResponseBodyChunks* self) {
@@ -433,28 +457,28 @@ static int response_chunks_pull(ResponseBodyChunks* self) {
 /** The chunk a pull decoded, or NULL with an exception set or, at the body's end, without. */
 static PyObject* response_chunks_yield(ResponseBodyChunks* self) {
     if (ucall_py_raise_outcome(&self->outcome) != 0 || !self->data.length) return NULL;
-    ResponseBytes* const exporter = PyObject_New(ResponseBytes, &ResponseBytesType);
+    ResponseBytes* const exporter = PyObject_New(ResponseBytes, ResponseBytesType);
     if (!exporter) return NULL;
-    exporter->response = (Response*)Py_NewRef(self->response);
+    exporter->response = (Response*)Py_NewRef((PyObject*)self->response);
     exporter->bytes = self->data;
     self->chunk = PyMemoryView_FromObject((PyObject*)exporter);
     Py_DECREF(exporter);
     return Py_XNewRef(self->chunk);
 }
 
-/** Advances a client with its own queue and pulls again, answering whether still nothing was
- *  decoded. */
+/** Pulls again, advancing a client with its own queue first while nothing was decoded, and answers
+ *  whether still nothing was; only a body still arriving proves that its client was not freed. */
 static PyObject* response_chunks_pending(ResponseBodyChunks* self, [[maybe_unused]] PyObject* unused) {
-    if (!self->response->bound) {
+    if (response_chunks_pull(self) != 0) return NULL;
+    if (self->outcome.status == ucall_status_would_block_k && !self->response->bound) {
         size_t count = 0;
         ucall_outcome_t outcome = {0};
         ucall_client_take_completed_t take = {self->response->client, &outcome, NULL, 0, &count, 0};
         Py_BEGIN_ALLOW_THREADS;
         ucall_client_take_completed(&take);
         Py_END_ALLOW_THREADS;
-        if (ucall_py_raise_outcome(&outcome) != 0) return NULL;
+        if (ucall_py_raise_outcome(&outcome) != 0 || response_chunks_pull(self) != 0) return NULL;
     }
-    if (response_chunks_pull(self) != 0) return NULL;
     return PyBool_FromLong(self->outcome.status == ucall_status_would_block_k);
 }
 
@@ -519,18 +543,15 @@ static PyObject* ResponseBodyChunks_anext(ResponseBodyChunks* self) {
     return future;
 }
 
-static PyAsyncMethods ResponseBodyChunks_async = {
-    .am_aiter = PyObject_SelfIter,
-    .am_anext = (unaryfunc)ResponseBodyChunks_anext,
-};
-
 static void ResponseBodyChunks_dealloc(ResponseBodyChunks* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     // Releasing may run while an exception unwinds past the iterator, which must survive it.
     PyObject* const pending = PyErr_GetRaisedException();
     if (response_chunks_release(self) != 0) PyErr_Clear();
     PyErr_SetRaisedException(pending);
     Py_CLEAR(self->response);
-    PyObject_Free(self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static char const doc_ResponseBodyChunks[] =                                                        //
@@ -544,16 +565,24 @@ static char const doc_ResponseBodyChunks[] =                                    
     "  >>> async for chunk in response.body_chunks():  # or: for chunk in response.body_chunks()\n" //
     "  ...     digest.update(chunk)";
 
-PyTypeObject ResponseBodyChunksType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.ResponseBodyChunks",
-    .tp_basicsize = sizeof(ResponseBodyChunks),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_ResponseBodyChunks,
-    .tp_dealloc = (destructor)ResponseBodyChunks_dealloc,
-    .tp_as_async = &ResponseBodyChunks_async,
-    .tp_iter = PyObject_SelfIter,
-    .tp_iternext = (iternextfunc)ResponseBodyChunks_next,
+static PyType_Slot ResponseBodyChunks_slots[] = {
+    {Py_tp_doc, (void*)doc_ResponseBodyChunks},
+    {Py_tp_dealloc, (void*)ResponseBodyChunks_dealloc},
+    {Py_am_aiter, (void*)PyObject_SelfIter},
+    {Py_am_anext, (void*)ResponseBodyChunks_anext},
+    {Py_tp_iter, (void*)PyObject_SelfIter},
+    {Py_tp_iternext, (void*)ResponseBodyChunks_next},
+    {0, NULL},
 };
+
+PyType_Spec ResponseBodyChunksSpec = {
+    .name = "ucall.ResponseBodyChunks",
+    .basicsize = sizeof(ResponseBodyChunks),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = ResponseBodyChunks_slots,
+};
+
+PyTypeObject* ResponseBodyChunksType = NULL;
 
 #pragma endregion Response Body Chunks
 
@@ -563,10 +592,13 @@ static char const doc_Client[] =                                                
     "Client(*, max_concurrent_connections, max_pipelined_calls=0, max_concurrent_calls=0,\n"            //
     "    connect_timeout_microseconds=0, call_timeout_microseconds=0,\n"                                //
     "    noise_private_key=None, peer_authorizer=None, backend=Backend.AUTOMATIC,\n"                    //
-    "    cpu_class_ceiling=CPUClass.UNKNOWN, log=None, log_level=LogLevel.DEBUG,\n"                     //
+    "    cpu_class_ceiling=None, log=None, log_level=LogLevel.DEBUG,\n"                                 //
     "    log_format=LogFormat.HUMAN, max_response_bytes=0, server=None, event_loop=0)\n"                //
     "\n"                                                                                                //
     "An HTTP client that belongs to the thread creating it, which alone may submit and poll.\n"         //
+    "\n"                                                                                                //
+    "A subclass that defines `__del__` calls `super().__del__()`, which closes the client before\n"     //
+    "a collected cycle clears the log and authorizer it calls into.\n"                                  //
     "\n"                                                                                                //
     "Args:\n"                                                                                           //
     "  max_concurrent_connections (int): Connections open at once, across every server it calls.\n"     //
@@ -582,7 +614,7 @@ static char const doc_Client[] =                                                
     "    static key, required to call under `Security.NOISE_XX`.\n"                                     //
     "  backend (Backend, optional): The I/O implementation. Defaults to `Backend.AUTOMATIC`.\n"         //
     "  cpu_class_ceiling (CPUClass, optional): The newest CPU kernels to use; the newest compiled\n"    //
-    "    class fitting both it and this machine runs. Defaults to `CPUClass.UNKNOWN`, no ceiling.\n"    //
+    "    class fitting both it and this machine runs. None sets no ceiling.\n"                          //
     "  log (Callable[[LogLevel, str], object], optional): Receives every line the client writes,\n"     //
     "    such as a dial that failed every address; None writes nothing.\n"                              //
     "  log_level (LogLevel, optional): The least severe line `log` receives. Defaults to DEBUG.\n"      //
@@ -642,8 +674,8 @@ static PyObject* Client_new(PyTypeObject* type, PyObject* positional, PyObject* 
         ucall_py_size_from_object(max_response_bytes, "max_response_bytes", &config.max_response_bytes) != 0 ||
         ucall_py_size_from_object(event_loop, "event_loop", &config.event_loop) != 0 ||
         ucall_py_enum_from_object(backend, "backend", &ucall_py_backend_enum, &backend_value) != 0 ||
-        ucall_py_enum_from_object(cpu_class_ceiling, "cpu_class_ceiling", &ucall_py_cpu_class_enum, &cpu_class_value) !=
-            0)
+        ucall_py_class_from_object(cpu_class_ceiling, "cpu_class_ceiling", &ucall_py_cpu_class_enum,
+                                   &cpu_class_value) != 0)
         return NULL;
     config.backend = (ucall_io_backend_t)backend_value;
     config.cpu_class_ceiling = (ucall_cpu_class_t)cpu_class_value;
@@ -653,15 +685,22 @@ static PyObject* Client_new(PyTypeObject* type, PyObject* positional, PyObject* 
     ucall_noise_key_t key = {0};
     if (noise_private_key && ucall_py_key_from_object(noise_private_key, "noise_private_key", key) != 0) return NULL;
     if (server == Py_None) server = NULL;
-    if (server && !PyObject_TypeCheck(server, &ServerType))
-        return PyErr_Format(PyExc_TypeError, "'server' must be a ucall.Server, got %s", Py_TYPE(server)->tp_name);
+    if (server && !PyObject_TypeCheck(server, ServerType)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(server));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'server' must be a ucall.Server, got %U", type_name);
+        Py_XDECREF(type_name);
+        return NULL;
+    }
     if (server) config.server = ucall_py_server_handle(server);
     if (peer_authorizer == Py_None) peer_authorizer = NULL;
-    if (peer_authorizer && !PyCallable_Check(peer_authorizer))
-        return PyErr_Format(PyExc_TypeError, "'peer_authorizer' must be callable, got %s",
-                            Py_TYPE(peer_authorizer)->tp_name);
+    if (peer_authorizer && !PyCallable_Check(peer_authorizer)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(peer_authorizer));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'peer_authorizer' must be callable, got %U", type_name);
+        Py_XDECREF(type_name);
+        return NULL;
+    }
 
-    Client* const self = (Client*)type->tp_alloc(type, 0);
+    Client* const self = (Client*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!self) return NULL;
     self->owner = PyThread_get_thread_ident();
     self->noise_private_key = Py_XNewRef(noise_private_key);
@@ -673,7 +712,7 @@ static PyObject* Client_new(PyTypeObject* type, PyObject* positional, PyObject* 
         Py_DECREF(self);
         return NULL;
     }
-    if (noise_private_key) config.noise_private_key = (ucall_noise_key_t const*)PyBytes_AS_STRING(noise_private_key);
+    if (noise_private_key) config.noise_private_key = (ucall_noise_key_t const*)PyBytes_AsString(noise_private_key);
     if (peer_authorizer) {
         config.peer_authorizer = ucall_py_authorize_peer;
         config.peer_authorizer_context = peer_authorizer;
@@ -689,27 +728,41 @@ static PyObject* Client_new(PyTypeObject* type, PyObject* positional, PyObject* 
 }
 
 static int Client_traverse(Client* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE((PyObject*)self));
     Py_VISIT(self->peer_authorizer);
     Py_VISIT(self->log);
     Py_VISIT(self->buffered);
+    Py_VISIT(self->server);
     for (Completed* call = self->in_flight; call; call = call->next) Py_VISIT(call->context);
     return 0;
 }
 
+/** Closes a client a collected cycle holds before any of that cycle is cleared, as the C handle
+ *  calls into its log and authorizer until the close returns. */
+static void Client_finalize(Client* self) {
+    PyObject* const pending = PyErr_GetRaisedException();
+    Py_BEGIN_ALLOW_THREADS;
+    ucall_client_close(self->handle);
+    Py_END_ALLOW_THREADS;
+    PyErr_SetRaisedException(pending);
+}
+
+/** Leaves the server, which must outlive the C client until the dealloc frees it. */
 static int Client_clear(Client* self) {
     Py_CLEAR(self->peer_authorizer);
     Py_CLEAR(self->log);
     Py_CLEAR(self->buffered);
+    for (Completed* call = self->in_flight; call; call = call->next) Py_CLEAR(call->context);
     return 0;
 }
 
 static void Client_dealloc(Client* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     PyObject_GC_UnTrack(self);
     // The C client cancels every accepted call, so their inputs stay allocated until it returns.
     Py_BEGIN_ALLOW_THREADS;
     ucall_client_free(self->handle);
     Py_END_ALLOW_THREADS;
-    self->handle = NULL;
     while (self->in_flight) {
         Completed* const call = self->in_flight;
         completed_release_inputs(self, call);
@@ -718,7 +771,8 @@ static void Client_dealloc(Client* self) {
     Client_clear(self);
     Py_CLEAR(self->noise_private_key);
     Py_CLEAR(self->server);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static int client_owned(Client* self) {
@@ -761,7 +815,7 @@ static Completed* client_submit(Client* self, ucall_verb_t verb, PyObject* url, 
         ucall_py_size_from_object(options->retries, "max_retries", &submission.options.max_retries) != 0 ||
         ucall_py_size_from_object(options->redirects, "max_redirects", &submission.options.max_redirects) != 0)
         return NULL;
-    Completed* const call = PyObject_New(Completed, &CompletedType);
+    Completed* const call = PyObject_New(Completed, CompletedType);
     if (!call) return NULL;
     memset((char*)call + sizeof(PyObject), 0, sizeof(Completed) - sizeof(PyObject));
     call->status = ucall_status_deferred_k;
@@ -828,7 +882,7 @@ static PyObject* client_take(Client* self, size_t timeout_microseconds, size_t c
         completed_release_inputs(self, call);
         call->status = records[index].outcome.status;
         call->message = records[index].outcome.message;
-        Response* const response = records[index].response ? PyObject_New(Response, &ResponseType) : NULL;
+        Response* const response = records[index].response ? PyObject_New(Response, ResponseType) : NULL;
         if (response) {
             response->handle = records[index].response;
             response->client = self->handle;
@@ -839,7 +893,7 @@ static PyObject* client_take(Client* self, size_t timeout_microseconds, size_t c
         }
         else ucall_client_response_free(records[index].response);
         if (list && records[index].response && !response) Py_CLEAR(list);
-        if (list) PyList_SET_ITEM(list, (Py_ssize_t)index, (PyObject*)call);
+        if (list) PyList_SetItem(list, (Py_ssize_t)index, (PyObject*)call);
         else Py_DECREF(call);
     }
     PyMem_Free(records);
@@ -862,7 +916,7 @@ static char const doc_Client_submit[] =                                         
     "`take_completed` later returns exactly one `Completed` carrying `context`.\n"                        //
     "\n"                                                                                                  //
     "Args:\n"                                                                                             //
-    "  verb (Verb): The method, such as `Verb.POST` or \"post\".\n"                                       //
+    "  verb (Verb): The method, such as `Verb.POST`.\n"                                                   //
     "  url (str | bytes): The full URL, \"http://\" or \"http+noise://\" and the server.\n"               //
     "  body (Buffer, optional): Any bytes-like object the call keeps alive until it completes.\n"         //
     "  headers (Sequence[str | bytes], optional): \"name: value\" lines; the client adds Host,\n"         //
@@ -891,7 +945,7 @@ static char const doc_Client_submit[] =                                         
     "\n"                                                                                                  //
     "Example:\n"                                                                                          //
     "  >>> for index in range(4):\n"                                                                      //
-    "  ...     client.submit(\"POST\", \"http://127.0.0.1:8545/echo\", b\"payload\", context=index)";
+    "  ...     client.submit(ucall.Verb.POST, \"http://127.0.0.1:8545/echo\", b\"payload\", context=index)";
 
 static PyObject* Client_submit(Client* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     PyObject *verb = NULL, *url = NULL, *body = NULL, *headers = NULL, *context = NULL;
@@ -954,7 +1008,7 @@ static PyObject* Client_take_completed(Client* self, PyObject* const* values, Py
     if (ucall_py_size_from_object(timeout, "timeout_microseconds", &microseconds) != 0 ||
         ucall_py_size_from_object(capacity_object, "capacity", &capacity) != 0)
         return NULL;
-    Py_ssize_t const buffered = PyList_GET_SIZE(self->buffered);
+    Py_ssize_t const buffered = PyList_Size(self->buffered);
     if (!buffered) return client_take(self, microseconds, capacity);
     Py_ssize_t const handed = capacity < (size_t)buffered ? (Py_ssize_t)capacity : buffered;
     PyObject* const taken = PyList_GetSlice(self->buffered, 0, handed);
@@ -972,6 +1026,10 @@ static PyObject* Client_take_completed(Client* self, PyObject* const* values, Py
 static PyObject* client_request(Client* self, ucall_verb_t verb, PyObject* url, PyObject* body, PyObject* json,
                                 PyObject* headers, call_options_t const* options) {
     if (client_owned(self) != 0) return NULL;
+    if (self->server)
+        return ucall_py_raise_status(ucall_status_would_block_k,
+                                     "a client bound to a server advances only as its loop polls; " //
+                                     "use submit and take_completed");
     PyObject *encoded = NULL, *lines = NULL;
     if (json && json != Py_None) {
         encoded = ucall_py_json_from_object(json);
@@ -992,14 +1050,14 @@ static PyObject* client_request(Client* self, ucall_verb_t verb, PyObject* url, 
     Py_XDECREF(lines);
     Py_XDECREF(encoded);
     if (!own) return NULL;
-    Py_INCREF(own);
+    Py_INCREF((PyObject*)own);
     int failed = 0;
     while (!failed && own->status == ucall_status_deferred_k) {
         PyObject* const taken = client_take(self, ucall_py_interrupt_period_microseconds_k, 64);
-        Py_ssize_t const taken_count = taken ? PyList_GET_SIZE(taken) : 0;
+        Py_ssize_t const taken_count = taken ? PyList_Size(taken) : 0;
         failed = !taken;
         for (Py_ssize_t index = 0; !failed && index != taken_count; ++index) {
-            PyObject* const completed = PyList_GET_ITEM(taken, index);
+            PyObject* const completed = PyList_GetItem(taken, index);
             if (completed != (PyObject*)own) failed = PyList_Append(self->buffered, completed) != 0;
         }
         Py_XDECREF(taken);
@@ -1012,50 +1070,51 @@ static PyObject* client_request(Client* self, ucall_verb_t verb, PyObject* url, 
     return response;
 }
 
-static char const doc_Client_request[] =                                                                    //
-    "request(verb, url, /, body=b\"\", *, json=None, headers=(), security=Security.NONE,\n"                 //
-    "    noise_peer_key=None, noise_private_key=None, noise_pre_shared_key=None,\n"                         //
-    "    key_exchange=KeyExchange.X25519_MLKEM768, timeout_microseconds=0, max_retries=0,\n"                //
-    "    max_redirects=0, body_delivery=BodyDelivery.BUFFERED) -> Response\n"                               //
-    "\n"                                                                                                    //
-    "Sends one exchange and waits for its response on this thread.\n"                                       //
-    "\n"                                                                                                    //
-    "It polls in slices of 100 ms, checking for signals between them, and keeps every other\n"              //
-    "call it finishes meanwhile for the next `take_completed`.\n"                                           //
-    "\n"                                                                                                    //
-    "Args:\n"                                                                                               //
-    "  verb (Verb): The method, such as `Verb.POST` or \"post\".\n"                                         //
-    "  url (str | bytes): The full URL, \"http://\" or \"http+noise://\" and the server.\n"                 //
-    "  body (Buffer, optional): Any bytes-like object to send.\n"                                           //
-    "  json (object, optional): A value to send as JSON in place of `body`, with its content\n"             //
-    "    type; None sends `body`.\n"                                                                        //
-    "  headers (Sequence[str | bytes], optional): \"name: value\" lines.\n"                                 //
-    "  security (Security, optional): The handshake for this call. Defaults to `Security.NONE`.\n"          //
-    "  noise_peer_key (bytes, optional): The server's 32-byte static key, for `Security.NOISE_IK`\n"        //
-    "    and `Security.NOISE_KK`.\n"                                                                        //
-    "  noise_private_key (bytes, optional): This call's 32-byte Noise private key in place of the\n"        //
-    "    client's own, as `Security.NOISE_KK` names the caller to the server.\n"                            //
-    "  noise_pre_shared_key (bytes, optional): The 32-byte secret the server's interface also\n"            //
-    "    holds; refused on a plaintext call.\n"                                                             //
-    "  key_exchange (KeyExchange, optional): The Noise key exchange, which the server must match.\n"        //
-    "    Defaults to `KeyExchange.X25519_MLKEM768`.\n"                                                      //
-    "  timeout_microseconds (int, optional): The budget of this call, queueing and redirects included;\n"   //
-    "    0 takes the client's `call_timeout_microseconds`.\n"                                               //
-    "  max_retries (int, optional): Connection attempts before sending; 0 takes 3.\n"                       //
-    "  max_redirects (int, optional): Redirect hops followed before failing; 0 takes 5.\n"                  //
-    "  body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` returns once the head\n"             //
-    "    arrived, the body pulled through `Response.body_chunks`. Defaults to buffered.\n"                  //
-    "\n"                                                                                                    //
-    "Returns:\n"                                                                                            //
-    "  Response: The response, whatever its HTTP status.\n"                                                 //
-    "\n"                                                                                                    //
-    "Raises:\n"                                                                                             //
-    "  Error: The exchange failed, such as `Status.CONNECTION_FAILED` or `Status.TIMEOUT`.\n"               //
-    "  KeyboardInterrupt: Ctrl+C arrived while waiting; the call completes later, unclaimed.\n"             //
-    "\n"                                                                                                    //
-    "Example:\n"                                                                                            //
-    "  >>> response = client.request(\"POST\", \"http://127.0.0.1:8545/sum\", json={\"a\": 1, \"b\": 2})\n" //
-    "  >>> response.status_code\n"                                                                          //
+static char const doc_Client_request[] =                                                                           //
+    "request(verb, url, /, body=b\"\", *, json=None, headers=(), security=Security.NONE,\n"                        //
+    "    noise_peer_key=None, noise_private_key=None, noise_pre_shared_key=None,\n"                                //
+    "    key_exchange=KeyExchange.X25519_MLKEM768, timeout_microseconds=0, max_retries=0,\n"                       //
+    "    max_redirects=0, body_delivery=BodyDelivery.BUFFERED) -> Response\n"                                      //
+    "\n"                                                                                                           //
+    "Sends one exchange and waits for its response on this thread.\n"                                              //
+    "\n"                                                                                                           //
+    "It polls in slices of 100 ms, checking for signals between them, and keeps every other\n"                     //
+    "call it finishes meanwhile for the next `take_completed`.\n"                                                  //
+    "\n"                                                                                                           //
+    "Args:\n"                                                                                                      //
+    "  verb (Verb): The method, such as `Verb.POST`.\n"                                                            //
+    "  url (str | bytes): The full URL, \"http://\" or \"http+noise://\" and the server.\n"                        //
+    "  body (Buffer, optional): Any bytes-like object to send.\n"                                                  //
+    "  json (object, optional): A value to send as JSON in place of `body`, with its content\n"                    //
+    "    type; None sends `body`.\n"                                                                               //
+    "  headers (Sequence[str | bytes], optional): \"name: value\" lines.\n"                                        //
+    "  security (Security, optional): The handshake for this call. Defaults to `Security.NONE`.\n"                 //
+    "  noise_peer_key (bytes, optional): The server's 32-byte static key, for `Security.NOISE_IK`\n"               //
+    "    and `Security.NOISE_KK`.\n"                                                                               //
+    "  noise_private_key (bytes, optional): This call's 32-byte Noise private key in place of the\n"               //
+    "    client's own, as `Security.NOISE_KK` names the caller to the server.\n"                                   //
+    "  noise_pre_shared_key (bytes, optional): The 32-byte secret the server's interface also\n"                   //
+    "    holds; refused on a plaintext call.\n"                                                                    //
+    "  key_exchange (KeyExchange, optional): The Noise key exchange, which the server must match.\n"               //
+    "    Defaults to `KeyExchange.X25519_MLKEM768`.\n"                                                             //
+    "  timeout_microseconds (int, optional): The budget of this call, queueing and redirects included;\n"          //
+    "    0 takes the client's `call_timeout_microseconds`.\n"                                                      //
+    "  max_retries (int, optional): Connection attempts before sending; 0 takes 3.\n"                              //
+    "  max_redirects (int, optional): Redirect hops followed before failing; 0 takes 5.\n"                         //
+    "  body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` returns once the head\n"                    //
+    "    arrived, the body pulled through `Response.body_chunks`. Defaults to buffered.\n"                         //
+    "\n"                                                                                                           //
+    "Returns:\n"                                                                                                   //
+    "  Response: The response, whatever its HTTP status.\n"                                                        //
+    "\n"                                                                                                           //
+    "Raises:\n"                                                                                                    //
+    "  Error: The exchange failed, such as `Status.CONNECTION_FAILED` or `Status.TIMEOUT`, or\n"                   //
+    "    `Status.WOULD_BLOCK` on a client bound to a server, whose loop alone advances it.\n"                      //
+    "  KeyboardInterrupt: Ctrl+C arrived while waiting; the call completes later, unclaimed.\n"                    //
+    "\n"                                                                                                           //
+    "Example:\n"                                                                                                   //
+    "  >>> response = client.request(ucall.Verb.POST, \"http://127.0.0.1:8545/sum\", json={\"a\": 1, \"b\": 2})\n" //
+    "  >>> response.status_code\n"                                                                                 //
     "  200";
 
 static PyObject* Client_request(Client* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
@@ -1249,7 +1308,38 @@ static PyObject* Client_patch(Client* self, PyObject* const* values, Py_ssize_t 
     return client_verb(self, "patch", ucall_verb_patch_k, 2, values, count, names);
 }
 
+static char const doc_Client_close[] =                                                             //
+    "close() -> None\n"                                                                            //
+    "\n"                                                                                           //
+    "Cancels the calls in flight, which `take_completed` then returns with\n"                      //
+    "`Status.CONNECTION_CLOSED`, and releases the client's connections at once. Its later verbs\n" //
+    "and pulls of its streamed bodies raise `UninitializedError`, while responses already\n"       //
+    "received stay readable; a second call does nothing, and it never raises.\n"                   //
+    "\n"                                                                                           //
+    "Example:\n"                                                                                   //
+    "  >>> with ucall.Client(max_concurrent_connections=1) as client:\n"                           //
+    "  ...     client.get(\"http://127.0.0.1:8545/health\").status_code\n"                         //
+    "  200";
+
+static PyObject* Client_close(Client* self, [[maybe_unused]] PyObject* unused) {
+    // Closing waits for the calls inside the client, whose callbacks take the GIL.
+    Py_BEGIN_ALLOW_THREADS;
+    ucall_client_close(self->handle);
+    Py_END_ALLOW_THREADS;
+    Py_RETURN_NONE;
+}
+
+static PyObject* Client_enter(PyObject* self, [[maybe_unused]] PyObject* unused) { return Py_NewRef(self); }
+
+static PyObject* Client_exit(Client* self, [[maybe_unused]] PyObject* const* values, [[maybe_unused]] Py_ssize_t count,
+                             [[maybe_unused]] PyObject* names) {
+    return Client_close(self, NULL);
+}
+
 static PyMethodDef Client_methods[] = {
+    {"close", (PyCFunction)Client_close, METH_NOARGS, doc_Client_close},
+    {"__enter__", (PyCFunction)Client_enter, METH_NOARGS, NULL},
+    {"__exit__", (PyCFunction)(void (*)(void))Client_exit, ucall_py_method_flags_k, NULL},
     {"request", (PyCFunction)(void (*)(void))Client_request, ucall_py_method_flags_k, doc_Client_request},
     {"get", (PyCFunction)(void (*)(void))Client_get, ucall_py_method_flags_k, doc_Client_get},
     {"post", (PyCFunction)(void (*)(void))Client_post, ucall_py_method_flags_k, doc_Client_post},
@@ -1267,7 +1357,7 @@ static PyObject* Client_get_backend(Client* self, [[maybe_unused]] void* closure
 }
 
 static PyObject* Client_get_cpu_class_ceiling(Client* self, [[maybe_unused]] void* closure) {
-    return ucall_py_enum_to_object(&ucall_py_cpu_class_enum, self->resolved.cpu_class_ceiling);
+    return ucall_py_class_to_object(&ucall_py_cpu_class_enum, self->resolved.cpu_class_ceiling);
 }
 
 static PyObject* Client_get_max_concurrent_calls(Client* self, [[maybe_unused]] void* closure) {
@@ -1283,17 +1373,25 @@ static PyGetSetDef Client_getset[] = {
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-PyTypeObject ClientType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Client",
-    .tp_basicsize = sizeof(Client),
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,
-    .tp_doc = doc_Client,
-    .tp_new = Client_new,
-    .tp_traverse = (traverseproc)Client_traverse,
-    .tp_clear = (inquiry)Client_clear,
-    .tp_dealloc = (destructor)Client_dealloc,
-    .tp_methods = Client_methods,
-    .tp_getset = Client_getset,
+static PyType_Slot Client_slots[] = {
+    {Py_tp_doc, (void*)doc_Client},
+    {Py_tp_new, (void*)Client_new},
+    {Py_tp_traverse, (void*)Client_traverse},
+    {Py_tp_clear, (void*)Client_clear},
+    {Py_tp_finalize, (void*)Client_finalize},
+    {Py_tp_dealloc, (void*)Client_dealloc},
+    {Py_tp_methods, Client_methods},
+    {Py_tp_getset, Client_getset},
+    {0, NULL},
 };
+
+PyType_Spec ClientSpec = {
+    .name = "ucall.Client",
+    .basicsize = sizeof(Client),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Client_slots,
+};
+
+PyTypeObject* ClientType = NULL;
 
 #pragma endregion Client

@@ -9,14 +9,15 @@
  *  @c client.c owns clients, completions and responses, @c json.c converts JSON values, and
  *  @c lib.c owns the argument parsing, enum mirrors and error mapping every file shares, with the
  *  module glue. A Python object's structure takes its class name, @c Server for @c ucall.Server,
- *  and its type object @c ServerType. A helper shared through this header takes the @c ucall_py_
- *  prefix, and one a file keeps to itself takes none.
+ *  its spec @c ServerSpec, and its heap type @c ServerType, made from the spec at module init so
+ *  the extension builds against the stable ABI. A helper shared through this header takes the
+ *  @c ucall_py_ prefix, and one a file keeps to itself takes none.
  *
  *  @section python_polling Polling Owners
  *
  *  UCall creates no threads, and neither does this module. Application threads call the polling
- *  verbs, @c Server.take_call, @c take_calls and @c run, @c PooledBatchEndpoint.take_batch and
- *  @c take_batches, and @c Client.take_completed with the blocking calls built on it, each
+ *  verbs, @c Server.take_call, @c take_calls, @c run, @c take_pooled_batch and
+ *  @c take_pooled_batches, and @c Client.take_completed with the blocking calls built on it, each
  *  dropping the interpreter lock for the length of the C call. Endpoint callbacks, batch
  *  callbacks and peer authorizers take it back with @c PyGILState_Ensure on whichever thread is
  *  polling. An exception escaping a handler goes to @c sys.unraisablehook, and every request it
@@ -28,26 +29,31 @@
  *
  *  Registering a handler resolves its signature once, through @c inspect.signature and
  *  @c typing.get_type_hints, into a table of parameters kept in the endpoint's context. A handler
- *  taking one parameter annotated @c Request receives the request object. Any other handler is
- *  called with keyword arguments bound per request in C: a path placeholder, then the query,
- *  percent-decoded, then a JSON object body parsed once, then the default. A value that does not
- *  convert, or a missing one, answers 400 without calling the handler, and no request object is
- *  ever made for such a handler. Return values become replies in C too: bytes-like objects as
- *  binary, @c str as UTF-8 text, None from a typed handler as 204, and everything else as JSON.
+ *  taking two parameters, the second annotated @c Request, receives the server and the request, as
+ *  the C callback does. Any other handler is called with keyword arguments bound per request in C:
+ *  a path placeholder, then the query, percent-decoded, then a JSON object body parsed once, then
+ *  the default. A value that does not convert, or a missing one, answers 400 without calling the
+ *  handler, and no request object is ever made for such a handler. Return values become replies in
+ *  C too: bytes-like objects as binary, @c str as UTF-8 text, None from a typed handler as 204, and
+ *  everything else as JSON.
  *
  *  @section python_requests Request Lifetime
  *
- *  A @c Request owns its C handle until a reply consumes it, and holds its @c Server so the server
- *  outlives every retained request. Its body is exported through the buffer protocol without a
- *  copy, and a reply is refused while any such view is alive, as a @c bytearray refuses to resize,
- *  because the reply frees the bytes under it. The one view a reply accepts is the request's own
- *  body passed as the reply body, which the reply releases before answering. A request dropped
- *  without a reply answers 500 itself.
+ *  A @c Request is a plain handle: the C request and the identity of the server that received it.
+ *  Every read and reply is a @c Server verb named after its C verb, which compares the identities
+ *  before touching the handle, so a request kept past its server, or passed to another one,
+ *  raises @c invalid_argument rather than reading freed memory. Dropping a request does nothing:
+ *  its event loop answers it 504 once the server's reply deadline passed, and the stop answers
+ *  every one still held.
  *
- *  @c Request.detach moves the handle into a @c DetachedRequest, the only owner of the verbs whose
- *  replies may defer, so by type a @c Deferred, which waits when released, never comes to be on a
- *  polling thread. A @c Deferred keeps its outcome on the heap with the @c File parts it reads, and
- *  the memoryview of a part or a body chunk counts among its request's exports as @c body does.
+ *  @c Server.request_body, @c request_parts and @c request_body_chunks view the received bytes
+ *  without a copy, each view counted among its request's exports and holding the server, and a
+ *  reply is refused while any is alive, as a @c bytearray refuses to resize, because the reply
+ *  frees the bytes under it. The one view a reply accepts is the request's own body passed as the
+ *  reply body, which the reply releases before answering. A @c Deferred keeps its outcome on the
+ *  heap with the @c Memory and @c File parts the loop reads; @c reply_begin answers one, into whose
+ *  parts list every later @c reply_append adds its own, so the loop never reads freed memory, as
+ *  the library makes that outcome final on a cut, the reply deadline or a stop.
  *
  *  @section python_clients Client Calls
  *
@@ -163,7 +169,7 @@ int ucall_py_key_from_object(PyObject* object, char const* field, ucall_noise_ke
 /** Header lines a call reads: the sequence keeping each line alive and the views over them. */
 typedef struct ucall_py_header_lines_t {
 
-    /** The fast sequence of @c str or @c bytes lines, or NULL for none. */
+    /** The tuple of @c str or @c bytes lines, or NULL for none. */
     PyObject* sequence;
 
     /** One view per line, over the objects @c sequence keeps alive. */
@@ -178,6 +184,10 @@ int ucall_py_header_lines_from_object(PyObject* object, ucall_py_header_lines_t*
 
 /** Returns what @c ucall_py_header_lines_from_object took, leaving @p lines empty. */
 void ucall_py_header_lines_release(ucall_py_header_lines_t* lines);
+
+/** The name of @p type as its @c tp_name spells it, @c __module__ and @c __qualname__ joined,
+ *  or the qualified name alone for a built-in, since the limited API cannot read @c tp_name. */
+PyObject* ucall_py_type_name(PyTypeObject* type);
 
 /** Decodes received bytes as UTF-8, keeping invalid bytes recoverable as surrogate escapes. */
 PyObject* ucall_py_text_to_object(ucall_bytes_view_t view);
@@ -248,11 +258,17 @@ extern ucall_py_enum_mirror_t ucall_py_log_format_enum;
  */
 int ucall_py_enums_register(PyObject* module);
 
-/** Reads a member of @p mirror from an `int` or a name such as "POST" or "linux-epollaio". */
+/** Reads any @c int as a value of @p mirror, which the library refuses if no member holds it. */
 int ucall_py_enum_from_object(PyObject* object, char const* field, ucall_py_enum_mirror_t const* mirror, int* value);
 
 /** The member of @p mirror valued @p value, or a plain `int` for a value it does not name. */
 PyObject* ucall_py_enum_to_object(ucall_py_enum_mirror_t const* mirror, long value);
+
+/** Reads a class ceiling of @p classes, absent or @c None being the unknown zero that sets none. */
+int ucall_py_class_from_object(PyObject* object, char const* field, ucall_py_enum_mirror_t const* classes, int* value);
+
+/** The member of @p classes valued @p value, or @c None for the unknown zero. */
+PyObject* ucall_py_class_to_object(ucall_py_enum_mirror_t const* classes, int value);
 
 /** The @c ucall.Error subclass @p status raises, or @c ucall.Error for one without its own. */
 PyObject* ucall_py_status_error_type(ucall_status_t status);
@@ -303,77 +319,91 @@ extern char const ucall_py_default_address_k[];
 extern PyMethodDef ucall_py_noise_methods[];
 
 /** `ucall.Error`, a @c RuntimeError carrying a @c Status. */
-extern PyTypeObject ErrorType;
+extern PyTypeObject* ErrorType;
+extern PyType_Spec ErrorSpec;
 
 /** `ucall.Interface`, one address a server answers on. */
-extern PyTypeObject InterfaceType;
+extern PyTypeObject* InterfaceType;
+extern PyType_Spec InterfaceSpec;
 
 /** `ucall.Server`, polled by application threads. */
-extern PyTypeObject ServerType;
+extern PyTypeObject* ServerType;
+extern PyType_Spec ServerSpec;
 
 /** The C handle of @p server, a @c ucall.Server. */
 ucall_server_t ucall_py_server_handle(PyObject* server);
 
-/** `ucall.Request`, one received request until a reply consumes it. */
-extern PyTypeObject RequestType;
-
-/** @c ucall.DetachedRequest, a request taken off its polling thread, with the verbs that may
- *  defer. */
-extern PyTypeObject DetachedRequestType;
+/** @c ucall.Request, the handle of a received request, which the server's verbs read and answer. */
+extern PyTypeObject* RequestType;
+extern PyType_Spec RequestSpec;
 
 /** @c ucall.RequestPart, one part of a multipart request body. */
-extern PyTypeObject RequestPartType;
+extern PyTypeObject* RequestPartType;
+extern PyType_Spec RequestPartSpec;
 
 /** A view over bytes a request owns, counted among the request's exports. */
-extern PyTypeObject RequestBytesType;
+extern PyTypeObject* RequestBytesType;
+extern PyType_Spec RequestBytesSpec;
 
-/** @c ucall.BodyChunks, the iterator pulling a detached request's body. */
-extern PyTypeObject BodyChunksType;
+/** @c ucall.BodyChunks, the iterator pulling a request's body. */
+extern PyTypeObject* BodyChunksType;
+extern PyType_Spec BodyChunksSpec;
 
 /** @c ucall.File, a byte range of a descriptor the caller opened, as a reply part. */
-extern PyTypeObject FileType;
+extern PyTypeObject* FileType;
+extern PyType_Spec FileSpec;
 
 /** @c ucall.Path, a byte range of a file beneath a reply directory, as a reply part. */
-extern PyTypeObject PathType;
+extern PyTypeObject* PathType;
+extern PyType_Spec PathSpec;
 
 /** @c ucall.Memory, a buffer the event loop sends in place, as a reply part. */
-extern PyTypeObject MemoryType;
+extern PyTypeObject* MemoryType;
+extern PyType_Spec MemorySpec;
 
-/** @c ucall.Deferred, a reply still sending file or path parts. */
-extern PyTypeObject DeferredType;
-
-/** @c ucall.ReplyStream, a reply sent in appended parts. */
-extern PyTypeObject ReplyStreamType;
+/** @c ucall.Deferred, the outcome of a reply that may still send memory, file or path parts. */
+extern PyTypeObject* DeferredType;
+extern PyType_Spec DeferredSpec;
 
 /** @c ucall.Metrics, where a server sends StatsD datagrams. */
-extern PyTypeObject MetricsType;
+extern PyTypeObject* MetricsType;
+extern PyType_Spec MetricsSpec;
 
-/** @c ucall.PooledBatchEndpoint, one pooled batching route and its polling verbs. */
-extern PyTypeObject PooledBatchEndpointType;
+/** @c ucall.PooledBatchEndpoint, the handle of one pooled batching route the server drains. */
+extern PyTypeObject* PooledBatchEndpointType;
+extern PyType_Spec PooledBatchEndpointSpec;
 
 /** @c ucall.LocalBatchEndpoint, one local batching route, which only counts. */
-extern PyTypeObject LocalBatchEndpointType;
+extern PyTypeObject* LocalBatchEndpointType;
+extern PyType_Spec LocalBatchEndpointSpec;
 
 /** The context of one plain route: its handler and the parameter table resolved at registration. */
-extern PyTypeObject EndpointType;
+extern PyTypeObject* EndpointType;
+extern PyType_Spec EndpointSpec;
 
 /** `ucall.Client`, owned by the thread that created it. */
-extern PyTypeObject ClientType;
+extern PyTypeObject* ClientType;
+extern PyType_Spec ClientSpec;
 
 /** `ucall.Completed`, the final result of one client call. */
-extern PyTypeObject CompletedType;
+extern PyTypeObject* CompletedType;
+extern PyType_Spec CompletedSpec;
 
 /** `ucall.Response`, one received response. */
-extern PyTypeObject ResponseType;
+extern PyTypeObject* ResponseType;
+extern PyType_Spec ResponseSpec;
 
 /** @c ucall.ResponseBodyChunks, the iterator pulling a streamed response's body. */
-extern PyTypeObject ResponseBodyChunksType;
+extern PyTypeObject* ResponseBodyChunksType;
+extern PyType_Spec ResponseBodyChunksSpec;
 
 /** A view over bytes a response pulled, counted among the response's exports. */
-extern PyTypeObject ResponseBytesType;
+extern PyTypeObject* ResponseBytesType;
+extern PyType_Spec ResponseBytesSpec;
 
-/** The coroutine @c ucall._until_final makes of @p pending and @p finish, bound methods of one
- *  owner: it polls @p pending with a backoff, so no thread waits on the library. */
+/** The coroutine @c ucall._until_final makes of @p pending and @p finish, bound methods
+ *  of one owner: it re-polls @p pending once per turn of the running loop, so no thread
+ *  ever waits on the library. */
 PyObject* ucall_py_until_final(PyObject* pending, PyObject* finish);
 
 #pragma endregion Vocabulary

@@ -295,7 +295,9 @@ typedef struct ucall_server_handle_t* ucall_server_t;
  */
 typedef struct ucall_client_handle_t* ucall_client_t;
 
-/** Opaque handle for a single HTTP request received on the @b server side. */
+/** Opaque handle for a single HTTP request received on the @b server side. One its holder drops
+ *  without a reply or @c ucall_server_release() is answered 504 at the reply deadline, then holds
+ *  its slot until the server is freed, and a loop holding too many answers new requests 503. */
 typedef struct ucall_received_http_request_handle_t* ucall_received_http_request_t;
 
 /** One batch endpoint of a server, drained by one application thread; lives until

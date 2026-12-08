@@ -36,7 +36,8 @@ enum class cpu_class_t : std::uint32_t {
 };
 
 static_assert(ucall_cpu_class_serial_k == 1 && ucall_cpu_class_monoversioned_k == 2 &&
-              ucall_cpu_class_ibm_power10_k == 18);
+                  ucall_cpu_class_ibm_power10_k == 18,
+              "Bindings pass CPU classes as plain integers, so the C enum's values never move");
 
 /** Every class the C enum names, in value order: the one table names and ceilings check against. */
 constexpr ucall_cpu_class_t cpu_classes_k[] {
@@ -413,7 +414,8 @@ consteval std::size_t compiled_rungs(cpu_ladder<classes_...>) noexcept {
 #if UCALL_TARGET_MONOVERSIONED
 using cpu_ladder_t = cpu_ladder<cpu_class_t::monoversioned_k>;
 inline constexpr cpu_class_t cpu_ladder_floor_k = cpu_class_t::monoversioned_k;
-static_assert(compiled_rungs(cpu_ladder_t {}) <= 1);
+static_assert(compiled_rungs(cpu_ladder_t {}) <= 1,
+              "A monoversioned build compiles one class, so the ladder never chooses");
 #else
 using cpu_ladder_t =
     cpu_ladder<cpu_class_t::intel_icelake_k, cpu_class_t::intel_skylake_k, cpu_class_t::intel_alder_k,

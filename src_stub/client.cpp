@@ -61,7 +61,8 @@ void ucall_client_init(ucall_client_init_t* arguments) {
     if (arguments->client) *arguments->client = nullptr;
     ucall_client_options_t const* options = arguments->options;
     if (!arguments->client || !arguments->outcome || !options || !options->max_concurrent_connections ||
-        unrecognized(ucall_cpu_class_name(options->cpu_class_ceiling))) {
+        unrecognized(ucall_cpu_class_name(options->cpu_class_ceiling)) || !backend_valid(options->backend) ||
+        !log_valid(options->log)) {
         publish(arguments->outcome, ucall_status_invalid_argument_k);
         return;
     }
@@ -74,6 +75,8 @@ void ucall_client_init(ucall_client_init_t* arguments) {
     // A bound client runs on its loop's backend, so one naming another is refused; every
     // ceiling picks serial, as its server does.
     ucall_server_t const server = options->server;
+    if (server && server->lifetime.closed<atomic_ref>())
+        return publish(arguments->outcome, ucall_status_uninitialized_k);
     if (server && (options->event_loop >= server->event_loops ||
                    (options->backend != ucall_io_backend_automatic_k && options->backend != server->config.backend))) {
         publish(arguments->outcome, ucall_status_invalid_argument_k);
@@ -108,7 +111,6 @@ void ucall_client_init(ucall_client_init_t* arguments) {
         std::memcpy(client->private_key, *config.noise_private_key, sizeof(ucall_noise_key_t));
         config.noise_private_key = &client->private_key;
     }
-    if (server) atomic_ref<std::size_t> {server->bound_clients}.fetch_add(1, std::memory_order_acq_rel);
     if (arguments->resolved) *arguments->resolved = config;
     *arguments->client = client.release();
     publish(arguments->outcome, ucall_status_success_k);
@@ -116,13 +118,18 @@ void ucall_client_init(ucall_client_init_t* arguments) {
 
 void ucall_client_free(ucall_client_t client) {
     if (!client) return;
-    if (ucall_server_t const server = client->config.server)
-        atomic_ref<std::size_t> {server->bound_clients}.fetch_sub(1, std::memory_order_acq_rel);
     allocator_delete<ucall_client_handle_t, allocator_t> {client->allocator}(client);
+}
+
+/** No call is ever admitted, so a close has nothing to cancel or release. */
+void ucall_client_close(ucall_client_t client) {
+    if (!client) return;
+    close_lifetime(client->lifetime);
 }
 
 void ucall_client_call(ucall_client_call_t* arguments) {
     if (!arguments || !admit(arguments->client, arguments->outcome)) return;
+    if (was_closed(*arguments->client)) return publish(arguments->outcome, ucall_status_uninitialized_k);
     ucall_client_handle_t const& client = *arguments->client;
     ucall_client_call_options_t const& options = arguments->options;
     if (!http_t::valid_view(arguments->url) || !http_t::valid_view(arguments->body) ||
@@ -154,6 +161,7 @@ void ucall_client_take_completed(ucall_client_take_completed_t* arguments) {
     if (!arguments) return;
     if (arguments->count) *arguments->count = 0;
     if (!admit(arguments->client, arguments->outcome)) return;
+    if (was_closed(*arguments->client)) return publish(arguments->outcome, ucall_status_uninitialized_k);
     if (!arguments->count || (arguments->capacity && !arguments->calls))
         publish(arguments->outcome, ucall_status_invalid_argument_k);
     else publish(arguments->outcome, ucall_status_success_k);
@@ -163,6 +171,7 @@ void ucall_client_take_completed_call(ucall_client_take_completed_call_t* argume
     if (!arguments) return;
     if (arguments->call) *arguments->call = {};
     if (!admit(arguments->client, arguments->outcome)) return;
+    if (was_closed(*arguments->client)) return publish(arguments->outcome, ucall_status_uninitialized_k);
     // No call is ever admitted, so none runs or waits under any context.
     if (!arguments->call) publish(arguments->outcome, ucall_status_invalid_argument_k);
     else publish(arguments->outcome, ucall_status_not_found_k);
@@ -176,9 +185,11 @@ ucall_http_status_t ucall_client_response_status(ucall_received_http_response_t)
 void ucall_client_response_header(ucall_client_response_header_t* arguments) {
     if (!arguments) return;
     if (arguments->value) *arguments->value = {};
-    bool const valid = arguments->value && http_t::valid_view(arguments->name) &&
-                       http_t::http_token(text_view(arguments->name));
-    refuse_exchange(valid ? arguments->response : nullptr, arguments->outcome);
+    outputs_t const outputs = arguments->value && http_t::valid_view(arguments->name) &&
+                                      http_t::http_token(text_view(arguments->name))
+                                  ? outputs_t::valid_k
+                                  : outputs_t::invalid_k;
+    refuse_exchange(arguments->response, outputs, arguments->outcome);
 }
 
 size_t ucall_client_response_fields_count(ucall_received_http_response_t) { return 0; }
@@ -187,20 +198,25 @@ void ucall_client_response_field(ucall_client_response_field_t* arguments) {
     if (!arguments) return;
     if (arguments->name) *arguments->name = {};
     if (arguments->value) *arguments->value = {};
-    refuse_exchange(arguments->name && arguments->value ? arguments->response : nullptr, arguments->outcome);
+    refuse_exchange(arguments->response,
+                    arguments->name && arguments->value ? outputs_t::valid_k : outputs_t::invalid_k,
+                    arguments->outcome);
 }
 
 void ucall_client_response_body(ucall_client_response_body_t* arguments) {
     if (!arguments) return;
     if (arguments->body) *arguments->body = {};
-    refuse_exchange(arguments->body ? arguments->response : nullptr, arguments->outcome);
+    refuse_exchange(arguments->response, arguments->body ? outputs_t::valid_k : outputs_t::invalid_k,
+                    arguments->outcome);
 }
 
 void ucall_client_response_body_chunk(ucall_client_response_body_chunk_t* arguments) {
     if (!arguments) return;
     if (arguments->data) *arguments->data = {};
     if (!admit(arguments->client, arguments->outcome)) return;
-    refuse_exchange(arguments->data ? arguments->response : nullptr, arguments->outcome);
+    if (was_closed(*arguments->client)) return publish(arguments->outcome, ucall_status_uninitialized_k);
+    refuse_exchange(arguments->response, arguments->data ? outputs_t::valid_k : outputs_t::invalid_k,
+                    arguments->outcome);
 }
 
 void ucall_client_response_free(ucall_received_http_response_t) {}

@@ -7,6 +7,9 @@
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 #include <network.hpp>
+#if UCALL_OS_APPLE_
+#include <sys/sysctl.h> // `sysctlbyname`
+#endif
 
 namespace unum::ucall::test::network {
 
@@ -182,16 +185,19 @@ static case_result_t test_misaligned_ranges(sweep_cell_t const& cell) {
                 if (!fits) continue;
                 auto* chunked = hold_call(fixture, ucall_verb_get_k, cell.security);
                 if (!expect_true(chunked)) return {};
-                ucall_outcome_t begun {}, appended {}, ended {};
-                ucall_server_reply_begin_t begin {fixture.server, &begun, &chunked, 0, nullptr, 0};
+                ucall_outcome_t appended {}, ended {};
+                ucall_server_reply_begin_t begin {fixture.server, &ended, &chunked, 0, nullptr, 0};
                 ucall_server_reply_begin(&begin);
+                ucall_status_t const begun = ucall_outcome_status(&ended);
                 ucall_reply_part_t const part = file_part(file, offset, length ? length : size - offset);
                 ucall_server_reply_append_t append {fixture.server, &appended, chunked, &part, 1};
                 ucall_server_reply_append(&append);
-                ucall_server_reply_end_t finish {fixture.server, &ended, &chunked};
-                ucall_server_reply_end(&finish);
-                expect_true(begun.status == ucall_status_success_k && appended.status == ucall_status_success_k,
-                            "begin {}, append {}", ucall_status_name(begun.status), ucall_status_name(appended.status));
+                ucall_server_reply_end_t finish {fixture.server, &chunked};
+                ucall_status_t const finished = ucall_server_reply_end(&finish);
+                expect_true(begun == ucall_status_deferred_k && appended.status == ucall_status_success_k &&
+                                finished == ucall_status_success_k,
+                            "begin {}, append {}, end {}", ucall_status_name(begun), ucall_status_name(appended.status),
+                            ucall_status_name(finished));
                 check_answer(fixture.wait(), ucall_http_status_ok_k, body);
                 expect_outcome(fixture, ended, ucall_status_success_k);
                 if (test_run.failed_checks.load() != failed_before) {
@@ -296,7 +302,8 @@ static case_result_t test_unbufferable_descriptor_refused(sweep_cell_t const& ce
         check_answer(fixture.wait(), ucall_http_status_bad_request_k, "refused");
         auto* streamed = hold_call(fixture, ucall_verb_get_k, ucall_security_none_k);
         if (!expect_true(streamed)) return {};
-        ucall_server_reply_begin_t begin {fixture.server, &outcome, &streamed, 0, nullptr, 0};
+        ucall_outcome_t ended {};
+        ucall_server_reply_begin_t begin {fixture.server, &ended, &streamed, 0, nullptr, 0};
         ucall_server_reply_begin(&begin);
         std::vector<ucall_reply_part_t> const refused {bytes_part("never"), file_part(socket_descriptor)};
         ucall_server_reply_append_t append {fixture.server, &outcome, streamed, refused.data(), refused.size()};
@@ -306,10 +313,10 @@ static case_result_t test_unbufferable_descriptor_refused(sweep_cell_t const& ce
         ucall_reply_part_t const kept = bytes_part("kept");
         ucall_server_reply_append_t again {fixture.server, &outcome, streamed, &kept, 1};
         ucall_server_reply_append(&again);
-        ucall_outcome_t ended {};
-        ucall_server_reply_end_t end {fixture.server, &ended, &streamed};
-        ucall_server_reply_end(&end);
+        ucall_server_reply_end_t end {fixture.server, &streamed};
+        expect_true(ucall_server_reply_end(&end) == ucall_status_success_k);
         check_answer(fixture.wait(), ucall_http_status_ok_k, "kept");
+        expect_outcome(fixture, ended, ucall_status_success_k);
         expect_true(open_descriptor(socket_descriptor), "the refused descriptor was closed");
         ::close(socket_descriptor);
         fixture.stop();
@@ -416,10 +423,11 @@ static case_result_t test_path_beyond_interface(sweep_cell_t const& cell) {
  *  between, then ends with the outcome deferred until the parts are sent. */
 static void stream_parts(fixture_t& fixture, ucall_received_http_request_t request, int file, ucall_outcome_t& ended,
                          std::vector<ucall_bytes_view_t> const& headers = {}) {
-    ucall_outcome_t outcome {};
-    ucall_server_reply_begin_t begin {fixture.server, &outcome, &request, 0, headers.data(), headers.size()};
+    ucall_server_reply_begin_t begin {fixture.server, &ended, &request, 0, headers.data(), headers.size()};
     ucall_server_reply_begin(&begin);
-    expect_true(outcome.status == ucall_status_success_k, "begin: {}", ucall_status_name(outcome.status));
+    expect_true(ucall_outcome_status(&ended) == ucall_status_deferred_k, "begin: {}",
+                ucall_status_name(ucall_outcome_status(&ended)));
+    ucall_outcome_t outcome {};
     std::vector<std::vector<ucall_reply_part_t>> const chunks {
         {bytes_part("memory|"), file_part(file, 0, 5)},
         {path_part("big.bin", 1000, 300000), path_part("hello.txt", file_tree_t::hello_k.size(), 0)},
@@ -430,11 +438,9 @@ static void stream_parts(fixture_t& fixture, ucall_received_http_request_t reque
         append_when_room(append, steady_clock::now() + wait_limit_k);
         expect_true(outcome.status == ucall_status_success_k, "chunk: {}", ucall_status_name(outcome.status));
     }
-    ucall_server_reply_end_t end {fixture.server, &ended, &request};
-    ucall_server_reply_end(&end);
-    ucall_status_t const status = ucall_outcome_status(&ended);
-    expect_true(status == ucall_status_deferred_k || status == ucall_status_success_k, "end: {}",
-                ucall_status_name(status));
+    ucall_server_reply_end_t end {fixture.server, &request};
+    ucall_status_t const status = ucall_server_reply_end(&end);
+    expect_true(status == ucall_status_success_k, "end: {}", ucall_status_name(status));
 }
 static std::string streamed_parts_body() {
     return fmt::format("memory|{}{}|memory", file_tree_t::hello_k.substr(0, 5), file_tree_t::big(1000, 300000));
@@ -542,8 +548,8 @@ static case_result_t test_mixed_stream_framing(sweep_cell_t const& cell) {
         await_held_in_background(fixture, 1);
         auto* held = fixture.take_held();
         ucall_bytes_view_t const declared = bytes_view(length);
-        ucall_outcome_t outcome {};
-        ucall_server_reply_begin_t begin {fixture.server, &outcome, &held, 0, &declared, 1};
+        ucall_outcome_t outcome {}, ended {};
+        ucall_server_reply_begin_t begin {fixture.server, &ended, &held, 0, &declared, 1};
         ucall_server_reply_begin(&begin);
         int const file = tree.open("hello.txt");
         ucall_reply_part_t const unsized = file_part(file);
@@ -556,9 +562,8 @@ static case_result_t test_mixed_stream_framing(sweep_cell_t const& cell) {
         ucall_server_reply_append_t append {fixture.server, &outcome, held, parts.data(), parts.size()};
         ucall_server_reply_append(&append);
         expect_true(outcome.status == ucall_status_success_k, "chunk: {}", ucall_status_name(outcome.status));
-        ucall_outcome_t ended {};
-        ucall_server_reply_end_t end {fixture.server, &ended, &held};
-        ucall_server_reply_end(&end);
+        ucall_server_reply_end_t end {fixture.server, &held};
+        expect_true(ucall_server_reply_end(&end) == ucall_status_success_k);
         auto const response = read_response(identity, 0);
         expect_true(response.status == 200 && response.body == body, "identity answered {} with {} bytes",
                     response.status, response.body.size());
@@ -617,14 +622,15 @@ static case_result_t test_noise_record_boundaries(sweep_cell_t const& cell) {
             check_answer(fixture.wait(), ucall_http_status_ok_k, body);
             auto* streamed = hold_call(fixture, ucall_verb_get_k, cell.security);
             if (!expect_true(streamed)) return {};
-            ucall_server_reply_begin_t begin {fixture.server, &outcome, &streamed, 0, nullptr, 0};
+            ucall_server_reply_begin_t begin {fixture.server, &fixture.streamed[0], &streamed, 0, nullptr, 0};
             ucall_server_reply_begin(&begin);
             ucall_reply_part_t const chunk = bytes_part(body);
             ucall_server_reply_append_t append {fixture.server, &outcome, streamed, &chunk, 1};
             ucall_server_reply_append(&append);
-            ucall_server_reply_end_t end {fixture.server, &outcome, &streamed};
-            ucall_server_reply_end(&end);
+            ucall_server_reply_end_t end {fixture.server, &streamed};
+            expect_true(ucall_server_reply_end(&end) == ucall_status_success_k);
             check_answer(fixture.wait(), ucall_http_status_ok_k, body);
+            expect_outcome(fixture, fixture.streamed[0], ucall_status_success_k);
             if (test_run.failed_checks.load() != failed_before) { break; }
         }
         fixture.stop();
@@ -659,7 +665,7 @@ static case_result_t test_short_file_reset(sweep_cell_t const& cell) {
         expect_true(ftruncate(shrinking, 4096) == 0);
         // The server reads on only as its peer takes what was sent, so the peer keeps reading.
         // Darwin may leave the reset unseen until the client writes into the connection it reset.
-        auto end = client.read_until_close(steady_clock::now() + wait_limit_k);
+        auto end = client.read_until_close(steady_clock::now() + 2s);
         if (end != read_end_t::failed_k) {
             char const probe = 0;
             // A send the reset already refused reports it itself.
@@ -818,7 +824,14 @@ static case_result_t test_stop_while_releasing(sweep_cell_t const& cell) {
         // refuses it once the peer reset, which leaves nothing to drain anyway.
         int const wide = 1 << 20;
         [[maybe_unused]] int const widened = setsockopt(client.descriptor, SOL_SOCKET, SO_RCVBUF, &wide, sizeof(wide));
-        auto const end = client.read_until_close(steady_clock::now() + wait_limit_k);
+        auto end = client.read_until_close(steady_clock::now() + 2s);
+        // Darwin may leave the reset unseen until the client writes into the connection it reset.
+        if (end == read_end_t::timed_out_k) {
+            char const probe = 0;
+            end = ::send(client.descriptor, &probe, 1, MSG_NOSIGNAL) == 1
+                      ? client.read_until_close(steady_clock::now() + wait_limit_k)
+                      : read_end_t::failed_k;
+        }
         expect_true(end == read_end_t::closed_k || end == read_end_t::failed_k, "the read ended as {}",
                     static_cast<int>(end));
         return {};
@@ -1419,9 +1432,10 @@ static void test_memory_stream(sweep_cell_t const& cell) {
         if (!expect_true(request)) return;
         ucall_outcome_t outcome {}, ended {};
         ucall_bytes_view_t const header = bytes_view(declared);
-        ucall_server_reply_begin_t begin {fixture.server, &outcome, &request, 0, &header, chunked ? 0u : 1u};
+        ucall_server_reply_begin_t begin {fixture.server, &ended, &request, 0, &header, chunked ? 0u : 1u};
         ucall_server_reply_begin(&begin);
-        expect_true(outcome.status == ucall_status_success_k, "begin: {}", ucall_status_name(outcome.status));
+        expect_true(ucall_outcome_status(&ended) == ucall_status_deferred_k, "begin: {}",
+                    ucall_status_name(ucall_outcome_status(&ended)));
         std::vector<std::vector<ucall_reply_part_t>> const chunks {{bytes_part("a|"), memory_part(big)},
                                                                    {memory_part("")},
                                                                    {memory_part("|z")}};
@@ -1430,11 +1444,9 @@ static void test_memory_stream(sweep_cell_t const& cell) {
             ucall_server_reply_append(&append);
             expect_true(outcome.status == ucall_status_success_k, "chunk: {}", ucall_status_name(outcome.status));
         }
-        ucall_server_reply_end_t end {fixture.server, &ended, &request};
-        ucall_server_reply_end(&end);
-        ucall_status_t const wanted = cell.security == ucall_security_none_k ? ucall_status_deferred_k
-                                                                             : ucall_status_success_k;
-        expect_true(ucall_outcome_status(&ended) == wanted, "end: {}", ucall_status_name(ended.status));
+        ucall_server_reply_end_t end {fixture.server, &request};
+        ucall_status_t const end_status = ucall_server_reply_end(&end);
+        expect_true(end_status == ucall_status_success_k, "end: {}", ucall_status_name(end_status));
         auto completed = fixture.wait();
         if (completed.response)
             expect_true(response_header(completed.response, "transfer-encoding") == (chunked ? "chunked" : ""),
@@ -1482,15 +1494,23 @@ static void test_memory_part_partial_sends(sweep_cell_t const& cell) {
     raw_client_t client;
     if (!expect_true(client.connect(fixture.address))) return;
     // A window the client shrank would stay a trickle once it reads, so the body outgrows the
-    // buffers instead: the client's, which only its reads grow, and the server's at its largest.
+    // buffers instead: the client's, which Linux grows only as it reads, and the server's largest.
     int receive_buffer_bytes = 0;
     util::socket_length_t length = sizeof(receive_buffer_bytes);
     expect_true(getsockopt(client.descriptor, SOL_SOCKET, SO_RCVBUF, &receive_buffer_bytes, &length) == 0);
     std::string_view const request = "GET /gate HTTP/1.1\r\nHost: a\r\n\r\n";
     expect_true(::send(client.descriptor, request.data(), request.size(), 0) == static_cast<ssize_t>(request.size()));
     if (!await_held_in_background(fixture, 1)) return;
-    std::string const body = file_tree_t::big(
-        0, static_cast<std::size_t>(receive_buffer_bytes) + util::largest_send_buffer_bytes() + util::page_size());
+    std::size_t unread_bytes = static_cast<std::size_t>(receive_buffer_bytes) + util::largest_send_buffer_bytes();
+#if UCALL_OS_APPLE_
+    // Darwin grows both sockets' buffers toward its autotuning limits while nothing reads.
+    for (char const* limit : {"net.inet.tcp.autorcvbufmax", "net.inet.tcp.autosndbufmax"}) {
+        int bytes = 0;
+        std::size_t size = sizeof(bytes);
+        if (sysctlbyname(limit, &bytes, &size, nullptr, 0) == 0) unread_bytes += static_cast<std::size_t>(bytes);
+    }
+#endif
+    std::string const body = file_tree_t::big(0, unread_bytes + util::page_size());
     ucall_outcome_t outcome {};
     reply_parts(fixture, fixture.take_held(), outcome, {memory_part(body)});
     // The body outweighs both sockets' buffers, so the server cannot have sent it unread.

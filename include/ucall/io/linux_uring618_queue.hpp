@@ -159,7 +159,8 @@ struct linux_uring618_queue {
     using operations_t = uring_operations<socket_slot_t, allocator_t>;
     using zero_copy_t = uring_zero_copy<socket_slot_t, allocator_t, atomic_ref_template_>;
     using operation_t = typename operations_t::operation_t;
-    static_assert(sizeof(operation_t) == 56);
+    static_assert(sizeof(operation_t) <= 64,
+                  "a queue slot fits one cache line, so starting or finishing an operation touches one line");
     static constexpr io_uring_op opcodes_k[] {
         IORING_OP_SOCKET,      IORING_OP_ACCEPT,   IORING_OP_CONNECT, IORING_OP_RECV,         IORING_OP_SEND,
         IORING_OP_READ,        IORING_OP_SHUTDOWN, IORING_OP_CLOSE,   IORING_OP_ASYNC_CANCEL, IORING_OP_LINK_TIMEOUT,

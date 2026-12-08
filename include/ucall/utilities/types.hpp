@@ -87,7 +87,8 @@ inline void publish(ucall_outcome_t* outcome, ucall_status_t status) noexcept {
 
 /** Raw storage, with the same width as the C interface's ucall_byte_t. */
 using byte_t = std::byte;
-static_assert(sizeof(byte_t) == sizeof(ucall_byte_t));
+static_assert(sizeof(byte_t) == sizeof(ucall_byte_t),
+              "C callers pass ucall_byte_t buffers that the library reads as byte_t");
 
 template <typename value_type_, typename allocator_type_>
 struct allocator_delete {
@@ -108,7 +109,8 @@ using allocated_ptr = std::unique_ptr<value_type_, allocator_delete<value_type_,
 template <typename value_type_, typename allocator_type_, typename... arguments_types_>
 allocated_ptr<value_type_, allocator_type_> allocate_unique(allocator_type_ const& allocator,
                                                             arguments_types_&&... arguments) noexcept {
-    static_assert(std::is_nothrow_constructible_v<value_type_, arguments_types_...>);
+    static_assert(std::is_nothrow_constructible_v<value_type_, arguments_types_...>,
+                  "construction follows the allocation in noexcept code, so a throw would leak the block");
     using deleter_t = allocator_delete<value_type_, allocator_type_>;
     typename deleter_t::allocator_t owner {allocator};
     auto* pointer = owner.allocate(1);
@@ -136,7 +138,7 @@ struct highest_kit<caps_, floor_, head_, tail_...> {
 };
 
 static_assert(st::cache_line_bytes_k == fu::default_alignment_k,
-              "SMASHTABLE_DEFAULT_ALIGNMENT and FORKUNION_DEFAULT_ALIGNMENT disagree");
+              "exchanges pad SmashTable stacks to ForkUnion's line, so both libraries must agree on its width");
 
 /** A native socket descriptor; Winsock handles require pointer width. A polling thread names
  *  itself by the identity its platform reads without entering the kernel; zero names no thread. */

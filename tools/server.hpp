@@ -19,7 +19,7 @@
 #include <span>             // `std::span`
 #include <string_view>      // `std::string_view`
 #include <thread>           // `std::this_thread::sleep_for`
-#include <utility>          // `std::move`
+#include <utility>          // `std::exchange`, `std::move`
 
 #include <fmt/format.h> // `fmt::print`, `fmt::format_to_n`, `fmt::format_to`, `fmt::basic_memory_buffer`
 
@@ -92,8 +92,9 @@ struct server_t {
         fmt::print(stderr, "{}{}{}\n", name, status.note ? ": " : "", status.note ? status.note : "");
         return false;
     }
-    static void health(request_t request) noexcept {
-        [[maybe_unused]] status_t const replied = std::move(request).reply(ucall_http_status_ok_k, {}, "ready\n");
+    static void health(ucall::server_t const& server, request_t request) noexcept {
+        [[maybe_unused]] status_t const replied = server.reply_content(std::move(request), ucall_http_status_ok_k, {},
+                                                                       "ready\n");
     }
     int init(int argc, char** argv, std::initializer_list<count_flag_t> counts = {}) {
         server_options_t options {.cpu_class_ceiling = ucall_cpu_class_serial_k};
@@ -212,7 +213,9 @@ struct server_t {
         server_t& application = *static_cast<server_t*>(context);
         status_t& status = application.statuses[index];
         if (index < application.event_loops) status = application.server.take_calls(index);
-        else status = application.batch_endpoints[index - application.event_loops].take_batches();
+        else
+            status = application.server.take_pooled_batches(
+                application.batch_endpoints[index - application.event_loops]);
         if (status.failed()) stop_requested = 1;
     }
 
@@ -238,7 +241,7 @@ struct server_t {
         if (fu_pool_unsafe_for_threads(pool, serve, this, &generation) != fu_success_k) return 1;
         while (!stop_requested) std::this_thread::sleep_for(std::chrono::milliseconds {100});
         server.stop();
-        fu_pool_unsafe_join(pool, generation);
+        fu_pool_unsafe_join(pool, std::exchange(generation, 0));
         // Every loop drained cleanly only when a signal, not a failure, stopped them.
         int result = exit_stopped_k;
         for (status_t const& polled : statuses)
@@ -276,6 +279,7 @@ struct server_t {
             {"bytes_read", "bytes read", &ucall_event_loop_statistics_t::bytes_read},
             {"file_window_overlaps", "file window overlaps", &ucall_event_loop_statistics_t::file_window_overlaps},
             {"linger_resets", "linger resets", &ucall_event_loop_statistics_t::linger_resets},
+            {"replies_timed_out", "timed-out replies", &ucall_event_loop_statistics_t::replies_timed_out},
             {"ready_passes", "ready passes", &ucall_event_loop_statistics_t::ready_passes},
             {"replied_dequeues", "replied dequeues", &ucall_event_loop_statistics_t::replied_dequeues},
             {"refused_requests", "refused requests", &ucall_event_loop_statistics_t::refused_requests},
@@ -312,7 +316,7 @@ struct server_t {
         }
         if (json) fmt::format_to(fmt::appender(row), "],\"batch_endpoints\":[");
         for (std::size_t index = 0; index != batch_endpoints.size(); ++index) {
-            auto [counters, counters_status] = batch_endpoints[index].statistics();
+            auto [counters, counters_status] = server.batch_endpoint_statistics(batch_endpoints[index]);
             if (!succeeded(counters_status)) return false;
             if (json)
                 fmt::format_to(fmt::appender(row),

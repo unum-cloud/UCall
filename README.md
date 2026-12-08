@@ -211,17 +211,18 @@ Select the backend and a CPU class ceiling in the server or client configuration
 The polling threads must support the picked CPU class; `serial` is a conservative choice when their capabilities differ from the initialization thread's.
 UCall creates no threads.
 
-Register server routes before polling.
+Register server routes from any thread until the first loop opens or the first stop; later registrations answer `ucall_status_contended_k`.
 `ucall_server_take_call()` advances one loop with a bounded wait; a zero timeout performs one nonblocking progress round.
 `ucall_server_take_calls()` drives that loop continuously until shutdown.
 Each loop has one application owner, and `ucall_server_stop()` can wake it from another thread.
-The first stop drains: listeners close, idle connections close, and every request already held gets its reply, announced as its connection's last.
+The first stop drains: listeners close, idle connections close, and every request already held gets its reply, announced as its connection's last, the loop answering 504 itself for those no handler replied to by the reply deadline.
 A second stop cuts the replies still in flight; there is no drain timeout.
 An interface takes a `listen_descriptor` in place of an address, accepting on a socket systemd or a supervisor passed in, TCP or AF_UNIX, and never closing it.
 Once an interface holds its whole connection budget, a new peer evicts the idle keep-alive connection that progressed least recently.
 A connection that has not yet carried a request is never idle in this sense, so it is never evicted: its peer may have sent that request already.
 With none idle, the new peer parks, and a second arrival evicts a connection whose finished reply sent nothing since the parking; connections waiting on a handler are never cut, and nothing is cut by a deadline.
-A server sets no deadlines on its peers; a client bounds its own calls with `timeout_microseconds`.
+A server sets no deadlines on its peers, only on its handlers: a request no reply claimed within `reply_timeout_microseconds`, 30 seconds unless set, is answered 504 by its loop, and a reply after that answers `ucall_status_already_exists_k`.
+A client bounds its own calls with `timeout_microseconds`.
 
 `ucall_client_call()` submits an exchange and returns its acceptance result.
 Each accepted call produces one final record through `ucall_client_take_completed()`, which drives I/O and retrieves completion batches.

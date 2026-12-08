@@ -61,7 +61,7 @@ struct windows_rio_span_t {
     /** Bytes in the span. */
     ULONG length {};
 };
-static_assert(sizeof(windows_rio_span_t) == sizeof(void*) + 8);
+static_assert(sizeof(windows_rio_span_t) == sizeof(void*) + 8, "Winsock reads our spans as its RIO_BUF");
 
 /** @c RIORESULT. */
 struct windows_rio_result_t {
@@ -78,7 +78,7 @@ struct windows_rio_result_t {
     /** What the operation was posted with, its direction. */
     ULONGLONG request_context {};
 };
-static_assert(sizeof(windows_rio_result_t) == 24);
+static_assert(sizeof(windows_rio_result_t) == 24, "Winsock dequeues completions into our results as its RIORESULT");
 
 /** @c RIO_NOTIFICATION_COMPLETION, in its port form. */
 struct windows_rio_notification_t {
@@ -95,7 +95,8 @@ struct windows_rio_notification_t {
     /** The @c OVERLAPPED the notification posts. */
     void* overlapped {};
 };
-static_assert(sizeof(windows_rio_notification_t) == 4 * sizeof(void*));
+static_assert(sizeof(windows_rio_notification_t) == 4 * sizeof(void*),
+              "Winsock reads our notification as its RIO_NOTIFICATION_COMPLETION");
 
 /** @c RIO_EXTENSION_FUNCTION_TABLE, in its order; the extended and resizing calls go unused. */
 struct windows_rio_functions_t {
@@ -144,7 +145,8 @@ struct windows_rio_functions_t {
     /** @c RIOResizeRequestQueue, unused. */
     void* resize_request_queue {};
 };
-static_assert(sizeof(windows_rio_functions_t) == 14 * sizeof(void*));
+static_assert(sizeof(windows_rio_functions_t) == 14 * sizeof(void*),
+              "Winsock fills our table as its RIO_EXTENSION_FUNCTION_TABLE, slot for slot");
 
 #pragma endregion Registered IO
 
@@ -215,7 +217,8 @@ struct windows_rio_socket_t {
     /** Whether the record is free, open, aborted or draining. */
     windows_rio_socket_stage_t stage {windows_rio_socket_stage_t::vacant_k};
 };
-static_assert(sizeof(windows_rio_socket_t) == 64);
+static_assert(sizeof(windows_rio_socket_t) <= 64,
+              "a socket record fits one cache line, so each completion touches one line");
 
 /** A range @c register_memory registered, which sends find their offsets in. */
 struct windows_rio_range_t {

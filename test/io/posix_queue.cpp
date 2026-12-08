@@ -7,6 +7,7 @@
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
+#include <limits>        // `std::numeric_limits`
 #include <unordered_map> // `std::unordered_map`
 
 #include "ucall/io/polled_file_reads.hpp" // `polled_file_reads`
@@ -95,6 +96,41 @@ void test_polled_file_reads() {
     reads.drain(settle);
     expect_true(!reads.in_flight() && landed.count(4) && landed[4] == 65536, "the drain left reads flying");
     ::close(file);
+
+    static_assert(sizeof(off_t) == 8, "the test writes past 2 GiB, which a 32-bit off_t cannot address");
+    int const sparse = ::open(scratch.name("sparse.bin").c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (!expect_true(sparse >= 0)) return;
+    constexpr std::uint64_t high_offset_k = (std::uint64_t {1} << 31) + 4096;
+    char const marker[8] = {'U', 'C', 'A', 'L', 'L', '6', '4', '!'};
+    ssize_t const written = ::pwrite(sparse, marker, sizeof(marker), static_cast<off_t>(high_offset_k));
+    expect_true(written == static_cast<ssize_t>(sizeof(marker)), "sparse write past 2 GiB landed {}", written);
+    std::byte single_high[sizeof(marker)] {};
+    expect_true(util::read_native_file(sparse, {single_high, sizeof(single_high)}, high_offset_k) ==
+                        static_cast<descriptor_t>(sizeof(marker)) &&
+                    std::memcmp(single_high, marker, sizeof(marker)) == 0,
+                "read_native_file missed sparse bytes past 2 GiB");
+    char vectored_high[sizeof(marker)] {};
+    io_vector_t high_vectors[2] = {{vectored_high, 4}, {vectored_high + 4, 4}};
+    expect_true(util::read_native_file_vectors(sparse, {high_vectors, 2}, high_offset_k) ==
+                        static_cast<descriptor_t>(sizeof(marker)) &&
+                    std::memcmp(vectored_high, marker, sizeof(marker)) == 0,
+                "read_native_file_vectors missed sparse bytes past 2 GiB");
+    std::memset(vectored_high, 0, sizeof(vectored_high));
+    landed.clear();
+    if (!reads.start(5, sparse, {high_vectors, 2}, high_offset_k, result)) landed[5] = result;
+    await_all();
+    expect_true(landed.count(5) && landed[5] == static_cast<descriptor_t>(sizeof(marker)) &&
+                    std::memcmp(vectored_high, marker, sizeof(marker)) == 0,
+                "polled_file_reads missed sparse bytes past 2 GiB");
+    constexpr std::uint64_t max_offset_k = static_cast<std::uint64_t>((std::numeric_limits<off_t>::max)());
+    constexpr std::uint64_t overflow_offset_k = (std::numeric_limits<std::uint64_t>::max)();
+    expect_true(util::read_native_file(sparse, {single_high, sizeof(single_high)}, overflow_offset_k) == -EOVERFLOW);
+    expect_true(util::read_native_file_vectors(sparse, {high_vectors, 2}, overflow_offset_k) == -EOVERFLOW);
+    expect_true(!reads.start(6, sparse, {high_vectors, 2}, overflow_offset_k, result) && result == -EOVERFLOW);
+    descriptor_t const near_limit_blocking = util::read_native_file_vectors(sparse, {high_vectors, 2},
+                                                                            max_offset_k - 3);
+    expect_true(!reads.start(7, sparse, {high_vectors, 2}, max_offset_k - 3, result) && result == near_limit_blocking);
+    ::close(sparse);
 }
 
 #endif // UCALL_OS_POSIX_

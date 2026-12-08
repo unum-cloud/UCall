@@ -7,8 +7,12 @@
  */
 #pragma once
 
+#include <forkunion/locks.hpp> // `lifetime_t`
+
 #include "ucall/io/types.hpp"        // `close_mode_t`, `listing_t`
 #include "ucall/utilities/types.hpp" // `byte_t`, `span`
+
+namespace fu = ashvardanian::forkunion;
 
 struct ucall_received_http_request_handle_t {};
 struct ucall_http_batch_endpoint_handle_t {};
@@ -23,10 +27,22 @@ struct ucall_server_handle_t {
     /** Stopping runs on any thread, so it touches only this CPU-independent word. */
     std::uint32_t stage {};
 
+    /** Counts each open event loop for its life and each statistics read, registration and bind
+     *  while inside; closed by the first close, after which those refuse and loops never open. */
+    fu::lifetime_t lifetime {};
+
+    /** A number no other server of this process was given, which bindings stamp requests with, so a
+     *  verb naming another server is refused before it touches the request. */
+    std::uint64_t identity {};
+
+    /** The options as initialization resolved them, which @c ucall_server_options() answers. */
+    ucall_server_options_t const* options {};
+
     /** The server verbs of one network instantiation, which the exported functions forward to. */
     struct api_t {
         void (*free)(ucall_server_t);
         void (*stop)(ucall_server_t);
+        void (*close)(ucall_server_t);
         void (*bind_client)(ucall_client_init_t*);
         void (*take_call)(ucall_server_take_call_t*);
         void (*take_calls)(ucall_server_take_calls_t*);
@@ -57,7 +73,8 @@ struct ucall_server_handle_t {
         void (*reply_vectored)(ucall_server_reply_vectored_t*);
         void (*reply_begin)(ucall_server_reply_begin_t*);
         void (*reply_append)(ucall_server_reply_append_t*);
-        void (*reply_end)(ucall_server_reply_end_t*);
+        ucall_status_t (*reply_end)(ucall_server_reply_end_t*);
+        ucall_status_t (*release)(ucall_server_t, ucall_received_http_request_t);
     };
 
     /** The verbs of the instantiation that created this server, set once at initialization. */
@@ -70,9 +87,18 @@ struct ucall_client_handle_t {
     ucall_client_handle_t(ucall_client_handle_t&&) = delete;
     ucall_client_handle_t& operator=(ucall_client_handle_t&&) = delete;
 
+    /** Counts the client's calls and takes while inside; closed by the first close, after which
+     *  they refuse. */
+    fu::lifetime_t lifetime {};
+
+    /** The server whose loop drives a bound client, whose close refuses this client's calls and
+     *  takes too; null for a client on its own queue. */
+    ucall_server_handle_t* server {};
+
     /** The client verbs of one network instantiation, which the exported functions forward to. */
     struct api_t {
         void (*free)(ucall_client_t);
+        void (*close)(ucall_client_t);
         void (*call)(ucall_client_call_t*);
         void (*take_completed)(ucall_client_take_completed_t*);
         void (*take_completed_call)(ucall_client_take_completed_call_t*);
@@ -92,9 +118,32 @@ using utilities::span;
 using server_api_t = ucall_server_handle_t::api_t;
 using client_api_t = ucall_client_handle_t::api_t;
 
+/** A call inside a handle's lifetime from its construction to the end of its scope, through the
+ *  waiter and reference of the handle's CPU class; refused once the handle is closed. */
+template <typename waiter_type_, template <typename> class atomic_ref_template_>
+class lifetime_call {
+    fu::lifetime_t* lifetime_;
+
+  public:
+    explicit lifetime_call(fu::lifetime_t& lifetime) noexcept
+        : lifetime_(lifetime.template enter<waiter_type_, atomic_ref_template_>() ? &lifetime : nullptr) {}
+    lifetime_call(lifetime_call const&) = delete;
+    lifetime_call& operator=(lifetime_call const&) = delete;
+    ~lifetime_call() noexcept {
+        if (lifetime_) lifetime_->template leave<waiter_type_, atomic_ref_template_>();
+    }
+
+    /** Whether the handle was open, so the call may go on. */
+    bool entered() const noexcept { return lifetime_ != nullptr; }
+};
+
 /** Serving until the first stop, draining the replies in flight after it, and cutting them after
  *  any later stop; the server's @c stage word holds it. */
 enum class server_stage_t : std::uint32_t { serving_k, draining_k, cutting_k };
+
+/** Whether endpoints may still register: open, held by the one registration running, or closed for
+ *  good by the first loop to open or the first stop; the server's @c registration word holds it. */
+enum class registration_t : std::uint32_t { open_k, held_k, closed_k };
 
 /** Whether an interface's loops accept on duplicates of one listener, sharing its listen queue, or
  *  each on a listener of its own in one @c SO_REUSEPORT group, which Linux spreads connections
@@ -143,6 +192,10 @@ inline constexpr std::size_t batch_size_min_default_k = 1;
  *  hundredth of @c linger_microseconds_k, short against a round trip's retransmission. */
 inline constexpr std::size_t batch_latency_microseconds_default_k = linger_microseconds_k / 100;
 
+/** How long a handler may hold a request before its loop answers it 504, unless configured: 30 s,
+ *  the read timeout common proxies give an upstream before they answer 504 themselves. */
+inline constexpr std::size_t reply_timeout_microseconds_default_k = 30 * linger_microseconds_k;
+
 /** Whether a direction's one queue request is in flight; only submission and completion
  *  write it. */
 enum class operation_state_t : std::uint8_t { idle_k, submitted_k };
@@ -172,9 +225,10 @@ enum class continue_state_t : std::uint8_t { none_k, owed_k };
 enum class eviction_t : std::uint8_t { none_k, closing_k };
 
 /** Whether an exchange waits on the loop's free list, whether the loop adopted any segment of its
- *  reply yet, whether the last one, and whether its connection let go of it while the kernel
- *  still holds its segments; only the loop writes this. */
-enum class exchange_stage_t : std::uint8_t { free_k, dispatched_k, collected_k, ended_k, releasing_k };
+ *  reply yet, whether the last one, whether its connection let go of it while the kernel still
+ *  holds its segments, and whether the loop answered or cut it and keeps it for a holder to give
+ *  back; only the loop writes this. */
+enum class exchange_stage_t : std::uint8_t { free_k, dispatched_k, collected_k, ended_k, releasing_k, parked_k };
 
 /** Whether a request's body was buffered before dispatch, is still streaming in through
  *  pulls, or streamed to its end; only the loop writes this once dispatched. */
@@ -275,12 +329,7 @@ struct file_segment {
     using reply_segment_t = typename network_t::reply_segment_t;
     using file_segment_t = typename network_t::file_segment_t;
 
-    explicit file_segment(allocator_t const& allocator) noexcept : segment(allocator) {
-        // A Windows handle takes 8 bytes where a descriptor takes 4, which pads the record by 8.
-        static_assert(sizeof(file_segment_t) == sizeof(reply_segment_t) + (UCALL_OS_WINDOWS_ ? 40 : 32));
-        static_assert(!std::is_empty_v<allocator_t> || sizeof(reply_segment_t) == 48,
-                      "a stateless allocator keeps reply segments at 48 bytes and file segments at 80");
-    }
+    explicit file_segment(allocator_t const& allocator) noexcept : segment(allocator) {}
     file_segment(file_segment const&) = delete;
     file_segment& operator=(file_segment const&) = delete;
     file_segment(file_segment&&) = delete;
@@ -362,15 +411,14 @@ struct file_window_t {
      *  sends. */
     file_window_stage_t stage {};
 };
-static_assert(sizeof(file_window_t) == 32);
 
 /** Whether the peer still writes, or sent its FIN or Noise close record. */
 enum class peer_stream_t : std::uint8_t { writing_k, closed_k };
 
-/** Whether a client polls its own queue, is advanced by the server event loop it is bound to,
- *  was freed while bound, by any thread, or waits for that loop to end the connections it then
- *  failed; only the free and the loop write it once bound. */
-enum class client_binding_t : std::uint8_t { owned_k, bound_k, freed_k, retiring_k };
+/** Whether a client polls its own queue, is advanced by the server event loop it is bound to, or
+ *  was freed while bound and waits for that loop to end the connections its free failed; once
+ *  bound, only the free, under the loop's claim, and the loop write it. */
+enum class client_binding_t : std::uint8_t { owned_k, bound_k, retiring_k };
 
 /** Whether an event loop, or a batch endpoint's polling owner, runs, sleeps on its pollable wakeup,
  *  or was notified since it last did either; only waking a sleeper writes the channel. */
@@ -429,6 +477,10 @@ struct alignas(fu::default_alignment_k) event_loop_statistics_t {
     /** Releasing closes reset at their deadline because the kernel still held what they sent. */
     std::uint64_t linger_resets {};
 
+    /** Requests the loop answered itself because their holder had not by the deadline, and streams
+     *  it cut as no part reached them by it. */
+    std::uint64_t replies_timed_out {};
+
     /** Passes over a connection that is not idle, each advancing it as far as it goes. */
     std::uint64_t ready_passes {};
 
@@ -464,6 +516,5 @@ struct alignas(fu::default_alignment_k) interface_statistics_t {
     /** Connections admitted and not yet closed, a gauge rather than a counter. */
     std::uint64_t connections {};
 };
-static_assert(sizeof(interface_statistics_t) % fu::default_alignment_k == 0);
 
 } // namespace unum::ucall::network

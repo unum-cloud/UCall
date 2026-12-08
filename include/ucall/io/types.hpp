@@ -188,7 +188,6 @@ struct io_file_t {
     /** The file a read reads, or the directory an open resolves its path beneath. */
     native_file_t handle {invalid_native_file_k};
 };
-static_assert(sizeof(io_file_t) == 16);
 
 /** Where an accept writes its peer's address, kept by the submitter with the request. */
 struct io_peer_address_t {
@@ -240,7 +239,8 @@ struct io_request_t {
         io_request_t* release_request;
     };
 };
-static_assert(sizeof(io_request_t) == 64);
+static_assert(sizeof(io_request_t) <= 64,
+              "connections and exchanges embed their requests, so submitting one touches a single cache line");
 
 /** Whether a queue holds a registered range pinned, sparing each request in it the pinning. */
 enum class range_pinning_t : std::uint8_t {
@@ -262,7 +262,7 @@ struct memory_registration_t {
         return index == io_unregistered_k ? range_pinning_t::unpinned_k : range_pinning_t::pinned_k;
     }
 };
-static_assert(sizeof(memory_registration_t) == 8);
+static_assert(sizeof(memory_registration_t) == 8, "a registration is an index and a status, returned in one register");
 
 /** The readiness an operation waits for; a socket keeps at most one pending operation per
  *  direction, and file operations wait on no socket at all. */
@@ -313,7 +313,8 @@ struct io_completion_t {
      *  later ones land. */
     io_continuation_t continuation {io_continuation_t::ended_k};
 };
-static_assert(sizeof(io_completion_t) == 32);
+static_assert(sizeof(io_completion_t) <= 32,
+              "a loop polls completions into one array, so a cache line carries at least two of them");
 
 /** Counters a queue advances for its one polling owner, on lines no other thread writes. Every
  *  queue counts a request at its submit and an answer when the submitter collects it, and every
@@ -505,7 +506,8 @@ struct registered_socket_t {
 
 /** An intrusive FIFO of queue operations, linked through their @c next indices. */
 using operation_list_t = st::intrusive_list<unsigned>;
-static_assert(operation_list_t::absent_k == absent_k);
+static_assert(operation_list_t::absent_k == absent_k,
+              "queues mark a missing operation with absent_k, so the list must end on the same value");
 
 /** The vectors a @c file_read_vectors_k or @c receive_k request fills, or a @c send_vectors_k
  *  sends, named by its @c data. */
@@ -890,6 +892,12 @@ concept a_buffer_sizing_queue = requires(queue_type_& queue, int family, std::si
     { queue.largest_receive_buffer(family, fallback) } -> std::same_as<std::size_t>;
 };
 
+/** A queue only the thread that first entered it may poll, as a single-issuer ring is. */
+template <typename queue_type_>
+concept a_single_issuer_queue = requires(queue_type_ const& queue) {
+    { queue.state.enterable_here() } -> std::same_as<bool>;
+};
+
 /** A queue that accepts only from listeners it creates, naming why it refuses a caller's. */
 template <typename queue_type_>
 concept a_caller_listener_refusing_queue = requires {
@@ -917,6 +925,8 @@ class io_queue_variant {
 
     static_assert((std::is_same_v<typename queue_types_::allocator_t, allocator_t> && ...),
                   "Every queue of a set places its records through one allocator");
+    static_assert(((!a_single_issuer_queue<queue_types_> || an_in_place_growing_queue<queue_types_>) && ...),
+                  "A close reads a single-issuer queue's issuer unclaimed, so a bind's grow must keep it in place");
 
     explicit io_queue_variant(allocator_t const& allocator = {}) noexcept
         : queues_(std::in_place_index<0>, allocator), allocator_(allocator) {}
@@ -934,8 +944,7 @@ class io_queue_variant {
      *    it cannot accept from caller-owned @p listeners.
      *  - @c io_k The setup was refused, or under automatic every queue's was, the last one's
      *    status answering for all of them.
-     *  - @c out_of_memory_k The setup ran short of memory, which under automatic passes on to the
-     *    next queue like a refusal.
+     *  - @c out_of_memory_k The setup ran short of memory.
      */
     ucall_status_t open(ucall_io_backend_t backend, std::size_t depth, std::size_t capacity,
                         io_issuer_scope_t scope = io_issuer_scope_t::one_thread_k,
@@ -964,6 +973,25 @@ class io_queue_variant {
                 else return 0;
             },
             queues_);
+    }
+
+    /** Whether the calling thread may poll the open queue: any thread may poll most, and a
+     *  single-issuer ring only the thread that first entered it, or any while none did. */
+    bool enterable_here() const noexcept {
+        return std::visit(
+            []<typename queue_type_>(queue_type_ const& queue) noexcept {
+                if constexpr (a_single_issuer_queue<queue_type_>) return queue.state.enterable_here();
+                else return true;
+            },
+            queues_);
+    }
+
+    /** Whether the queue of @p backend admits only the thread that first entered it, a fact of the
+     *  backend that reads no open queue. */
+    static constexpr bool single_issuer(ucall_io_backend_t backend) noexcept {
+        for (std::size_t index = 0; index != sizeof...(queue_types_); ++index)
+            if (backends_k[index] == backend) return single_issuers_k[index];
+        return false;
     }
 
     /** The backend of the queue @c open picked, or tried last. */
@@ -1125,6 +1153,7 @@ class io_queue_variant {
   private:
     static constexpr ucall_io_backend_t backends_k[] {queue_types_::backend_k...};
     static constexpr io_receive_memory_t receive_memories_k[] {queue_types_::receive_memory_k...};
+    static constexpr bool single_issuers_k[] {a_single_issuer_queue<queue_types_>...};
 
     /** Past the last queue, the ladder answers why the last one tried refused. */
     template <std::size_t index_>

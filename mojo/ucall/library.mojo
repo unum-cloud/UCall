@@ -31,12 +31,15 @@ from ucall.client import (
 )
 from ucall.server import (
     RequestCount,
+    RequestRelease,
     RequestVerb,
     ServerAddHttpBatchEndpoint,
     ServerAddHttpEndpoint,
     ServerBatchEndpointStatistics,
     ServerEventLoopStatistics,
+    ServerIdentity,
     ServerInit,
+    ServerOptionsOf,
     ServerReplyAppend,
     ServerReplyBegin,
     ServerReplyContent,
@@ -167,6 +170,10 @@ struct Symbols:
     """`ucall_server_free`."""
     var server_stop: Release
     """`ucall_server_stop`."""
+    var server_identity: ServerIdentity
+    """`ucall_server_identity`."""
+    var server_options: ServerOptionsOf
+    """`ucall_server_options`."""
     var server_take_call: ServerTakeCall
     """`ucall_server_take_call`."""
     var server_take_calls: ServerTakeCalls
@@ -229,6 +236,8 @@ struct Symbols:
     """`ucall_server_reply_append`."""
     var server_reply_end: ServerReplyEnd
     """`ucall_server_reply_end`."""
+    var server_release: RequestRelease
+    """`ucall_server_release`."""
 
     var client_init: ClientInit
     """`ucall_client_init`."""
@@ -281,6 +290,8 @@ struct Symbols:
         self.server_init = _resolve[ServerInit](handle, "ucall_server_init")
         self.server_free = _resolve[Release](handle, "ucall_server_free")
         self.server_stop = _resolve[Release](handle, "ucall_server_stop")
+        self.server_identity = _resolve[ServerIdentity](handle, "ucall_server_identity")
+        self.server_options = _resolve[ServerOptionsOf](handle, "ucall_server_options")
         self.server_take_call = _resolve[ServerTakeCall](handle, "ucall_server_take_call")
         self.server_take_calls = _resolve[ServerTakeCalls](handle, "ucall_server_take_calls")
         self.server_event_loop_statistics = _resolve[ServerEventLoopStatistics](
@@ -329,6 +340,7 @@ struct Symbols:
         self.server_reply_begin = _resolve[ServerReplyBegin](handle, "ucall_server_reply_begin")
         self.server_reply_append = _resolve[ServerReplyAppend](handle, "ucall_server_reply_append")
         self.server_reply_end = _resolve[ServerReplyEnd](handle, "ucall_server_reply_end")
+        self.server_release = _resolve[RequestRelease](handle, "ucall_server_release")
 
         self.client_init = _resolve[ClientInit](handle, "ucall_client_init")
         self.client_free = _resolve[Release](handle, "ucall_client_free")

@@ -2,8 +2,9 @@
  *  @file cpp/test.cpp
  *  @author Ash Vardanian
  *  @date November 18, 2026
- *  @brief The C++ interface over a loopback server: a greeting round trip with a polling thread,
- *      and a file reply awaited through a fixed ring of posted polls on one thread.
+ *  @brief The C++ interface over a loopback server: a greeting round trip polled from a ForkUnion
+ *      pool, then a file reply and a streamed upload, each awaited on one thread through a fixed
+ *      ring of posted polls.
  *
  *  @c --source-directory, overriding @c UCALL_SOURCE_DIRECTORY, names the directory holding this
  *  suite's build script, which the file reply serves and the suite reads back to compare. The
@@ -17,14 +18,17 @@
 #include <cstring> // `std::strncmp`
 
 #include <array>       // `std::array`
-#include <chrono>      // `std::chrono::milliseconds`
+#include <chrono>      // `std::chrono::milliseconds`, `std::chrono::steady_clock`
 #include <coroutine>   // `std::suspend_never`
+#include <string>      // `std::string`
 #include <string_view> // `std::string_view`
-#include <thread>      // `std::thread`
+
+#include <forkunion/forkunion.hpp> // `fu::topology_t`, `fu::pool_t`
 
 #include "ucall/ucall.hpp"
 
 namespace uc = unum::ucall;
+namespace fu = ashvardanian::forkunion;
 
 /** The text of a setting: its @p flag when given, else its environment @p variable , else null. */
 inline char const* setting_text(int argc, char** argv, char const* variable, std::string_view flag) noexcept {
@@ -103,15 +107,32 @@ static std::string_view url_of(std::array<char, 128>& url, std::string_view addr
     return {url.data(), static_cast<std::size_t>(length)};
 }
 
-/** Answers each request with what it holds, so routes register a member with its object. */
+/** Drives event loop @p thread of the server @p context names, one pool thread per loop. */
+static void serve(void* context, std::size_t thread, std::size_t) noexcept {
+    check(static_cast<uc::server_t const*>(context)->take_calls(thread), "polling");
+}
+
+/** Spawns @p pool with one caller-exclusive thread per loop of @p server and starts polling them,
+ *  answering the dispatch the caller joins once it stopped the server. */
+static fu_generation_t serve_on(fu::pool_t& pool, uc::server_t& server) {
+    fu::topology_t topology;
+    check(!fu::failed(topology.harvest()), "harvesting the topology");
+    check(!fu::failed(pool.spawn(topology, server.event_loops(), fu::caller_exclusive_k)), "spawning the pool");
+    fu_generation_t serving = 0;
+    check(!fu::failed(pool.unsafe_for_threads(serve, &server, serving)), "dispatching the loops");
+    return serving;
+}
+
+/** Answers each request with what it holds, so endpoints register a member with its object. */
 struct echo_service_t {
     std::size_t answered = 0;
 
-    void echo_query(uc::request_t request) noexcept {
-        auto [query, query_status] = request.query_string();
+    void echo_query(uc::server_t const& server, uc::request_t request) noexcept {
+        auto [query, query_status] = server.request_query(request);
         if (query_status.failed()) return;
         ++answered;
-        [[maybe_unused]] uc::status_t const replied = std::move(request).reply(ucall_http_status_ok_k, {}, query);
+        [[maybe_unused]] uc::status_t const replied = server.reply_content(std::move(request), ucall_http_status_ok_k,
+                                                                           {}, query);
     }
 };
 
@@ -132,22 +153,22 @@ static_assert(!uc::a_log_handler<counting_log_handler_t>, "a stateful log handle
 /** Counts the requests it answered, which no two polling loops may do at once. */
 struct counting_request_handler_t {
     std::size_t answered = 0;
-    void operator()(uc::request_t) noexcept { ++answered; }
+    void operator()(uc::server_t const&, uc::request_t) noexcept { ++answered; }
 };
 static_assert(!uc::a_request_handler<counting_request_handler_t>,
-              "a stateful route handler races across polling loops");
+              "a stateful endpoint handler races across polling loops");
 
-static void greet(uc::request_t request) noexcept {
-    auto [name, name_status] = request.path_parameter("name");
+static void greet(uc::server_t const& server, uc::request_t request) noexcept {
+    auto [name, name_status] = server.request_path_parameter(request, "name");
     if (name_status.failed()) return;
     ucall_reply_part_t const parts[] {uc::bytes_part("Hello, "), uc::bytes_part(name)};
     uc::deferred<> sent; // final on return, as the parts are bytes alone
-    [[maybe_unused]] uc::status_t const replied = std::move(request).reply_parts(ucall_http_status_ok_k, {}, parts,
-                                                                                 sent);
+    [[maybe_unused]] uc::status_t const replied = server.reply_vectored(std::move(request), ucall_http_status_ok_k, {},
+                                                                        parts, sent);
 }
 
-static void greet_batch(uc::batch_t batch) noexcept {
-    for (uc::request_t request : batch) greet(std::move(request));
+static void greet_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
+    for (uc::request_t request : batch) greet(server, std::move(request));
 }
 
 static void test_greeting_round_trip() {
@@ -164,7 +185,8 @@ static void test_greeting_round_trip() {
     check(domain_status, "reading the memory domain");
     check(domain == -1, "reporting no memory domain for loopback");
 
-    std::thread polling([&server] { check(server.take_calls(0), "polling"); });
+    fu::pool_t pool;
+    fu_generation_t const serving = serve_on(pool, server);
     auto [client, client_status] = uc::client_t::make({.max_concurrent_connections = 2});
     check(client_status, "starting the client");
     std::array<char, 128> greeting_url {};
@@ -196,7 +218,7 @@ static void test_greeting_round_trip() {
     check(taken == 1 && service.answered == 2, "answering both echoes once");
 
     server.stop();
-    polling.join();
+    pool.unsafe_join(serving);
     auto [statistics, statistics_status] = server.event_loop_statistics(0);
     check(statistics_status, "reading statistics");
     check(statistics.requests == 3, "counting three requests");
@@ -217,6 +239,27 @@ static void test_pre_shared_key_refusals() {
     std::printf("passed pre-shared key refusals\n");
 }
 
+/** The server refuses what it cannot take: a negative reply timeout, an empty request as
+ *  uninitialized, and a batch endpoint of another server, until that server moves into it. */
+static void test_handle_refusals() {
+    uc::interface_t const interfaces[] {{.address = "127.0.0.1:0"}};
+    auto [negative, negative_status] = uc::server_t::make(interfaces, {.reply_timeout = std::chrono::microseconds(-1)});
+    check(negative_status == uc::status_code_t::invalid_argument_k, "refusing a negative reply timeout");
+    auto [server, server_status] = uc::server_t::make(interfaces);
+    check(server_status, "starting the server");
+    auto [other, other_status] = uc::server_t::make(interfaces);
+    check(other_status, "starting the other server");
+    check(server.request_path(uc::request_t {}).status == uc::status_code_t::uninitialized_k,
+          "reading an empty request as uninitialized");
+    auto [batch, batch_status] = other.add_http_pooled_batch_endpoint<greet_batch>("/batch", ucall_verb_get_k, {});
+    check(batch_status, "batching on the other server");
+    check(server.batch_endpoint_statistics(batch).status == uc::status_code_t::invalid_argument_k,
+          "refusing the other server's endpoint");
+    server = std::move(other);
+    check(server.batch_endpoint_statistics(batch).status, "reading the endpoint of the server moved in");
+    std::printf("passed handle refusals\n");
+}
+
 /** A hybrid IK interface with a pre-shared key answers its holders and fails other handshakes. */
 static void test_pre_shared_key_round_trip() {
     auto [server_keys, server_keys_status] = uc::noise_key_generate();
@@ -234,7 +277,8 @@ static void test_pre_shared_key_round_trip() {
     check(server.get<&echo_service_t::echo_query>("/echo", service), "routing the echo");
     auto [address, address_status] = server.address(0);
     check(address_status, "reading the address");
-    std::thread polling([&server] { check(server.take_calls(0), "polling"); });
+    fu::pool_t pool;
+    fu_generation_t const serving = serve_on(pool, server);
     auto [client, client_status] = uc::client_t::make({.max_concurrent_connections = 2});
     check(client_status, "starting the client");
     std::array<char, 128> url {};
@@ -255,15 +299,17 @@ static void test_pre_shared_key_round_trip() {
     check(classical_status.failed(), "failing another key exchange's handshake");
     check(service.answered == 1, "answering no mismatched call");
     server.stop();
-    polling.join();
+    pool.unsafe_join(serving);
     std::printf("passed pre-shared key round trip\n");
 }
 
-static detached_t send_build_script(uc::request_t request, test_loop_t& loop, uc::status_t& sent_status) {
+static detached_t send_build_script(uc::server_t const& server, uc::request_t request, test_loop_t& loop,
+                                    uc::status_t& sent_status) {
     ucall_reply_part_t const parts[] {
         uc::path_part({.directory_index = 0, .relative_path = uc::bytes_view("CMakeLists.txt")})};
     uc::deferred<> sent;
-    check(std::move(request).reply_parts(ucall_http_status_ok_k, {}, parts, sent), "queueing the file reply");
+    check(server.reply_vectored(std::move(request), ucall_http_status_ok_k, {}, parts, sent),
+          "queueing the file reply");
     check(sent.status() == uc::status_code_t::deferred_k, "deferring the file reply");
     sent_status = co_await sent.wait(loop);
 }
@@ -289,8 +335,9 @@ static void test_awaited_file_reply(char const* directory) {
     check(server_status, "starting the file server");
     test_loop_t loop;
     uc::status_t sent_status {uc::status_code_t::deferred_k};
-    auto send = [&loop, &sent_status](uc::request_t request) noexcept {
-        send_build_script(std::move(request), loop, sent_status);
+    // The coroutine outlives the call, so it answers through the owner, not the callback's server.
+    auto send = [&server, &loop, &sent_status](uc::server_t const&, uc::request_t request) noexcept {
+        send_build_script(server, std::move(request), loop, sent_status);
     };
     check(server.get("/script", send), "routing the file");
     auto [address, address_status] = server.address(0);
@@ -327,7 +374,8 @@ static void test_local_batch() {
     auto [server, server_status] = uc::server_t::make(interfaces);
     check(server_status, "starting the batching server");
     uc::batching_t const batching {.min_batch_size = 2, .max_batch_size = 2};
-    auto [endpoint, endpoint_status] = server.local_batch<greet_batch>("/pair/{name}", ucall_verb_get_k, batching);
+    auto [endpoint, endpoint_status] = server.add_http_local_batch_endpoint<greet_batch>("/pair/{name}",
+                                                                                         ucall_verb_get_k, batching);
     check(endpoint_status, "batching locally");
     auto [address, address_status] = server.address(0);
     check(address_status, "reading the address");
@@ -351,10 +399,95 @@ static void test_local_batch() {
             ++taken;
         }
     }
-    auto [statistics, statistics_status] = endpoint.statistics();
+    auto [statistics, statistics_status] = server.batch_endpoint_statistics(endpoint);
     check(statistics_status, "reading the batch statistics");
     check(statistics.batches == 1 && statistics.requests == 2, "firing one batch of two");
     std::printf("passed local batch\n");
+}
+
+/** What a stored upload left behind: the bytes and the pulls it took. */
+struct stored_upload_t {
+    std::size_t received_bytes = 0, chunks = 0;
+    bool answered = false;
+};
+
+/** Pulls @p upload's body chunk by chunk, awaiting each on @p loop between the server's rounds,
+ *  then streams back how many bytes arrived. */
+static detached_t store(uc::server_t const& server, uc::request_t upload, test_loop_t& loop, stored_upload_t& stored) {
+    uc::deferred<std::string_view> pulled;
+    for (;;) {
+        check(server.request_body_chunk(upload, pulled), "pulling the upload");
+        auto [chunk, chunk_status] = co_await pulled.wait(loop);
+        check(chunk_status, "receiving the upload");
+        if (chunk.empty()) break;
+        stored.received_bytes += chunk.size();
+        ++stored.chunks;
+    }
+    std::array<char, 24> total {};
+    int const length = std::snprintf(total.data(), total.size(), "%zu", stored.received_bytes);
+    ucall_bytes_view_t const headers[] {uc::bytes_view("content-type: text/plain")};
+    ucall_reply_part_t const parts[] {uc::bytes_part({total.data(), static_cast<std::size_t>(length)})};
+    uc::deferred<> sent;
+    auto [stream, stream_status] = server.reply_begin(std::move(upload), ucall_http_status_ok_k, headers, sent);
+    check(stream_status, "beginning the upload's reply");
+    check(server.reply_append(stream, parts), "appending the byte count");
+    check(server.reply_end(std::move(stream)), "ending the upload's reply");
+    check(co_await sent.wait(loop), "sending the upload's reply");
+    stored.answered = true;
+}
+
+/** A 1 MiB upload to a streamed endpoint: its handler only hands the request over, and a coroutine
+ *  pulls the body across the loop's rounds, then streams back its byte count. */
+static void test_awaited_streamed_upload() {
+    constexpr std::size_t upload_bytes_k = 1 << 20;
+    uc::interface_t const interfaces[] {{.address = "127.0.0.1:0"}};
+    auto [server, server_status] = uc::server_t::make(interfaces);
+    check(server_status, "starting the upload server");
+    uc::request_t handed;
+    std::size_t handed_count = 0;
+    auto hand = [&handed, &handed_count](uc::server_t const&, uc::request_t upload) noexcept {
+        handed = std::move(upload);
+        ++handed_count;
+    };
+    check(server.add_http_endpoint("/upload", ucall_verb_post_k, hand, ucall_body_delivery_streamed_k),
+          "routing the upload");
+    auto [address, address_status] = server.address(0);
+    check(address_status, "reading the address");
+    auto [client, client_status] = uc::client_t::make({.max_concurrent_connections = 1, .server = &server});
+    check(client_status, "binding the client");
+    std::string const body(upload_bytes_k, 'u');
+    std::array<char, 128> url {};
+    check(client.submit({.verb = ucall_verb_post_k, .url = url_of(url, address, "/upload"), .body = body}, nullptr),
+          "submitting the upload");
+
+    test_loop_t loop;
+    stored_upload_t stored;
+    std::size_t stored_count = 0;
+    std::array<ucall_completed_call_t, 1> storage {};
+    uc::completed_t completed {};
+    std::size_t taken = 0;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (taken == 0 || !stored.answered) {
+        check(std::chrono::steady_clock::now() < deadline, "finishing the upload in time");
+        check(server.take_call(0, std::chrono::milliseconds(1)), "polling the upload server");
+        // Coroutines start and resume between rounds, where no pull meets the loop's claim.
+        if (stored_count != handed_count) {
+            store(server, std::move(handed), loop, stored);
+            ++stored_count;
+        }
+        loop.run();
+        if (taken != 0) continue;
+        auto [finished, finished_status] = client.take_completed(storage, std::chrono::microseconds(0));
+        check(finished_status, "taking the upload completion");
+        taken = finished.size();
+        if (taken != 0) completed = finished.take(0);
+    }
+    check(stored.received_bytes == upload_bytes_k, "pulling every byte of the upload");
+    check(stored.chunks > 1, "pulling the upload across rounds");
+    auto [response, response_status] = std::move(completed.response);
+    check(response_status, "the upload call");
+    check(body_of(response) == "1048576", "answering the upload's byte count");
+    std::printf("passed awaited streamed upload\n");
 }
 
 /** A stand-in for the library that finishes one call after a few turns of the loop. */
@@ -425,13 +558,16 @@ static bool test_routes_and_network() {
     auto [server, server_status] = uc::server_t::make(interfaces);
     check(server_status, "starting the probing server");
     echo_service_t service;
-    auto echo = [&service](uc::request_t request) noexcept { service.echo_query(std::move(request)); };
+    auto echo = [&service](uc::server_t const& server, uc::request_t request) noexcept {
+        service.echo_query(server, std::move(request));
+    };
     check(server.get<greet>("/hello/{name}"), "routing a function");
     check(server.post<&echo_service_t::echo_query>("/echo", service), "routing a member");
     check(server.put("/echo", echo), "routing a callable");
     check(server.get<greet>("/hello/{name}") == uc::status_code_t::already_exists_k, "refusing a second route");
     uc::batching_t const batching {};
-    auto [batch, batch_status] = server.pooled_batch<greet_batch>("/batch/{name}", ucall_verb_get_k, batching);
+    auto [batch, batch_status] = server.add_http_pooled_batch_endpoint<greet_batch>("/batch/{name}", ucall_verb_get_k,
+                                                                                    batching);
     check(batch_status, "batching a function");
     auto [client, client_status] = uc::client_t::make({.max_concurrent_connections = 1});
     check(client_status, "starting the probing client");
@@ -446,6 +582,7 @@ int main(int argc, char** argv) {
     test_names_and_keys();
     test_awaited_late_call();
     test_pre_shared_key_refusals();
+    test_handle_refusals();
     if (!test_routes_and_network()) {
         std::printf("skipped the round trips, which the stand-in does not serve\n");
         return 0;
@@ -454,6 +591,7 @@ int main(int argc, char** argv) {
     test_pre_shared_key_round_trip();
     char const* source_directory = setting_text(argc, argv, "UCALL_SOURCE_DIRECTORY", "--source-directory");
     test_awaited_file_reply(source_directory ? source_directory : "cpp");
+    test_awaited_streamed_upload();
     test_local_batch();
     return 0;
 }

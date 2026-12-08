@@ -1,12 +1,17 @@
 # The CPython extension `ucall.lib`, which `scikit-build-core` drives from `pyproject.toml`.
 
-find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
+# scikit-build-core names the stable-ABI component for GIL interpreters and leaves it empty for free-threaded ones.
+find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.Module ${SKBUILD_SABI_COMPONENT})
+if (SKBUILD_SABI_VERSION)
+    set(ucall_python_sabi_ USE_SABI ${SKBUILD_SABI_VERSION})
+endif ()
 
 # Module glue first, then the shared vocabulary, then one file per header of the C interface, then JSON.
 python_add_library(
     ucall_python
     MODULE
     WITH_SOABI
+    ${ucall_python_sabi_}
     lib.c
     types.c
     server.c
@@ -24,7 +29,7 @@ set_target_properties(
                LINKER_LANGUAGE CXX
 )
 # Typed handlers, their replies and client calls convert JSON through yyjson.
-target_link_libraries(ucall_python PRIVATE ucall_static yyjson::yyjson)
+target_link_libraries(ucall_python PRIVATE ucall::static yyjson::yyjson)
 # The module's one export is its init function; the archives linked inside, UCall's own and its siblings', keep their
 # symbols to themselves.
 set_target_properties(ucall_python PROPERTIES VISIBILITY_INLINES_HIDDEN ON)

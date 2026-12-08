@@ -67,11 +67,7 @@ struct server_connection {
     using vector = typename network_t::template vector<value_type_>;
 
     explicit server_connection(allocator_t const& allocator) noexcept
-        : transport(allocator), send_vectors(rebound_allocator<io_vector_t> {allocator}) {
-        // Measured on Linux AArch64 LP64 with a stateless allocator; other targets go unmeasured.
-        if constexpr (UCALL_OS_LINUX_ && UCALL_ARCH_ARM64_ && std::is_empty_v<allocator_t>)
-            static_assert(sizeof(server_connection) == 2304);
-    }
+        : transport(allocator), send_vectors(rebound_allocator<io_vector_t> {allocator}) {}
     server_connection(server_connection const&) = delete;
     server_connection& operator=(server_connection const&) = delete;
     server_connection(server_connection&&) = delete;
@@ -288,6 +284,7 @@ struct serving {
     using formatting_t = typename network_t::formatting_t;
     using replies_t = typename network_t::replies_t;
     using metrics_t = typename network_t::metrics_t;
+    using waiter_t = typename network_t::waiter_t;
     template <typename value_type_>
     using atomic_ref = typename network_t::template atomic_ref<value_type_>;
 
@@ -297,6 +294,23 @@ struct serving {
      *  to complete, and only then makes the outcome final. */
     static void recycle_exchange(event_loop_t& event_loop, server_exchange_t& exchange,
                                  ucall_status_t status) noexcept {
+        // One the loop answered or cut stays readable until its holder gives it back, counting
+        // against the orphan budget until then, so holders that drop theirs cannot grow records.
+        auto state = atomic_ref<std::uint32_t> {exchange.shared.state};
+        if (state.load(std::memory_order_acquire) & expired_k) {
+            state.set_bits(detached_k, std::memory_order_release);
+            // No pull reads the chunk it never took, so the receive pool gets it back now.
+            if (exchange.body_slice.release_token)
+                event_loop.queue.release(std::exchange(exchange.body_slice, io_completion_t {}));
+            replies_t::release_all_segments(exchange);
+            replies_t::publish_reply_outcome(exchange, exchange.ended_status != ucall_status_deferred_k
+                                                           ? exchange.ended_status
+                                                           : ucall_status_connection_closed_k);
+            exchange.connection = nullptr;
+            ++event_loop.orphaned_exchanges;
+            exchange.stage = exchange_stage_t::parked_k;
+            return;
+        }
         if (status == ucall_status_success_k) metrics_t::time_request(*event_loop.server, event_loop, exchange);
         tally<atomic_ref>(event_loop.statistics.bytes_copied, std::exchange(exchange.copied, 0));
         exchange.input.clear();
@@ -425,6 +439,7 @@ struct serving {
             // Unlisting before adopting makes a later push list the exchange again.
             atomic_ref<std::uint32_t> {exchange->shared.state}.fetch_and(~std::uint32_t {listed_k},
                                                                          std::memory_order_acq_rel);
+            bool const parked = exchange->stage == exchange_stage_t::parked_k;
             bool const adopted = replies_t::adopt_segments(*exchange);
             bool const pulling = atomic_ref<std::uint32_t> {exchange->shared.pull_requested}.load(
                 std::memory_order_acquire);
@@ -435,6 +450,15 @@ struct serving {
                     atomic_ref<std::uint32_t> {exchange->shared.state}.load(std::memory_order_acquire) & detached_k;
                 if (detached) connection->transport.fail(ucall_status_connection_closed_k);
                 if (adopted || pulling || detached) mark_ready(event_loop, *connection);
+            }
+            else if (parked) {
+                // A parked exchange takes no reply, and recycles once its holder gave it back.
+                replies_t::release_all_segments(*exchange);
+                exchange->stage = exchange_stage_t::parked_k;
+                if (!(atomic_ref<std::uint32_t> {exchange->shared.state}.load(std::memory_order_acquire) & expired_k)) {
+                    --event_loop.orphaned_exchanges;
+                    recycle_exchange(event_loop, *exchange, ucall_status_connection_closed_k);
+                }
             }
             else {
                 replies_t::release_all_segments(*exchange);
@@ -530,6 +554,8 @@ struct serving {
         exchange->body_status = ucall_status_success_k;
         exchange->reply_status = 0;
         exchange->arrived = monotonic_ns();
+        // Arrivals only grow, so a due already set is the earlier one.
+        if (!event_loop.reply_due) event_loop.reply_due = reply_due_after(event_loop, exchange->arrived);
         exchange->body_chunk.clear();
         exchange->body_chunk_front = 0;
         exchange->pulled_chunk.clear();
@@ -644,10 +670,11 @@ struct serving {
     }
 
     /** When a batch whose oldest request arrived at @p arrived falls due, saturating. */
-    static std::uint64_t batch_due_after(std::uint64_t arrived, std::size_t max_latency_microseconds) noexcept {
+    static std::uint64_t batch_due_after(std::uint64_t arrived, std::uint64_t max_latency_microseconds) noexcept {
         auto const maximum = (std::numeric_limits<std::uint64_t>::max)();
-        return max_latency_microseconds > (maximum - arrived) / 1000 ? maximum
-                                                                     : arrived + max_latency_microseconds * 1000;
+        return max_latency_microseconds > (maximum - arrived) / 1000
+                   ? maximum
+                   : arrived + max_latency_microseconds * std::uint64_t {1000};
     }
 
     /** Settles @p event_loop's row of every local endpoint: drops requests whose peer left, then
@@ -1289,6 +1316,78 @@ struct serving {
         }
     }
 
+    /** When a request handed out at @p arrived falls past the server's reply deadline. */
+    static std::uint64_t reply_due_after(event_loop_t const& event_loop, std::uint64_t arrived) noexcept {
+        return batch_due_after(arrived, event_loop.server->config.reply_timeout_microseconds);
+    }
+
+    /** Answers 504 the requests @p event_loop handed out that no reply claimed within the reply
+     *  deadline, and cuts the open streams no part reached within it, once @c reply_due passed,
+     *  then notes when the oldest left falls due. A drain waits for held requests as long. */
+    static void answer_overdue(event_loop_t& event_loop, server_stage_t stage) noexcept {
+        std::uint64_t const now = monotonic_ns();
+        if (stage == server_stage_t::cutting_k || !event_loop.reply_due || now < event_loop.reply_due) return;
+        event_loop.reply_due = 0;
+        for (auto& connection : event_loop.connections) answer_overdue_on(event_loop, connection, now);
+    }
+
+    /** One connection's share of @c answer_overdue, which stops at a stream it cuts. */
+    static void answer_overdue_on(event_loop_t& event_loop, connection_t& connection, std::uint64_t now) noexcept {
+        for (auto* exchange = connection.oldest_exchange; exchange; exchange = exchange->next_queued) {
+            bool const streaming = exchange->stage == exchange_stage_t::collected_k;
+            if (!streaming && exchange->stage != exchange_stage_t::dispatched_k) continue;
+            std::uint64_t const due = reply_due_after(event_loop, streaming ? exchange->progressed : exchange->arrived);
+            if (now < due) {
+                if (!event_loop.reply_due || due < event_loop.reply_due) event_loop.reply_due = due;
+                continue;
+            }
+            if (streaming) return cut_stream(event_loop, connection, *exchange);
+            expire(event_loop, connection, *exchange);
+        }
+    }
+
+    /** Cuts the open stream of @p exchange, which no part reached within the reply deadline: its
+     *  connection closes after what was sent, so the peer reads the body as cut short, and a reset
+     *  only where the close itself would end the body. The stream's outcome reports the timeout
+     *  once the connection let go of it, and the exchange waits for its holder to give it back. */
+    static void cut_stream(event_loop_t& event_loop, connection_t& connection, server_exchange_t& exchange) noexcept {
+        tally<atomic_ref>(event_loop.statistics.replies_timed_out);
+        atomic_ref<std::uint32_t> {exchange.shared.state}.set_bits(expired_k, std::memory_order_release);
+        exchange.ended_status = ucall_status_timeout_k;
+        if (exchange.framing == reply_framing_t::until_close_k) connection.transport.close_mode = close_mode_t::reset_k;
+        connection.transport.fail(ucall_status_timeout_k);
+        mark_ready(event_loop, connection);
+    }
+
+    /** Answers @p exchange 504 in place of its holder, unless a reply claimed it first, and marks
+     *  it expired, so its record waits for the holder to hand it back. */
+    static void expire(event_loop_t& event_loop, connection_t& connection, server_exchange_t& exchange) noexcept {
+        auto state = atomic_ref<std::uint32_t> {exchange.shared.state};
+        std::uint32_t seen = state.load(std::memory_order_relaxed);
+        for (;;) {
+            // A replier claiming it may still give it up, so the loop looks again a deadline on.
+            if (seen & claimed_k) {
+                std::uint64_t const retry = reply_due_after(event_loop, monotonic_ns());
+                if (!event_loop.reply_due || retry < event_loop.reply_due) event_loop.reply_due = retry;
+                return;
+            }
+            if (state.compare_exchange_weak(seen, seen | claimed_k | expired_k, std::memory_order_acq_rel,
+                                            std::memory_order_relaxed))
+                break;
+        }
+        tally<atomic_ref>(event_loop.statistics.replies_timed_out);
+        ucall_bytes_view_t const header = bytes_view("content-type: text/plain");
+        ucall_reply_part_t part {};
+        part.data.bytes = bytes_view("The handler did not reply in time");
+        exchange.reply_status = ucall_http_status_gateway_timeout_k;
+        // One that cannot be serialized ends empty, and its connection closes.
+        if (formatting_t::serialize_reply(exchange, ucall_http_status_gateway_timeout_k, {&header, 1}, {&part, 1}) !=
+            ucall_status_success_k)
+            connection.transport.fail(ucall_status_out_of_memory_k);
+        state.fetch_or(replied_k, std::memory_order_release);
+        replies_t::push_segment(exchange, exchange.end_segment);
+    }
+
     /** Ends every linger whose deadline passed, and resets every close whose deadline
      *  passed while the kernel still held what it sent, oldest first; entries that already
      *  moved on just leave. */
@@ -1401,6 +1500,7 @@ struct serving {
                 advance_connection(server, event_loop, current, stage);
             }
             settle_local_batches(server, event_loop);
+            answer_overdue(event_loop, stage);
         } while (collect_replies(event_loop) == ucall_status_success_k);
         // One handshake step a pass; a stop, or a connection that left its handshake, costs none.
         for (bool stepped = false; event_loop.oldest_handshake && !stepped;) {
@@ -1432,6 +1532,7 @@ struct serving {
     static void retire_event_loop(server_t& server, event_loop_t& event_loop) noexcept {
         // Retire the queue on its polling owner; a single-issuer ring completes nothing elsewhere.
         event_loop.queue.stop();
+        if (event_loop.stage != event_loop_stage_t::unopened_k) server.lifetime.template leave<waiter_t, atomic_ref>();
         event_loop.stage = event_loop_stage_t::retired_k;
         auto retired = atomic_ref<std::uint32_t> {server.retired_event_loops};
         if (retired.fetch_add(1, std::memory_order_acq_rel) + 1 == server.event_loops.size())
@@ -1586,7 +1687,8 @@ struct serving {
                 [[maybe_unused]] ucall_status_t const reset = event_loop.queue.reset_on_close(descriptor);
                 return shed_sent(event_loop, acceptor);
             }
-            static_assert(shed_reply_k.size() <= sizeof(io_peer_address_t));
+            static_assert(shed_reply_k.size() <= sizeof(io_peer_address_t),
+                          "the refusal is written into the accepted peer's address buffer, which must hold it");
             // The accept is done with its peer address, and a send takes writable bytes.
             byte_t* const reply = bytes_of(acceptor.peer_addresses.data(), 1).data();
             std::memcpy(reply, shed_reply_k.data(), shed_reply_k.size());

@@ -56,6 +56,9 @@ backend = { name = "pixi-build-cmake", version = "0.*" }
 compilers = ["c", "cxx"]
 extra-args = ["-DBUILD_SHARED_LIBS=OFF", "-DUCALL_BUILD_LIBRARIES=1"]
 
+# The tests serve from a ForkUnion pool, vendored from the submodule as ForkUnion's Mojo README
+# describes, so its core is built into the prefix the binding `dlopen`s from.
 [tasks]
-build = { cmd = "mkdir -p build_mojo && mojo build -I mojo mojo/test.mojo -o build_mojo/mojo_test" }
-test = { cmd = "mojo run -I mojo mojo/test.mojo" }
+build-forkunion = { cmd = "c++ -O3 -std=c++23 -fPIC -shared -Iforkunion/c -Iforkunion/include forkunion/src/forkunion.cpp -o $CONDA_PREFIX/lib/libforkunion.so -pthread" }
+build = { cmd = "mkdir -p build_mojo && mojo build -I mojo -I forkunion/mojo mojo/test.mojo -o build_mojo/mojo_test", depends-on = ["build-forkunion"] }
+test = { cmd = "mojo run -I mojo -I forkunion/mojo mojo/test.mojo", depends-on = ["build-forkunion"] }

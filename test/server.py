@@ -1,4 +1,4 @@
-"""Exercises `ucall.Server` against in-process clients on loopback, polled by threads the tests
+"""Exercises `ucall.Server` against in-process clients on loopback, polled by pools the tests
 start.
 
 Run:
@@ -14,6 +14,7 @@ import _thread
 import asyncio
 import concurrent.futures
 import dataclasses
+import gc
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import sys
 import sysconfig
 import threading
 import time
+import weakref
 
 import pytest
 
@@ -41,22 +43,22 @@ def test_typed_handlers_sum_from_the_query_and_a_json_body(backend, loopback):
     def sum_json(a: int, b: float = 0.5):
         return a + b
 
-    runner = threading.Thread(target=server.run)
-    runner.start()
-    try:
-        client = ucall.Client(max_concurrent_connections=1, backend=backend)
-        url = f"http://{server.addresses[0]}/sum"
-        assert server.memory_domains == (-1,)
-        response = client.get(f"{url}?a=1&b=2")
-        assert (response.status_code, bytes(response.body)) == (200, b"3")
-        assert response.header("Content-Type") == "application/json"
-        assert bytes(client.post(url, json={"a": 1, "b": 2}).body) == b"3.0"
-        assert bytes(client.post(url, json={"a": 1}).body) == b"1.5"
-        assert client.get(f"{url}?a=one&b=2").status_code == 400
-        assert client.post(url, json={"b": 2}).status_code == 400
-    finally:
-        server.stop()
-        runner.join()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(server.run)
+        try:
+            client = ucall.Client(max_concurrent_connections=1, backend=backend)
+            url = f"http://{server.addresses[0]}/sum"
+            assert server.memory_domains == (-1,)
+            response = client.get(f"{url}?a=1&b=2")
+            assert (response.status_code, bytes(response.body)) == (200, b"3")
+            assert response.header("Content-Type") == "application/json"
+            assert bytes(client.post(url, json={"a": 1, "b": 2}).body) == b"3.0"
+            assert bytes(client.post(url, json={"a": 1}).body) == b"1.5"
+            assert client.get(f"{url}?a=one&b=2").status_code == 400
+            assert client.post(url, json={"b": 2}).status_code == 400
+        finally:
+            server.stop()
+    running.result()
 
 
 @pytest.mark.any_backend
@@ -67,7 +69,7 @@ def test_typed_parameters_bind_from_path_query_and_json(backend, loopback, servi
     def describe(word: str, times: int = 1, loud: bool = False, ratio: float = 1.0, raw: bytes = b"", note=None):
         return {"word": word, "times": times, "loud": loud, "ratio": ratio, "raw": raw.decode(), "note": note}
 
-    assert server.add_endpoint("/describe/{word}", ucall.Verb.ANY, describe) is describe
+    assert server.add_http_endpoint("/describe/{word}", ucall.Verb.ANY, describe) is describe
 
     @server.get("/scale/{value}")
     def scale(value: float, /, factor: float = 2.0):
@@ -96,6 +98,10 @@ def test_typed_parameters_bind_from_path_query_and_json(backend, loopback, servi
         assert answer(client.post(f"{base}/describe/hi?times=2", json=document)) == (200, widened)
         nested = {"deep": {"exact": 2**60, "wide": -(2**70), "items": [1.5, None, True, "naïve"]}}
         assert answer(client.post(f"{base}/describe/hi", json={"note": nested}))[1]["note"] == nested
+        for ratio in (sys.float_info.max, float("inf"), float("-inf"), float("nan")):
+            status, document = answer(client.post(f"{base}/describe/hi", json={"ratio": ratio}))
+            assert status == 200
+            assert repr(document["ratio"]) == repr(ratio)
         assert bytes(client.get(f"{base}/scale/1.5?factor=3").body) == b"4.5"
 
         refusals = [
@@ -128,7 +134,7 @@ def test_replies_serialize_by_returned_type(backend, loopback, serving):
         return results.get(kind)
 
     @server.get("/raw")
-    def raw(request: ucall.Request):
+    def raw(server: ucall.Server, request: ucall.Request):
         return "from the request"
 
     binary, text, document = "application/octet-stream", "text/plain; charset=utf-8", "application/json"
@@ -182,40 +188,58 @@ def test_registration_refuses_unbindable_parameters(loopback):
 
 @pytest.mark.any_backend
 def test_raw_requests_echo_their_verb_path_query_and_headers(backend, loopback, serving):
-    """A raw handler reads its verb, path, query and headers, and replies once, never while a body view lives."""
-    server = ucall.Server(loopback(), backend=backend)
+    """A raw handler reads its verb, path, query and headers, and replies once, never while a body view lives nor
+    through another server."""
+    server, stranger = ucall.Server(loopback(), backend=backend), ucall.Server(loopback(), backend=backend)
     refusals = []
 
-    @server.route("/echo/{name}", ucall.Verb.ANY)
-    def echo(request: ucall.Request):
-        view = request.body[1:]
+    @server.add_http_endpoint("/echo/{name}", ucall.Verb.ANY)
+    def echo(server: ucall.Server, request: ucall.Request):
+        view = server.request_body(request)[1:]
         try:
-            request.reply(b"too early")
+            server.reply_content(request, b"too early")
         except BufferError as error:
             refusals.append(error)
         del view
-        request.reply(
-            request.body,
+        try:
+            stranger.reply_content(request, b"stranger")
+        except ucall.Error as error:
+            refusals.append(error.status)
+        try:
+            server.reply_content(request, b"wrapped", status=2**32 + 200)
+        except ucall.Error as error:
+            refusals.append(error.status)
+        server.reply_content(
+            request,
+            server.request_body(request),
             headers=(
-                f"x-verb: {request.verb.name}",
-                f"x-path: {request.path}",
-                f"x-name: {request.path_parameter('name')}",
-                f"x-query: {request.query('q')}",
-                f"x-header: {request.header('X-Custom')}",
-                f"x-segments: {b'|'.join(request.path_segments).decode()}",
-                f"x-field: {dict(request.fields())[b'x-custom'].decode()}",
-                f"x-query-string: {request.query_string}",
+                f"x-verb: {server.request_verb(request).name}",
+                f"x-path: {server.request_path(request)}",
+                f"x-name: {server.request_path_parameter(request, 'name')}",
+                f"x-query: {server.request_query_parameter(request, 'q')}",
+                f"x-header: {server.request_header(request, 'X-Custom')}",
+                f"x-segments: {b'|'.join(server.request_path_segments(request)).decode()}",
+                f"x-field: {dict(server.request_fields(request))[b'x-custom'].decode()}",
+                f"x-query-string: {server.request_query(request)}",
             ),
         )
         try:
-            request.reply(b"again")
+            server.reply_content(request, b"again")
         except ucall.Error as error:
             refusals.append(error.status)
 
     with serving(server) as base:
         client = ucall.Client(max_concurrent_connections=1, backend=backend)
-        response = client.put(f"{base}/echo/alpha?q=1", b"\x00binary\xff", headers=("x-custom: yes",))
-        del client
+        lines = ["".join(("x-custom: ", "yes"))]
+        client.submit(ucall.Verb.PUT, f"{base}/echo/alpha?q=1", b"\x00binary\xff", lines)
+        # A freed line's block goes to the next string of its size, which would forge the header.
+        lines.clear()
+        forged = "".join(("x-custom: ", "nop"))
+        completed = []
+        while not completed:
+            completed = client.take_completed(timeout_microseconds=100_000)
+        response = completed[0].response
+        del client, forged
         assert bytes(response.body) == b"\x00binary\xff"
         names = ("verb", "path", "name", "query", "header", "segments", "field", "query-string")
         headers = {name: response.header(f"x-{name}") for name in names}
@@ -231,8 +255,8 @@ def test_raw_requests_echo_their_verb_path_query_and_headers(backend, loopback, 
         }
         assert [name for name, _ in response.fields() if name.startswith(b"x-")] == [f"x-{n}".encode() for n in names]
         assert response.header("x-missing") is None
-    assert [type(refusal) for refusal in refusals] == [BufferError, ucall.Status]
-    assert refusals[1] == ucall.Status.ALREADY_EXISTS
+    assert type(refusals[0]) is BufferError
+    assert refusals[1:] == [ucall.Status.INVALID_ARGUMENT, ucall.Status.INVALID_ARGUMENT, ucall.Status.ALREADY_EXISTS]
 
 
 def test_pooled_batches_reply_in_reverse_while_responses_stay_ordered(backend, loopback, serving):
@@ -240,14 +264,16 @@ def test_pooled_batches_reply_in_reverse_while_responses_stay_ordered(backend, l
     server = ucall.Server(loopback(max_concurrent_connections=1, max_pipelined_requests=4), backend=backend)
     batches = []
 
-    @server.pooled_batch("/batch", "PUT", min_size=4, max_size=4, max_latency_microseconds=5_000_000)
-    def reverse(requests: list[ucall.Request]):
+    @server.add_http_pooled_batch_endpoint(
+        "/batch", ucall.Verb.PUT, min_size=4, max_size=4, max_latency_microseconds=5_000_000
+    )
+    def reverse(server: ucall.Server, requests: list[ucall.Request]):
         batches.append(len(requests))
         for request in reversed(requests):
-            request.reply(request.body)
+            server.reply_content(request, server.request_body(request))
 
     assert server.pooled_batch_endpoints == (reverse,)
-    assert reverse.statistics() == dict.fromkeys(
+    assert server.batch_endpoint_statistics(reverse) == dict.fromkeys(
         ("batches", "requests", "filled_batches", "ready_batches", "expired_batches"), 0
     )
     with serving(server) as base:
@@ -255,7 +281,7 @@ def test_pooled_batches_reply_in_reverse_while_responses_stay_ordered(backend, l
             max_concurrent_connections=1, max_pipelined_calls=4, max_concurrent_calls=4, backend=backend
         )
         for index in range(4):
-            client.submit("PUT", f"{base}/batch", str(index).encode(), context=index)
+            client.submit(ucall.Verb.PUT, f"{base}/batch", str(index).encode(), context=index)
         finished = []
         while len(finished) != 4:
             finished += client.take_completed(timeout_microseconds=1_000_000)
@@ -263,7 +289,7 @@ def test_pooled_batches_reply_in_reverse_while_responses_stay_ordered(backend, l
     assert [completed.context for completed in finished] == [0, 1, 2, 3]
     assert all(completed.status == ucall.Status.SUCCESS for completed in finished)
     assert [bytes(completed.response.body) for completed in finished] == [b"0", b"1", b"2", b"3"]
-    assert reverse.statistics() == {
+    assert server.batch_endpoint_statistics(reverse) == {
         "batches": 1,
         "requests": 4,
         "filled_batches": 1,
@@ -277,29 +303,34 @@ def test_local_batches_fire_inside_run(backend, loopback):
     server = ucall.Server(loopback(max_concurrent_connections=2), backend=backend)
     batches = []
 
-    @server.local_batch("/batch", min_size=2, max_size=2, max_latency_microseconds=5_000_000)
-    def echo(requests: list[ucall.Request]):
+    @server.add_http_local_batch_endpoint(
+        "/batch", ucall.Verb.POST, min_size=2, max_size=2, max_latency_microseconds=5_000_000
+    )
+    def echo(server: ucall.Server, requests: list[ucall.Request]):
         batches.append((len(requests), threading.get_ident()))
         for request in requests:
-            request.reply(request.body)
+            server.reply_content(request, server.request_body(request))
 
     assert type(echo) is ucall.LocalBatchEndpoint
     assert server.pooled_batch_endpoints == ()
-    runner = threading.Thread(target=server.run)
-    runner.start()
-    try:
-        client = ucall.Client(max_concurrent_connections=2, backend=backend)
-        for index in range(2):
-            client.submit("POST", f"http://{server.addresses[0]}/batch", str(index).encode(), context=index)
-        finished = []
-        while len(finished) != 2:
-            finished += client.take_completed(timeout_microseconds=1_000_000)
-    finally:
-        server.stop()
-        runner.join()
-    assert batches == [(2, runner.ident)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        # The one worker runs every task, so it names the thread that will run the loop.
+        polling_thread = pool.submit(threading.get_ident).result()
+        running = pool.submit(server.run)
+        try:
+            client = ucall.Client(max_concurrent_connections=2, backend=backend)
+            for index in range(2):
+                url = f"http://{server.addresses[0]}/batch"
+                client.submit(ucall.Verb.POST, url, str(index).encode(), context=index)
+            finished = []
+            while len(finished) != 2:
+                finished += client.take_completed(timeout_microseconds=1_000_000)
+        finally:
+            server.stop()
+    running.result()
+    assert batches == [(2, polling_thread)]
     assert sorted(bytes(completed.response.body) for completed in finished) == [b"0", b"1"]
-    assert echo.statistics() == {
+    assert server.batch_endpoint_statistics(echo) == {
         "batches": 1,
         "requests": 2,
         "filled_batches": 1,
@@ -325,8 +356,8 @@ def test_peers_report_their_interface_and_noise_key(backend, loopback, serving):
     addresses = []
 
     @server.get("/peer")
-    def peer(request: ucall.Request):
-        interface_index, static_key, address = request.peer
+    def peer(server: ucall.Server, request: ucall.Request):
+        interface_index, static_key, address = server.request_peer(request)
         addresses.append(address)
         return bytes([interface_index]) + static_key
 
@@ -347,16 +378,12 @@ def test_peers_report_their_interface_and_noise_key(backend, loopback, serving):
 
 @pytest.mark.any_backend
 def test_handler_failures_answer_500(backend, loopback, serving, unraisable):
-    """A handler that raises, a raw one that never replies, and one returning what JSON cannot hold each answer 500."""
+    """A handler that raises, and one returning what JSON cannot hold, each answer 500."""
     server = ucall.Server(loopback(), backend=backend)
 
     @server.get("/fail")
     def fail():
         raise ValueError("boom")
-
-    @server.get("/silent")
-    def silent(request: ucall.Request):
-        return None
 
     @dataclasses.dataclass
     class Point:
@@ -369,7 +396,6 @@ def test_handler_failures_answer_500(backend, loopback, serving, unraisable):
     with serving(server) as base:
         client = ucall.Client(max_concurrent_connections=1, backend=backend)
         assert client.get(f"{base}/fail").status_code == 500
-        assert client.get(f"{base}/silent").status_code == 500
         assert client.get(f"{base}/unserializable").status_code == 500
         assert client.get(f"{base}/missing").status_code == 404
     assert [type(report.exc_value) for report in unraisable] == [ValueError, TypeError]
@@ -383,7 +409,7 @@ def test_run_refuses_more_than_one_loop_or_any_pooled_batch(loopback):
         several.run()
 
     batched = ucall.Server(loopback())
-    batched.pooled_batch("/batch")(lambda requests: None)
+    batched.add_http_pooled_batch_endpoint("/batch", ucall.Verb.POST)(lambda server, requests: None)
     with pytest.raises(RuntimeError):
         batched.run()
 
@@ -396,8 +422,8 @@ def test_a_second_interrupt_cuts_the_draining_run(backend, loopback):
     interrupted = {}
 
     @server.get("/hold")
-    def hold(request: ucall.Request):
-        held.append(request.detach())
+    def hold(server: ucall.Server, request: ucall.Request):
+        held.append(request)
         arrived.set()
 
     def peer():
@@ -412,7 +438,7 @@ def test_a_second_interrupt_cuts_the_draining_run(backend, loopback):
             _thread.interrupt_main()
             # A drain deaf to the second interrupt ends only on this reply, so the case cannot hang.
             if not ended.wait(3):
-                held[0].reply(b"late")
+                server.reply_content(held[0], b"late")
 
     peering = threading.Thread(target=peer)
     peering.start()
@@ -436,9 +462,9 @@ def test_unix_listener_echoes(backend, serving, tmp_path):
     peers = []
 
     @server.post("/echo")
-    def echo(request: ucall.Request):
-        peers.append(request.peer[2])
-        return bytes(request.body)
+    def echo(server: ucall.Server, request: ucall.Request):
+        peers.append(server.request_peer(request)[2])
+        return bytes(server.request_body(request))
 
     body = bytes(range(256)) * 64
     with serving(server), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -455,28 +481,26 @@ def test_unix_listener_echoes(backend, serving, tmp_path):
     assert peers == [""]
 
 
-def test_reply_parts_concatenates_bytes_paths_and_files(backend, loopback, serving, direct_directory):
-    """Reply parts sent from a worker join bytes, paths and files in order, deferring only for a file part."""
+def test_reply_vectored_concatenates_bytes_paths_and_files(backend, loopback, serving, direct_directory):
+    """Vectored parts join bytes, paths and files in order, final at once for bytes alone and awaited on a worker for files."""
     content = bytes(range(256)) * 32
     (direct_directory / "frame.bin").write_bytes(content)
-    descriptor = os.open(direct_directory / "frame.bin", os.O_RDONLY | os.O_DIRECT)
+    # The loop switches the shared description to unbuffered reads itself, on every OS
+    descriptor = os.open(direct_directory / "frame.bin", os.O_RDONLY)
     server = ucall.Server(loopback(reply_directories=[direct_directory]), backend=backend)
     answers = []
 
-    def send(detached: ucall.DetachedRequest, parts: list):
-        answer = detached.reply_parts(parts, headers=("content-type: application/octet-stream",))
-        answers.append(type(answer))
-        if answer is not None:
-            answer.wait()
+    def send(request: ucall.Request, parts: list):
+        server.reply_vectored(request, parts, headers=("content-type: application/octet-stream",)).wait()
 
     @server.get("/frame")
-    def frame(request: ucall.Request):
+    def frame(server: ucall.Server, request: ucall.Request):
         parts = [b"<", ucall.Path(0, "frame.bin", 256, 512), b"|", ucall.File(descriptor, length=256), b">"]
-        workers.submit(send, request.detach(), parts)
+        workers.submit(send, request, parts)
 
     @server.get("/bytes")
-    def memory(request: ucall.Request):
-        workers.submit(send, request.detach(), [b"in ", memoryview(b"memory")])
+    def memory(server: ucall.Server, request: ucall.Request):
+        answers.append(server.reply_vectored(request, [b"in ", memoryview(b"memory")]).status)
 
     with concurrent.futures.ThreadPoolExecutor(1) as workers, serving(server) as base:
         client = ucall.Client(max_concurrent_connections=1, backend=backend)
@@ -485,41 +509,42 @@ def test_reply_parts_concatenates_bytes_paths_and_files(backend, loopback, servi
     os.close(descriptor)
     assert framed == b"<" + content[256:768] + b"|" + content[:256] + b">"
     assert memory_only == b"in memory"
-    assert answers == [ucall.Deferred, type(None)]
+    assert answers == [ucall.Status.SUCCESS]
 
 
 def test_memory_parts_send_in_place_and_keep_their_buffers(backend, loopback, serving):
-    """Memory parts send their buffers in place, whole and streamed, and the Deferred keeps each buffer until final."""
+    """Memory parts send their buffers in place, whole and streamed, and the Deferred keeps each buffer until final;
+    a release leaves the begun stream to its end."""
     tensor = bytearray(bytes(range(256)) * 16384)
     server = ucall.Server(loopback(), backend=backend)
     outcomes = []
 
-    def send(detached: ucall.DetachedRequest):
+    def send(request: ucall.Request):
         part = ucall.Memory(tensor)
         assert part.buffer is tensor
         assert part.nbytes == len(tensor)
-        deferred = detached.reply_parts([b"<", part, b">"])
+        deferred = server.reply_vectored(request, [b"<", part, b">"])
         # The exported buffer refuses resizing while the reply may still read it.
         with pytest.raises(BufferError):
             tensor.extend(b"!")
         outcomes.append(type(deferred))
         deferred.wait()
 
-    def stream(detached: ucall.DetachedRequest):
-        replying = detached.reply_stream()
-        replying.append([ucall.Memory(memoryview(tensor)[:1000]), b"|"])
-        deferred = replying.end()
+    def stream(request: ucall.Request):
+        deferred = server.reply_begin(request)
+        server.release(request)
+        server.reply_append(request, [ucall.Memory(memoryview(tensor)[:1000]), b"|"])
+        server.reply_end(request)
         outcomes.append(type(deferred))
-        if deferred is not None:
-            deferred.wait()
+        deferred.wait()
 
     @server.get("/whole")
-    def whole(request: ucall.Request):
-        workers.submit(send, request.detach())
+    def whole(server: ucall.Server, request: ucall.Request):
+        workers.submit(send, request)
 
     @server.get("/streamed")
-    def streamed(request: ucall.Request):
-        workers.submit(stream, request.detach())
+    def streamed(server: ucall.Server, request: ucall.Request):
+        workers.submit(stream, request)
 
     with concurrent.futures.ThreadPoolExecutor(1) as workers, serving(server) as base:
         client = ucall.Client(max_concurrent_connections=1, backend=backend)
@@ -533,8 +558,10 @@ def test_memory_parts_send_in_place_and_keep_their_buffers(backend, loopback, se
 def test_interface_send_policy_picks_how_replies_leave(backend, loopback, serving):
     """Each send policy reads back and delivers a large reply whole, and only a forced zero-copy one pins on loopback."""
     assert ucall.Interface("127.0.0.1:0").send_policy == ucall.SendPolicy.AUTOMATIC
-    with pytest.raises(ValueError):  # noqa: PT011
-        ucall.Interface("127.0.0.1:0", send_policy=7)
+    with pytest.raises(ucall.InvalidArgumentError):
+        ucall.Server(ucall.Interface("127.0.0.1:0", send_policy=max(ucall.SendPolicy) + 1), backend=backend)
+    with pytest.raises(TypeError):
+        ucall.Interface("127.0.0.1:0", send_policy="automatic")
     body = bytes(range(256)) * 4096
     for policy in ucall.SendPolicy:
         interface = loopback(send_policy=policy)
@@ -542,8 +569,8 @@ def test_interface_send_policy_picks_how_replies_leave(backend, loopback, servin
         server = ucall.Server(interface, backend=backend)
 
         @server.get("/large")
-        def large(request: ucall.Request):
-            request.reply(body)
+        def large(server: ucall.Server, request: ucall.Request):
+            server.reply_content(request, body)
 
         with serving(server) as base:
             replied = bytes(ucall.Client(max_concurrent_connections=1, backend=backend).get(f"{base}/large").body)
@@ -552,21 +579,21 @@ def test_interface_send_policy_picks_how_replies_leave(backend, loopback, servin
             assert server.event_loop_statistics(0)["zero_copy_sends"] == 0
 
 
-def test_reply_parts_rejects_overflowing_range_and_keeps_the_request(backend, loopback, serving, direct_directory):
+def test_reply_vectored_rejects_overflowing_range_and_keeps_the_request(backend, loopback, serving, direct_directory):
     """A path range whose end overflows 64 bits is refused as an invalid argument, and the request stays answerable."""
     server = ucall.Server(loopback(reply_directories=[direct_directory]), backend=backend)
     refusals = []
 
-    def send(detached: ucall.DetachedRequest):
+    def send(request: ucall.Request):
         try:
-            detached.reply_parts([ucall.Path(0, "clip.bin", 2**64 - 1, 1)])
+            server.reply_vectored(request, [ucall.Path(0, "clip.bin", 2**64 - 1, 1)])
         except ucall.Error as error:
             refusals.append(error.status)
-        detached.reply(b"still answerable")
+        server.reply_content(request, b"still answerable")
 
     @server.get("/clip")
-    def clip(request: ucall.Request):
-        workers.submit(send, request.detach())
+    def clip(server: ucall.Server, request: ucall.Request):
+        workers.submit(send, request)
 
     with concurrent.futures.ThreadPoolExecutor(1) as workers, serving(server) as base:
         response = ucall.Client(max_concurrent_connections=1, backend=backend).get(f"{base}/clip")
@@ -594,8 +621,8 @@ def test_deferred_replies_finish_awaited_or_waited(backend, loopback, serving, d
     server = ucall.Server(loopback(reply_directories=[direct_directory]), backend=backend)
     finished = {}
 
-    def send(detached: ucall.DetachedRequest, name: str, waiting: str):
-        deferred = detached.reply_parts([ucall.Path(0, name)])
+    def send(request: ucall.Request, name: str, waiting: str):
+        deferred = server.reply_vectored(request, [ucall.Path(0, name)])
         try:
             if waiting == "await":
 
@@ -611,9 +638,12 @@ def test_deferred_replies_finish_awaited_or_waited(backend, loopback, serving, d
             finished[name, waiting] = deferred.status
 
     @server.get("/{name}/{waiting}")
-    def note(request: ucall.Request):
-        name, waiting = request.path_parameter("name"), request.path_parameter("waiting")
-        workers.submit(send, request.detach(), name, waiting)
+    def note(server: ucall.Server, request: ucall.Request):
+        name, waiting = (
+            server.request_path_parameter(request, "name"),
+            server.request_path_parameter(request, "waiting"),
+        )
+        workers.submit(send, request, name, waiting)
 
     with concurrent.futures.ThreadPoolExecutor(1) as workers, serving(server) as base:
         client = ucall.Client(max_concurrent_connections=1, backend=backend)
@@ -639,26 +669,26 @@ def test_streamed_body_pulls_chunks_on_a_worker(backend, loopback, serving):
     payload = os.urandom(1 << 22)
     observed = []
 
-    def receive(detached: ucall.DetachedRequest):
-        digest = hashlib.sha256()
-        chunks = detached.body_chunks()
+    def receive(request: ucall.Request):
+        hashing = hashlib.sha256()
+        chunks = server.request_body_chunks(request)
         first = next(chunks)
-        digest.update(first)
+        hashing.update(first)
 
         async def rest():
             async for chunk in chunks:
-                digest.update(chunk)
+                hashing.update(chunk)
 
         asyncio.run(rest())
         try:
             first.tobytes()
         except ValueError:
             observed.append("released")
-        detached.reply(digest.digest())
+        server.reply_content(request, hashing.digest())
 
     @server.post("/upload", body_delivery=ucall.BodyDelivery.STREAMED)
-    def upload(request: ucall.Request):
-        workers.submit(receive, request.detach())
+    def upload(server: ucall.Server, request: ucall.Request):
+        workers.submit(receive, request)
 
     with concurrent.futures.ThreadPoolExecutor(1) as workers, serving(server) as base:
         client = ucall.Client(max_concurrent_connections=1, backend=backend)
@@ -668,9 +698,39 @@ def test_streamed_body_pulls_chunks_on_a_worker(backend, loopback, serving):
     assert observed == ["released"]
 
 
+def test_a_body_dropped_mid_pull_outlives_the_pull(backend, loopback, serving):
+    """An iterator dropped while its awaited pull still waits for bytes is freed only once they arrived."""
+    server = ucall.Server(loopback(), backend=backend)
+    dropped = []
+
+    def drop(request: ucall.Request):
+        async def abandon():
+            server.request_body_chunks(request).__anext__().close()
+
+        asyncio.run(abandon())
+        dropped.append(time.monotonic())
+        server.reply_content(request, b"dropped")
+
+    @server.post("/upload", body_delivery=ucall.BodyDelivery.STREAMED)
+    def upload(server: ucall.Server, request: ucall.Request):
+        workers.submit(drop, request)
+
+    with concurrent.futures.ThreadPoolExecutor(1) as workers, serving(server):
+        host, _, port = server.addresses[0].rpartition(":")
+        with socket.create_connection((host, int(port))) as connection:
+            connection.sendall(b"POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+            time.sleep(0.3)
+            sent = time.monotonic()
+            connection.sendall(b"5\r\nhello\r\n0\r\n\r\n")
+            reply = connection.recv(1024)
+        workers.shutdown()
+    assert dropped[0] >= sent
+    assert reply.startswith(b"HTTP/1.1 200")
+
+
 @pytest.mark.any_backend
 def test_parts_pin_the_request(backend, loopback, serving):
-    """Multipart parts a handler keeps hold the request unanswered until they are dropped, which then answers 500."""
+    """Multipart parts a handler keeps view the received bytes past its return and refuse the reply until dropped."""
     server = ucall.Server(loopback(), backend=backend)
     body = (
         b"--frontier\r\n"
@@ -686,29 +746,43 @@ def test_parts_pin_the_request(backend, loopback, serving):
     arrived = threading.Event()
 
     @server.post("/upload")
-    def upload(request: ucall.Request):
-        held.append(request.parts)
+    def upload(server: ucall.Server, request: ucall.Request):
+        held.append((request, server.request_parts(request)))
         arrived.set()
 
-    with serving(server) as base:
-        replies = []
+    def call(base: str) -> ucall.Response:
+        client = ucall.Client(max_concurrent_connections=1, backend=backend)
+        return client.post(f"{base}/upload", body, headers=("content-type: multipart/form-data; boundary=frontier",))
 
-        def call():
-            client = ucall.Client(max_concurrent_connections=1, backend=backend)
-            headers = ("content-type: multipart/form-data; boundary=frontier",)
-            replies.append(client.post(f"{base}/upload", body, headers=headers).status_code)
-
-        caller = threading.Thread(target=call)
-        caller.start()
+    with serving(server) as base, concurrent.futures.ThreadPoolExecutor(max_workers=1) as callers:
+        calling = callers.submit(call, base)
         assert arrived.wait(timeout=10)
-        observed = [(part.name, part.content_type, bytes(part.data)) for part in held[0]]
-        # The handler returned and dropped the request, which its parts keep unanswered.
-        caller.join(timeout=0.2)
-        assert caller.is_alive()
-        held.clear()
-        caller.join()
+        request, parts = held.pop()
+        observed = [(part.name, part.content_type, bytes(part.data)) for part in parts]
+        with pytest.raises(BufferError):
+            server.reply_content(request, b"stored")
+        del parts
+        server.reply_content(request, b"stored")
+        response = calling.result()
     assert observed == [("caption", "", b"sunset"), ("image", "image/png", b"\x89PNG")]
-    assert replies == [500]
+    assert (response.status_code, bytes(response.body)) == (200, b"stored")
+
+
+def test_unreplied_requests_answer_504_at_the_reply_deadline(backend, loopback, serving):
+    """A request no handler replies to is answered 504 once the reply deadline passed, and a later reply is refused."""
+    server = ucall.Server(loopback(), backend=backend, reply_timeout_microseconds=50_000)
+    held = []
+
+    @server.get("/held")
+    def hold(server: ucall.Server, request: ucall.Request):
+        held.append(request)
+
+    with serving(server) as base:
+        response = ucall.Client(max_concurrent_connections=1, backend=backend).get(f"{base}/held")
+        with pytest.raises(ucall.AlreadyExistsError):
+            server.reply_content(held[0], b"late")
+    assert response.status_code == 504
+    assert sum(server.event_loop_statistics(loop)["replies_timed_out"] for loop in range(server.event_loops)) == 1
 
 
 def test_body_delivery_keyword_streams_through_every_decorator(loopback, serving):
@@ -716,20 +790,21 @@ def test_body_delivery_keyword_streams_through_every_decorator(loopback, serving
     server = ucall.Server(loopback())
     seen = {}
 
-    def record(request: ucall.Request):
+    def record(server: ucall.Server, request: ucall.Request):
+        path = server.request_path(request)
         try:
-            seen[request.path] = bytes(request.body)
+            seen[path] = bytes(server.request_body(request))
         except ucall.Error as error:
-            seen[request.path] = error.status
+            seen[path] = error.status
         return b""
 
     server.post("/buffered")(record)
     server.post("/post", body_delivery=ucall.BodyDelivery.STREAMED)(record)
-    server.put("/put", body_delivery="streamed")(record)
-    server.route("/route", ucall.Verb.POST, body_delivery=ucall.BodyDelivery.STREAMED)(record)
-    server.add_endpoint("/add", "POST", record, body_delivery=ucall.BodyDelivery.STREAMED)
+    server.put("/put", body_delivery=ucall.BodyDelivery.STREAMED)(record)
+    server.add_http_endpoint("/route", ucall.Verb.POST, body_delivery=ucall.BodyDelivery.STREAMED)(record)
+    server.add_http_endpoint("/add", ucall.Verb.POST, record, body_delivery=ucall.BodyDelivery.STREAMED)
     with pytest.raises(TypeError):
-        server.add_endpoint("/old", "POST", record, body=ucall.BodyDelivery.STREAMED)
+        server.add_http_endpoint("/old", ucall.Verb.POST, record, body=ucall.BodyDelivery.STREAMED)
     with serving(server) as base:
         client = ucall.Client(max_concurrent_connections=1)
         for path in ("/buffered", "/post", "/route", "/add"):
@@ -744,23 +819,23 @@ def test_verb_decorators_route_each_verb(loopback, serving):
     server = ucall.Server(loopback())
 
     @server.get("/verb")
-    def get(request: ucall.Request):
+    def get(server: ucall.Server, request: ucall.Request):
         return b"get"
 
     @server.post("/verb")
-    def post(request: ucall.Request):
+    def post(server: ucall.Server, request: ucall.Request):
         return b"post"
 
     @server.put("/verb")
-    def put(request: ucall.Request):
+    def put(server: ucall.Server, request: ucall.Request):
         return b"put"
 
     @server.delete("/verb")
-    def delete(request: ucall.Request):
+    def delete(server: ucall.Server, request: ucall.Request):
         return b"delete"
 
     @server.patch("/verb")
-    def patch(request: ucall.Request):
+    def patch(server: ucall.Server, request: ucall.Request):
         return b"patch"
 
     with serving(server) as base:
@@ -780,8 +855,8 @@ def test_kk_interface_admits_its_peer_key(backend, loopback, serving):
     server = ucall.Server(secure, backend=backend)
 
     @server.get("/peer")
-    def peer(request: ucall.Request):
-        return request.peer[1]
+    def peer(server: ucall.Server, request: ucall.Request):
+        return server.request_peer(request)[1]
 
     with serving(server):
         client = ucall.Client(max_concurrent_connections=1, backend=backend)
@@ -807,7 +882,7 @@ def test_pre_shared_key_admits_only_its_holders(backend, loopback, serving):
     answered = []
 
     @server.get("/ping")
-    def ping(request: ucall.Request):
+    def ping(server: ucall.Server, request: ucall.Request):
         answered.append(request)
         return b"pong"
 
@@ -839,9 +914,9 @@ def test_four_event_loops_serve_four_client_threads(backend, loopback, serving):
     loop_threads = set()
 
     @server.post("/echo")
-    def echo(request: ucall.Request):
+    def echo(server: ucall.Server, request: ucall.Request):
         loop_threads.add(threading.get_ident())
-        return bytes(request.body)
+        return bytes(server.request_body(request))
 
     def post(sender: int) -> list[bytes]:
         client = ucall.Client(max_concurrent_connections=1, backend=backend)
@@ -862,8 +937,6 @@ def test_cpu_class_ceiling_caps_rather_than_refuses(loopback):
     """Every CPU-class ceiling resolves to a class this machine runs, so a foreign one lands on serial."""
     picked = {}
     for ceiling in ucall.CPUClass:
-        if ceiling == ucall.CPUClass.UNKNOWN:
-            continue
         ucall.Client(max_concurrent_connections=1, cpu_class_ceiling=ceiling)
         server = ucall.Server(loopback(), cpu_class_ceiling=ceiling)
         picked[ceiling] = server.cpu_class_ceiling
@@ -873,3 +946,155 @@ def test_cpu_class_ceiling_caps_rather_than_refuses(loopback):
     assert any(
         ceiling != ucall.CPUClass.SERIAL and class_ == ucall.CPUClass.SERIAL for ceiling, class_ in picked.items()
     )
+    assert "UNKNOWN" not in ucall.CPUClass.__members__
+    assert isinstance(ucall.Server(loopback(), cpu_class_ceiling=None).cpu_class_ceiling, ucall.CPUClass)
+    with pytest.raises(TypeError):
+        ucall.Server(loopback(), backend="automatic")
+    with pytest.raises(ucall.InvalidArgumentError):
+        ucall.Server(loopback(), cpu_class_ceiling=max(ucall.CPUClass) + 1)
+
+
+def test_closed_handles_refuse_verbs(loopback, serving):
+    """Closing a server or a client twice is safe, the library refuses its later verbs and its children's,
+    and a closed server releases its listener at once, so its address binds again while the object lives.
+    A bound client refuses blocking calls its loop alone could finish, and `run` refuses a loop another call
+    polls, which keeps serving."""
+    with ucall.Server(loopback()) as server:
+        bound = ucall.Client(max_concurrent_connections=1, server=server)
+        with pytest.raises(ucall.WouldBlockError):
+            bound.get("http://127.0.0.1:1/")
+        address = server.addresses[0]
+    server.close()
+    with pytest.raises(ucall.UninitializedError):
+        server.run()
+    with pytest.raises(ucall.UninitializedError):
+        server.add_http_endpoint("/late", ucall.Verb.GET, lambda: None)
+    with pytest.raises(ucall.UninitializedError):
+        bound.submit(ucall.Verb.GET, "http://127.0.0.1:1/")
+    ucall.Server(ucall.Interface(address, max_concurrent_connections=8)).close()
+
+    server = ucall.Server(loopback())
+    server.get("/hello")(lambda: "hello")
+    with serving(server) as base:
+        with ucall.Client(max_concurrent_connections=1) as client:
+            response = client.get(f"{base}/hello", body_delivery=ucall.BodyDelivery.STREAMED)
+        client.close()
+        assert response.status_code == 200
+        with pytest.raises(ucall.UninitializedError):
+            next(response.body_chunks())
+        with pytest.raises(ucall.UninitializedError):
+            client.submit(ucall.Verb.GET, f"{base}/hello")
+        with pytest.raises(ucall.ContendedError):
+            server.run()
+        assert ucall.Client(max_concurrent_connections=1).get(f"{base}/hello").status_code == 200
+
+    # Stopping inside a handler drains: `run` returns without a second stop, so the reply arrives.
+    server = ucall.Server(loopback())
+    server.get("/bye")(lambda: server.stop() or "bye")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(server.run)
+        with ucall.Client(max_concurrent_connections=1) as client:
+            response = client.get(f"http://{server.addresses[0]}/bye")
+        running.result(timeout=10)
+    assert (response.status_code, bytes(response.body)) == (200, b"bye")
+
+
+def test_cycles_through_handlers_and_logs_are_collected(loopback):
+    """A server whose handler holds its bound client, both with logs holding them back, is collected whole."""
+    collected = threading.Event()
+
+    def build():
+        held = []
+        server = ucall.Server(loopback(), log=lambda level, line: held)
+        client = ucall.Client(max_concurrent_connections=1, server=server, log=lambda level, line: held)
+        anchor = threading.Event()
+        weakref.finalize(anchor, collected.set)
+        held += [server, client, anchor]
+        server.get("/cycle")(lambda: held and "cycle")
+
+    build()
+    gc.collect()
+    assert collected.is_set()
+
+
+def test_subclass_finalizers_call_super(loopback):
+    """A `Server` or `Client` subclass defining `__del__` replaces the finalizer that closes its handle, so it
+    calls `super().__del__()`, and a collected cycle holding both then closes them before clearing their
+    callbacks."""
+    finalized = []
+
+    class FinalizedServer(ucall.Server):
+        def __del__(self):
+            finalized.append("server")
+            super().__del__()
+
+    class FinalizedClient(ucall.Client):
+        def __del__(self):
+            finalized.append("client")
+            super().__del__()
+
+    def build():
+        held = []
+        server = FinalizedServer(loopback(), log=lambda level, line: held)
+        client = FinalizedClient(max_concurrent_connections=1, server=server, log=lambda level, line: held)
+        held += [server, client]
+        server.get("/cycle")(lambda: held and "cycle")
+
+    build()
+    gc.collect()
+    assert sorted(finalized) == ["client", "server"]
+
+
+def test_close_lets_handlers_take_the_gil(loopback):
+    """A close from another thread waits for the request in flight, whose handler needs the GIL to
+    reply, then `run` returns."""
+    server = ucall.Server(loopback())
+    entered = threading.Event()
+
+    @server.get("/slow")
+    def slow():
+        entered.set()
+        time.sleep(0.2)
+        return "late"
+
+    responses = []
+
+    def fetch():
+        with ucall.Client(max_concurrent_connections=1) as client:
+            responses.append(client.get(f"http://{server.addresses[0]}/slow"))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(server.run)
+        caller = threading.Thread(target=fetch)
+        caller.start()
+        assert entered.wait(timeout=10)
+        server.close()
+        caller.join(timeout=10)
+        running.result(timeout=10)
+    assert not caller.is_alive()
+    assert (responses[0].status_code, bytes(responses[0].body)) == (200, b"late")
+
+
+def test_await_yields_one_loop_turn_per_poll():
+    """Awaiting a pending outcome re-polls once per turn of the running loop, so other tasks run between polls."""
+    turns = []
+    polls = iter([True, True, False])
+
+    def pending() -> bool:
+        turns.append("poll")
+        return next(polls)
+
+    async def other():
+        for _ in range(3):
+            turns.append("other")
+            await asyncio.sleep(0)
+
+    async def main():
+        task = asyncio.ensure_future(other())
+        finished = await ucall._until_final(pending, lambda: "final")
+        await task
+        return finished
+
+    assert asyncio.run(main()) == "final"
+    assert turns.count("poll") == 3
+    assert turns.index("other") < turns.index("poll", turns.index("poll") + 1)

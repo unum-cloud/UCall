@@ -69,8 +69,8 @@ typedef struct ucall_client_options_t {
      *  bound client shares that loop's queue, backend and CPU class, so a @c backend naming
      *  another or a @c cpu_class_ceiling picking another is an invalid argument; it is made before
      *  the loop's first poll, and is used only on its polling thread, whose take_call advances it;
-     *  its take_completed only pops finished calls. @c ucall_server_free() returns without freeing
-     *  while one lives. */
+     *  its take_completed only pops finished calls. It is freed before its server, as
+     *  @c ucall_server_free() requires. */
     ucall_server_t server;
 
     /** Which of @c server's event loops; ignored without @c server. */
@@ -101,12 +101,12 @@ typedef struct ucall_client_init_t {
  *
  *  @par Statuses:
  *  - @c ucall_status_invalid_argument_k An output or the configuration is missing, the CPU class
- *    ceiling is a value no class takes, the connection budget is zero, or the default call budget
- *    overflows.
- *  - @c ucall_status_unsupported_k No compiled CPU class fits under the ceiling on this machine,
- *    as when a monoversioned build targets a newer CPU, or no I/O backend serves the
- *    configuration on it.
+ *    ceiling is a value no class takes, the backend, log format or log level is a value outside
+ *    its enumeration, the connection budget is zero, or the default call budget overflows.
+ *  - @c ucall_status_unsupported_k No compiled CPU class fits under the ceiling on this machine, or
+ *    no I/O backend serves the configuration on it.
  *  - @c ucall_status_overflow_k The connection, pipelining and call budgets overflow a counter.
+ *  - @c ucall_status_uninitialized_k The @c server to bind to is closed.
  */
 UCALL_EXPORT void ucall_client_init(ucall_client_init_t* arguments);
 
@@ -117,9 +117,35 @@ UCALL_EXPORT void ucall_client_init(ucall_client_init_t* arguments);
  *  @note Cancels accepted calls and discards unretrieved completions. Retrieved responses remain
  *      caller-owned and readable, though a streamed body that had not ended is cut short: its
  *      unpulled bytes are dropped and its next pull answers @c ucall_status_connection_closed_k.
- *      Do not submit or poll concurrently with teardown.
+ *      Do not submit or poll concurrently with teardown, and free a client bound to a server
+ *      before that server.
+ *
+ *  A client bound to a server is retired under its loop's polling claim, on the loop's polling
+ *  thread or after the take polling it on another thread returned, so nothing the caller passed
+ *  it, its calls' URLs, headers and bodies, its log or its authorizer, is read once the free
+ *  returns; the loop deletes its record once its connections ended.
  */
 UCALL_EXPORT void ucall_client_free(ucall_client_t client);
+
+/**
+ *  @brief Releases the client's connections and buffers, cancelling its calls in flight.
+ *  @param[in] client Client from @c ucall_client_init(); @c NULL and repeats do nothing.
+ *  @note Safe from any thread, as it waits out a take another thread runs; never call it from a
+ *      callback of a call it holds.
+ *
+ *  Every call still in flight ends with @c ucall_status_connection_closed_k, which later takes hand
+ *  out beside the calls finished before; once none is left, takes answer
+ *  @c ucall_status_uninitialized_k, as every later call and every pull of a streamed response body
+ *  it returned does at once. Responses it already returned stay readable, their status, headers and
+ *  buffered bodies, as they live in a pool that outlives the client. A client bound to a server has
+ *  its calls cancelled and its connections closed by that server's loop on its next round, as the
+ *  loop owns them. A later @c ucall_client_free() deletes what is left.
+ *
+ *  Close exists for languages whose handles are shared references, where no one caller knows that
+ *  it holds the last one. C, C++ and Rust may call @c ucall_client_free() alone, which does the
+ *  close's work first.
+ */
+UCALL_EXPORT void ucall_client_close(ucall_client_t client);
 
 /** Options of one client call: time budget, retries, redirects, security and body delivery. */
 typedef struct ucall_client_call_options_t {
@@ -201,7 +227,7 @@ typedef struct ucall_client_call_t {
  *      the header array. Redirects obey @c ucall_client_call_options_t::max_redirects.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c client is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c client is @c NULL, closed, or bound to a closed server.
  *  - @c ucall_status_unsupported_k The @c url names a scheme other than @c http and @c http+noise.
  *  - @c ucall_status_invalid_argument_k A view, the @c verb, the security mode, the key exchange or
  *    the body delivery is invalid, the mode lacks the key or authorizer it needs, a plaintext call
@@ -254,7 +280,8 @@ typedef struct ucall_client_take_completed_t {
  *      Only one owner may submit or poll this client at a time.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c client is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c client is @c NULL, or closed or bound to a closed
+ *    server with no settled call left to hand out.
  *  - @c ucall_status_invalid_argument_k The @c count output is @c NULL, or @c calls is @c NULL
  *    with a nonzero @c capacity.
  */
@@ -289,7 +316,8 @@ typedef struct ucall_client_take_completed_call_t {
  *      takes what that loop finished, as its polling thread alone drives it.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c client is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c client is @c NULL, or closed or bound to a closed
+ *    server with no settled call left to hand out.
  *  - @c ucall_status_invalid_argument_k The @c call output is @c NULL.
  *  - @c ucall_status_would_block_k The call is still running once the timeout passed, or on a
  *    bound client whose loop has not finished it.
@@ -331,8 +359,9 @@ typedef struct ucall_client_response_header_t {
  *  @note @b Thread-safe across responses, though two threads must not use one @c response at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_invalid_argument_k The @c response or the @c value output is @c NULL, or the
- *    header name is not an HTTP token.
+ *  - @c ucall_status_uninitialized_k The @c response is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c value output is @c NULL, or the header name is not
+ *    an HTTP token.
  *  - @c ucall_status_not_found_k The response has no such header.
  */
 UCALL_EXPORT void ucall_client_response_header(ucall_client_response_header_t* arguments);
@@ -376,8 +405,8 @@ typedef struct ucall_client_response_field_t {
  *  @note @b Thread-safe across responses, though two threads must not use one @c response at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_invalid_argument_k The @c response, the @c name or the @c value output
- *    is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c response is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c name or the @c value output is @c NULL.
  *  - @c ucall_status_not_found_k The @c index is past the last field line.
  */
 UCALL_EXPORT void ucall_client_response_field(ucall_client_response_field_t* arguments);
@@ -406,8 +435,9 @@ typedef struct ucall_client_response_body_t {
  *  @note @b Thread-safe across responses, though two threads must not use one @c response at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_invalid_argument_k The @c response or the @c body output is @c NULL, or the
- *    response is streamed.
+ *  - @c ucall_status_uninitialized_k The @c response is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c body output is @c NULL, or the call streamed
+ *    the body of this response.
  */
 UCALL_EXPORT void ucall_client_response_body(ucall_client_response_body_t* arguments);
 
@@ -453,15 +483,15 @@ typedef struct ucall_client_response_body_chunk_t {
  *      while the response may be freed on any thread.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c client is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c response or the @c data output is @c NULL, or the
- *    response is not streamed.
+ *  - @c ucall_status_uninitialized_k The @c client or the @c response is @c NULL, or the client
+ *    was closed.
+ *  - @c ucall_status_invalid_argument_k The @c data output is @c NULL, or the response is not
+ *    streamed.
  *  - @c ucall_status_malformed_k The body's framing is malformed, or a framing line runs past
  *    @c max_response_bytes.
  *  - @c ucall_status_connection_closed_k The connection closed, or the client was freed, before the
  *    body ended.
- *  - @c ucall_status_would_block_k Nothing was decoded since the last pull, so poll the client
- *    before pulling again.
+ *  - @c ucall_status_would_block_k Nothing was decoded since the last pull.
  */
 UCALL_EXPORT void ucall_client_response_body_chunk(ucall_client_response_body_chunk_t* arguments);
 

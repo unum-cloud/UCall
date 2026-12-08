@@ -6,9 +6,10 @@
  *      handlers receive and reply to.
  *
  *  A server starts no thread: every handler runs on the thread polling the event loop or the batch
- *  endpoint that received its request. Handlers are @c noexcept: a plain function or a member
- *  function named as a template argument, the member's object the caller keeps until the server is
- *  freed, or a callable kept the same way, so no route keeps a record of its own.
+ *  endpoint that received its request, and receives the server and the request as the C callback
+ *  does, answering through the server's verbs. Handlers are @c noexcept: a plain function or a
+ *  member function named as a template argument, the member's object the caller keeps until the
+ *  server is freed, or a callable kept the same way, so no endpoint keeps a record of its own.
  */
 #pragma once
 #if defined(UCALL_HEADER_ONLY) && UCALL_HEADER_ONLY
@@ -16,14 +17,14 @@
 #endif
 
 #include <cstddef> // `std::size_t`
-#include <cstdint> // `std::intptr_t`
+#include <cstdint> // `std::intptr_t`, `std::uint64_t`
 
 #include <array>       // `std::array`
 #include <chrono>      // `std::chrono::microseconds`
 #include <span>        // `std::span`
 #include <string_view> // `std::string_view`
 #include <type_traits> // `std::is_nothrow_invocable_r_v`, `std::is_object_v`
-#include <utility>     // `std::exchange`, `std::move`, `std::swap`
+#include <utility>     // `std::exchange`, `std::in_range`, `std::move`, `std::swap`
 
 #include "ucall/server.h"
 #include "ucall/types.hpp" // `status_t`, `expected`, `deferred`, `answered_`, `owner`, `bytes_view`
@@ -83,403 +84,122 @@ inline ucall_reply_part_t path_part(ucall_path_range_t range) noexcept {
     return {.kind = ucall_reply_part_path_k, .data = {.path = range}};
 }
 
-class request_t;
+class server_t;
+class batch_t;
 
-/** A reply whose head left and whose body is appended part by part until @c end; destroying it
- *  ends it and waits for its file parts to send. */
-class reply_stream_t {
-    ucall_server_t server_ = nullptr;
-    ucall_received_http_request_t request_ = nullptr;
-
-    friend class request_t;
-    reply_stream_t(ucall_server_t server, ucall_received_http_request_t request) noexcept
-        : server_(server), request_(request) {}
-
-  public:
-    reply_stream_t() noexcept = default;
-    reply_stream_t(reply_stream_t&& other) noexcept
-        : server_(other.server_), request_(std::exchange(other.request_, nullptr)) {}
-    reply_stream_t& operator=(reply_stream_t&& other) noexcept {
-        std::swap(server_, other.server_);
-        std::swap(request_, other.request_);
-        return *this;
-    }
-    reply_stream_t(reply_stream_t const&) = delete;
-    reply_stream_t& operator=(reply_stream_t const&) = delete;
-
-    ~reply_stream_t() noexcept {
-        if (!request_) return;
-        [[maybe_unused]] status_t const ended = std::move(*this).end().wait();
-    }
-
-    /** Queues @p parts on the body together, or none of them, answering
-     *  @c status_code_t::would_block_k while the peer lags behind the parts already queued. */
-    status_t append(std::span<ucall_reply_part_t const> parts) noexcept {
-        ucall_server_reply_append_t arguments {.server = server_,
-                                               .request = request_,
-                                               .parts = parts.data(),
-                                               .parts_count = parts.size()};
-        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_reply_append(&arguments);
-        });
-    }
-
-    /** Ends the body, final once its file parts are sent. */
-    deferred<> end() && noexcept {
-        return deferred<>([this](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            ucall_server_reply_end_t arguments {.server = server_, .outcome = outcome, .request = &request_};
-            ucall_server_reply_end(&arguments);
-        });
-    }
-};
-
-/**
- *  @brief A received request, owned by one thread at a time, answered at most once.
- *
- *  Reads view the received bytes until the reply. A reply takes the request, as in
- *  @c std::move(request).reply(...), and a request destroyed without one answers 500. A reply the
- *  library refused leaves the request retained, answering 500 once destroyed.
- */
+/** A received request: a move-only handle the server's verbs read and answer, kept anywhere until a
+ *  reply, a release, its reply deadline or the server's stop takes it. Dropping one does nothing,
+ *  as its loop answers it 504 at the deadline; it then holds its slot until the server is freed,
+ *  and a loop holding too many answers new requests 503. */
 class request_t {
-    ucall_server_t server_ = nullptr;
-    ucall_received_http_request_t request_ = nullptr;
+    ucall_received_http_request_t handle_ = nullptr;
+    std::uint64_t identity_ = 0;
 
-    /** Reads one counted view through a verb whose @p field receives it. */
-    template <typename arguments_type_>
-    expected<std::string_view> viewed_(void (*verb)(arguments_type_*),
-                                       ucall_bytes_view_t* arguments_type_::* field) const noexcept {
-        ucall_bytes_view_t value {};
-        arguments_type_ arguments {.server = server_, .request = request_};
-        arguments.*field = &value;
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            verb(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {text_view_(value)};
-    }
-
-    /** Looks @p name up through one of the three verbs sharing a name and a value. */
-    template <typename arguments_type_>
-    expected<std::string_view> named_(void (*verb)(arguments_type_*), std::string_view name) const noexcept {
-        ucall_bytes_view_t value {};
-        arguments_type_ arguments {.server = server_, .request = request_, .name = bytes_view(name), .value = &value};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            verb(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {text_view_(value)};
-    }
+    friend class server_t;
+    friend class batch_t;
+    request_t(ucall_received_http_request_t handle, std::uint64_t identity) noexcept
+        : handle_(handle), identity_(identity) {}
 
   public:
     request_t() noexcept = default;
-    request_t(ucall_server_t server, ucall_received_http_request_t request) noexcept
-        : server_(server), request_(request) {}
-    request_t(request_t&& other) noexcept : server_(other.server_), request_(std::exchange(other.request_, nullptr)) {}
+    request_t(request_t&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)), identity_(other.identity_) {}
     request_t& operator=(request_t&& other) noexcept {
-        std::swap(server_, other.server_);
-        std::swap(request_, other.request_);
+        handle_ = std::exchange(other.handle_, nullptr);
+        identity_ = other.identity_;
         return *this;
     }
     request_t(request_t const&) = delete;
     request_t& operator=(request_t const&) = delete;
-
-    ~request_t() noexcept {
-        if (!request_) return;
-        ucall_server_reply_error_t arguments {.server = server_,
-                                              .request = &request_,
-                                              .http_status = ucall_http_status_internal_error_k,
-                                              .message = bytes_view("The request was dropped without a reply")};
-        [[maybe_unused]] status_t const answered = answered_<status_t>(
-            [&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-                arguments.outcome = outcome;
-                ucall_server_reply_error(&arguments);
-            });
-    }
-
-    /** The HTTP method, which tells apart the requests of an endpoint taking any verb. */
-    ucall_verb_t verb() const noexcept { return ucall_server_request_verb(server_, request_); }
-
-    /** The path as sent, still percent-encoded, without the query. */
-    expected<std::string_view> path() const noexcept {
-        return viewed_(ucall_server_request_path, &ucall_server_request_path_t::path);
-    }
-
-    /** The query after the first '?', still percent-encoded, or empty without one. */
-    expected<std::string_view> query_string() const noexcept {
-        return viewed_(ucall_server_request_query, &ucall_server_request_query_t::query);
-    }
-
-    /** The body, decoded from chunked framing if it arrived that way; a streamed endpoint refuses
-     *  it, as @c body_chunk pulls its body. */
-    expected<std::string_view> body() const noexcept {
-        return viewed_(ucall_server_request_body, &ucall_server_request_body_t::body);
-    }
-
-    /** The value the endpoint's template captured under @p name, case-sensitive. */
-    expected<std::string_view> path_parameter(std::string_view name) const noexcept {
-        return named_(ucall_server_request_path_parameter, name);
-    }
-
-    /** The value of query parameter @p name, case-sensitive and still percent-encoded. */
-    expected<std::string_view> query(std::string_view name) const noexcept {
-        return named_(ucall_server_request_query_parameter, name);
-    }
-
-    /** The value of header @p name, matched case-insensitively. */
-    expected<std::string_view> header(std::string_view name) const noexcept {
-        return named_(ucall_server_request_header, name);
-    }
-
-    /** Header field lines, repeated names apart. */
-    std::size_t fields_count() const noexcept { return ucall_server_request_fields_count(server_, request_); }
-
-    /** Header field line @p index in arrival order. */
-    expected<field_t> field(std::size_t index) const noexcept {
-        ucall_bytes_view_t name {}, value {};
-        ucall_server_request_field_t arguments {.server = server_,
-                                                .request = request_,
-                                                .index = index,
-                                                .name = &name,
-                                                .value = &value};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_request_field(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {field_t {text_view_(name), text_view_(value)}};
-    }
-
-    /** Path components, as sent and still percent-encoded. */
-    std::size_t path_segments_count() const noexcept {
-        return ucall_server_request_path_segments_count(server_, request_);
-    }
-
-    /** Path component @p index, counting from zero. */
-    expected<std::string_view> path_segment(std::size_t index) const noexcept {
-        ucall_bytes_view_t segment {};
-        ucall_server_request_path_segment_t arguments {.server = server_,
-                                                       .request = request_,
-                                                       .index = index,
-                                                       .segment = &segment};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_request_path_segment(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {text_view_(segment)};
-    }
-
-    /** Parts of a @c multipart/form-data body, zero for any other body. */
-    std::size_t parts_count() const noexcept { return ucall_server_request_parts_count(server_, request_); }
-
-    /** Part @p index of a @c multipart/form-data body, its payload undecoded. */
-    expected<request_part_t> part(std::size_t index) const noexcept {
-        ucall_bytes_view_t name {}, content_type {}, data {};
-        ucall_server_request_part_t arguments {.server = server_,
-                                               .request = request_,
-                                               .index = index,
-                                               .name = &name,
-                                               .content_type = &content_type,
-                                               .data = &data};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_request_part(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {request_part_t {text_view_(name), text_view_(content_type), text_view_(data)}};
-    }
-
-    /** The interface the request arrived on, the client's key and its address, readable after its
-     *  connection closed. */
-    expected<peer_t> peer() const noexcept {
-        peer_t peer;
-        ucall_server_request_peer_t arguments {.server = server_,
-                                               .request = request_,
-                                               .network_interface_index = &peer.network_interface_index,
-                                               .static_key = &peer.static_key,
-                                               .address = &peer.address};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_request_peer(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {peer};
-    }
-
-    /**
-     *  @brief Pulls the body bytes decoded since the last pull into @p into, empty once the body
-     *      ended and valid until the next pull or the reply; answers a refusal, or success while
-     *      the pull runs.
-     *
-     *  On a streamed endpoint the pull is final once the bytes arrive, which the polling thread
-     *  delivers; a pull from the polling thread itself finding nothing answers
-     *  @c status_code_t::would_block_k instead. On a buffered one the first pull is the whole body.
-     *  The slot waits for its previous call first, if that still runs.
-     */
-    status_t body_chunk(deferred<std::string_view>& into) noexcept {
-        into.resubmit([this](ucall_outcome_t* outcome, outputs<std::string_view>* written) noexcept {
-            ucall_server_request_body_chunk_t arguments {.server = server_,
-                                                         .outcome = outcome,
-                                                         .request = request_,
-                                                         .data = &written->value};
-            ucall_server_request_body_chunk(&arguments);
-        });
-        if (into.status() == status_code_t::deferred_k) return {};
-        return into.wait().status;
-    }
-
-    /** Replies with @p http_status, full header lines like "content-type: text/plain", and
-     *  @p body, generating the length, date and server lines. */
-    status_t reply(ucall_http_status_t http_status, std::span<ucall_bytes_view_t const> headers,
-                   std::string_view body) && noexcept {
-        ucall_server_reply_content_t arguments {.server = server_,
-                                                .request = &request_,
-                                                .http_status = http_status,
-                                                .headers = headers.data(),
-                                                .headers_count = headers.size(),
-                                                .body = bytes_view(body)};
-        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_reply_content(&arguments);
-        });
-    }
-
-    /** Replies with an error @p http_status, 400 or above, and a plain-text @p message. */
-    status_t reply_error(ucall_http_status_t http_status, std::string_view message) && noexcept {
-        ucall_server_reply_error_t arguments {.server = server_,
-                                              .request = &request_,
-                                              .http_status = http_status,
-                                              .message = bytes_view(message)};
-        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_reply_error(&arguments);
-        });
-    }
-
-    /**
-     *  @brief Replies with @p http_status, header lines and @p parts concatenated into the body,
-     *      its length measured from the files.
-     *
-     *  Final on return for bytes alone; with a file or path part the caller's slot @p into stays
-     *  deferred until every part is sent, which the polling thread does, so await it there or wait
-     *  elsewhere. Answers a refusal, or success while the parts send. A part failing before the
-     *  head left replaces the reply with 404, 416 or 500, reported as a status. The slot waits for
-     *  its previous call first, if that still runs.
-     */
-    status_t reply_parts(ucall_http_status_t http_status, std::span<ucall_bytes_view_t const> headers,
-                         std::span<ucall_reply_part_t const> parts, deferred<>& into) && noexcept {
-        into.resubmit([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            ucall_server_reply_vectored_t arguments {.server = server_,
-                                                     .outcome = outcome,
-                                                     .request = &request_,
-                                                     .http_status = http_status,
-                                                     .headers = headers.data(),
-                                                     .headers_count = headers.size(),
-                                                     .parts = parts.data(),
-                                                     .parts_count = parts.size()};
-            ucall_server_reply_vectored(&arguments);
-        });
-        if (into.status() == status_code_t::deferred_k) return {};
-        return into.wait();
-    }
-
-    /** Sends the status line and header lines and opens a body appended part by part: chunked, or
-     *  of the length a @c Content-Length line declares; a closed connection ends the reply here. */
-    expected<reply_stream_t> reply_stream(ucall_http_status_t http_status,
-                                          std::span<ucall_bytes_view_t const> headers) && noexcept {
-        ucall_server_reply_begin_t arguments {.server = server_,
-                                              .request = &request_,
-                                              .http_status = http_status,
-                                              .headers = headers.data(),
-                                              .headers_count = headers.size()};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_reply_begin(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {reply_stream_t {server_, std::exchange(request_, nullptr)}};
-    }
 };
 
-/** The requests one batch callback received, each taken once by @c take or by iterating, which
- *  hands them over in arrival order. A request never taken stays unanswered until the server
- *  itself is freed, so take every one. */
-class batch_t {
-    ucall_server_t server_ = nullptr;
-    std::span<ucall_received_http_request_t const> requests_ {};
+/** An open streamed reply: a move-only handle of the request it answers, which the server's append
+ *  and end verbs take. Dropping one does nothing, as its loop cuts a stream no part reaches within
+ *  the reply deadline. */
+class reply_stream_t {
+    ucall_received_http_request_t handle_ = nullptr;
+    std::uint64_t identity_ = 0;
+
+    friend class server_t;
+    reply_stream_t(ucall_received_http_request_t handle, std::uint64_t identity) noexcept
+        : handle_(handle), identity_(identity) {}
 
   public:
-    /** Hands over each request it passes once, as a range-for over a batch takes them all; one
-     *  passed without being taken answers 500. */
-    class iterator {
-        ucall_server_t server_ = nullptr;
-        std::span<ucall_received_http_request_t const>::iterator position_ {}, end_ {};
-        request_t current_ {};
+    reply_stream_t() noexcept = default;
+    reply_stream_t(reply_stream_t&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)), identity_(other.identity_) {}
+    reply_stream_t& operator=(reply_stream_t&& other) noexcept {
+        handle_ = std::exchange(other.handle_, nullptr);
+        identity_ = other.identity_;
+        return *this;
+    }
+    reply_stream_t(reply_stream_t const&) = delete;
+    reply_stream_t& operator=(reply_stream_t const&) = delete;
+};
 
-        void hold_() noexcept {
-            if (position_ != end_) current_ = request_t {server_, *position_};
-        }
+/** The requests one batch callback received: a view of the library's array, valid during the
+ *  callback, yielding each request by value in arrival order. */
+class batch_t {
+    std::span<ucall_received_http_request_t const> requests_ {};
+    std::uint64_t identity_ = 0;
+
+    friend class server_t;
+    batch_t(std::span<ucall_received_http_request_t const> requests, std::uint64_t identity) noexcept
+        : requests_(requests), identity_(identity) {}
+
+  public:
+    class iterator {
+        std::span<ucall_received_http_request_t const>::iterator position_ {};
+        std::uint64_t identity_ = 0;
 
       public:
-        iterator(ucall_server_t server, std::span<ucall_received_http_request_t const>::iterator position,
-                 std::span<ucall_received_http_request_t const>::iterator end) noexcept
-            : server_(server), position_(position), end_(end) {
-            hold_();
-        }
-
-        /** The request here, moved out, so a second dereference answers an empty request. */
-        request_t operator*() noexcept { return std::move(current_); }
+        iterator(std::span<ucall_received_http_request_t const>::iterator position, std::uint64_t identity) noexcept
+            : position_(position), identity_(identity) {}
+        request_t operator*() const noexcept { return {*position_, identity_}; }
         iterator& operator++() noexcept {
             ++position_;
-            hold_();
             return *this;
         }
         bool operator==(iterator const& other) const noexcept { return position_ == other.position_; }
     };
 
-    batch_t(ucall_server_t server, std::span<ucall_received_http_request_t const> requests) noexcept
-        : server_(server), requests_(requests) {}
-
     std::size_t size() const noexcept { return requests_.size(); }
-    request_t take(std::size_t index) const noexcept { return {server_, requests_[index]}; }
-    iterator begin() const noexcept { return {server_, requests_.begin(), requests_.end()}; }
-    iterator end() const noexcept { return {server_, requests_.end(), requests_.end()}; }
+    request_t operator[](std::size_t index) const noexcept { return {requests_[index], identity_}; }
+    iterator begin() const noexcept { return {requests_.begin(), identity_}; }
+    iterator end() const noexcept { return {requests_.end(), identity_}; }
 };
 
-/** A plain function handling each request of a route. */
-using request_function_t = void (*)(request_t) noexcept;
+/** A plain function handling each request of an endpoint. */
+using request_function_t = void (*)(server_t const&, request_t) noexcept;
 
 /** A plain function handling each batch of a batch endpoint. */
-using batch_function_t = void (*)(batch_t) noexcept;
+using batch_function_t = void (*)(server_t const&, batch_t) noexcept;
 
 /** A request handler with state, which the caller keeps until the server is freed, called
  *  through a const call operator, since every polling loop may run it at once. */
 template <typename handler_type_>
 concept a_request_handler = std::is_object_v<handler_type_> &&
-                            std::is_nothrow_invocable_r_v<void, handler_type_ const&, request_t>;
+                            std::is_nothrow_invocable_r_v<void, handler_type_ const&, server_t const&, request_t>;
 
 /** A batch handler with state, which the caller keeps until the server is freed; one polling owner
  *  drives a batch endpoint at a time, so it needs no const call operator. */
 template <typename handler_type_>
 concept a_batch_handler = std::is_object_v<handler_type_> &&
-                          std::is_nothrow_invocable_r_v<void, handler_type_&, batch_t>;
+                          std::is_nothrow_invocable_r_v<void, handler_type_&, server_t const&, batch_t>;
 
 /** A member function of @p object_type_ handling each request, called on an object the caller
  *  keeps until the server is freed. Every polling loop may run it at once, so the object must be
  *  safe to call from several threads, like an internally synchronized store. */
 template <auto member_, typename object_type_>
-concept a_request_handling_member = requires(object_type_& object, request_t request) {
-    { (object.*member_)(std::move(request)) } noexcept;
+concept a_request_handling_member = requires(object_type_& object, server_t const& server, request_t request) {
+    { (object.*member_)(server, std::move(request)) } noexcept;
 };
 
 /** A member function of @p object_type_ handling each batch, called on an object the caller keeps
  *  until the server is freed. */
 template <auto member_, typename object_type_>
-concept a_batch_handling_member = requires(object_type_& object, batch_t batch) {
-    { (object.*member_)(batch) } noexcept;
+concept a_batch_handling_member = requires(object_type_& object, server_t const& server, batch_t batch) {
+    { (object.*member_)(server, batch) } noexcept;
 };
 
 /** When a batch endpoint dispatches; zero fields take 1, 32 and 10 milliseconds. */
@@ -495,77 +215,22 @@ struct batching_t {
     std::chrono::microseconds max_latency {};
 };
 
-/** One pooled batch endpoint, whose one queue gathers every event loop's requests and is drained
- *  by one thread at a time; valid until its server is freed. */
-class pooled_batch_endpoint_t {
-    ucall_server_t server_ = nullptr;
-    ucall_http_batch_endpoint_t endpoint_ = nullptr;
+/** A pooled batch endpoint, whose one queue gathers every event loop's requests for the thread
+ *  taking its batches; valid until its server is freed. */
+struct pooled_batch_endpoint_t {
+    ucall_http_batch_endpoint_t handle = nullptr;
 
-  public:
-    pooled_batch_endpoint_t() noexcept = default;
-    pooled_batch_endpoint_t(ucall_server_t server, ucall_http_batch_endpoint_t endpoint) noexcept
-        : server_(server), endpoint_(endpoint) {}
-
-    /** Runs the handler on this thread if a batch is due, waiting up to @p timeout for one; zero
-     *  performs one nonblocking round. */
-    status_t take_batch(std::chrono::microseconds timeout) const noexcept {
-        ucall_server_take_pooled_batch_t arguments {.server = server_,
-                                                    .endpoint = endpoint_,
-                                                    .timeout_microseconds = static_cast<std::size_t>(timeout.count())};
-        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_take_pooled_batch(&arguments);
-        });
-    }
-
-    /** Runs the handler on this thread for every due batch until the server stops. */
-    status_t take_batches() const noexcept {
-        ucall_server_take_pooled_batches_t arguments {.server = server_, .endpoint = endpoint_};
-        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_take_pooled_batches(&arguments);
-        });
-    }
-
-    /** A snapshot of the endpoint's counters, readable from any thread while it is polled. */
-    expected<batch_endpoint_statistics_t> statistics() const noexcept {
-        batch_endpoint_statistics_t statistics {};
-        ucall_server_batch_endpoint_statistics_t arguments {.server = server_,
-                                                            .endpoint = endpoint_,
-                                                            .statistics = &statistics};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_batch_endpoint_statistics(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {statistics};
-    }
+    /** The server that registered it, whose verbs alone take it. */
+    std::uint64_t identity = 0;
 };
 
-/** One local batch endpoint, whose event loops each fire their own batches, so nothing drains
- *  it; valid until its server is freed. */
-class local_batch_endpoint_t {
-    ucall_server_t server_ = nullptr;
-    ucall_http_batch_endpoint_t endpoint_ = nullptr;
+/** A local batch endpoint, whose event loops each fire their own batches, so nothing takes them;
+ *  valid until its server is freed. */
+struct local_batch_endpoint_t {
+    ucall_http_batch_endpoint_t handle = nullptr;
 
-  public:
-    local_batch_endpoint_t() noexcept = default;
-    local_batch_endpoint_t(ucall_server_t server, ucall_http_batch_endpoint_t endpoint) noexcept
-        : server_(server), endpoint_(endpoint) {}
-
-    /** A snapshot of the endpoint's counters, readable from any thread while its loops run. */
-    expected<batch_endpoint_statistics_t> statistics() const noexcept {
-        batch_endpoint_statistics_t statistics {};
-        ucall_server_batch_endpoint_statistics_t arguments {.server = server_,
-                                                            .endpoint = endpoint_,
-                                                            .statistics = &statistics};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_server_batch_endpoint_statistics(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {statistics};
-    }
+    /** The server that registered it, whose verbs alone take it. */
+    std::uint64_t identity = 0;
 };
 
 /** One address a server answers on, with the security and admission limits of the connections
@@ -664,57 +329,99 @@ struct server_options_t {
 
     /** A ceiling on the CPU class; unknown sets none. */
     ucall_cpu_class_t cpu_class_ceiling = ucall_cpu_class_unknown_k;
+
+    /** How long a handler may hold a request before its loop answers it 504; zero means 30 s, and
+     *  @c server_t::make refuses a negative one. */
+    std::chrono::microseconds reply_timeout {};
 };
 
 /**
- *  @brief An HTTP server over one or more interfaces, polled by application threads.
+ *  @brief An HTTP server over one or more interfaces, polled by application threads, which owns the
+ *      verbs of the C layer: registration, polling, request reads, replies and batch polling.
  *
- *  Register every route before any loop is polled, then poll each event loop from one thread at a
- *  time. Destroying it frees the server, which the bound clients must not outlive. A route keeps
- *  nothing here: its handler is a template argument, and a member's object or a callable is the
- *  context the library hands back.
+ *  Register every endpoint before any loop is polled, then poll each event loop from one thread at
+ *  a time. Each read and reply takes the request it works on, as the C verbs do, and refuses one
+ *  another server received with @c status_code_t::invalid_argument_k. Destroying the server frees
+ *  it, which the bound clients must not outlive. An endpoint keeps nothing here: its handler is a
+ *  template argument, and a member's object or a callable is the context the library hands back.
  */
 class server_t {
     owner<ucall_server_t, ucall_server_free> owner_ {};
-    ucall_server_options_t resolved_ {};
+
+    /** What every verb answers for a request another server received. */
+    static constexpr status_t foreign_request_k {status_code_t::invalid_argument_k,
+                                                 "The request belongs to another server"};
+
+    /** What every verb answers for a batch endpoint another server registered. */
+    static constexpr status_t foreign_endpoint_k {status_code_t::invalid_argument_k,
+                                                  "The endpoint belongs to another server"};
+
+    explicit server_t(ucall_server_t library_owned) noexcept : owner_(library_owned) {}
+
+    std::uint64_t identity_() const noexcept { return ucall_server_identity(owner_.handle()); }
+
+    /** Whether a non-null @p handle carrying @p identity belongs to another server. */
+    bool foreign_(void const* handle, std::uint64_t identity) const noexcept {
+        return handle && identity != identity_();
+    }
+
+    /** Runs @p call over the server a callback names, whose handle the library owns, so the server
+     *  handed to the call lives for that call alone and frees nothing. */
+    template <typename call_type_>
+    static void for_callback_(ucall_server_t handle, call_type_ const& call) noexcept {
+        server_t server {handle};
+        call(server);
+        [[maybe_unused]] ucall_server_t const returned = server.owner_.release();
+    }
 
     template <request_function_t function_>
-    static void function_trampoline_(ucall_server_t server, ucall_received_http_request_t request, void*) noexcept {
-        function_(request_t {server, request});
+    static void function_trampoline_(ucall_server_t handle, ucall_received_http_request_t request, void*) noexcept {
+        for_callback_(handle,
+                      [request](server_t const& server) noexcept { function_(server, {request, server.identity_()}); });
     }
 
     template <auto member_, typename object_type_>
-    static void member_trampoline_(ucall_server_t server, ucall_received_http_request_t request,
+    static void member_trampoline_(ucall_server_t handle, ucall_received_http_request_t request,
                                    void* context) noexcept {
-        (static_cast<object_type_*>(context)->*member_)(request_t {server, request});
+        for_callback_(handle, [request, context](server_t const& server) noexcept {
+            (static_cast<object_type_*>(context)->*member_)(server, {request, server.identity_()});
+        });
     }
 
     template <typename handler_type_>
-    static void handler_trampoline_(ucall_server_t server, ucall_received_http_request_t request,
+    static void handler_trampoline_(ucall_server_t handle, ucall_received_http_request_t request,
                                     void* context) noexcept {
-        (*static_cast<handler_type_ const*>(context))(request_t {server, request});
+        for_callback_(handle, [request, context](server_t const& server) noexcept {
+            (*static_cast<handler_type_ const*>(context))(server, {request, server.identity_()});
+        });
     }
 
     template <batch_function_t function_>
-    static void batch_function_trampoline_(ucall_server_t server, ucall_received_http_request_t const* requests,
+    static void batch_function_trampoline_(ucall_server_t handle, ucall_received_http_request_t const* requests,
                                            std::size_t count, void*) noexcept {
-        function_(batch_t {server, {requests, count}});
+        for_callback_(handle, [requests, count](server_t const& server) noexcept {
+            function_(server, batch_t {{requests, count}, server.identity_()});
+        });
     }
 
     template <auto member_, typename object_type_>
-    static void batch_member_trampoline_(ucall_server_t server, ucall_received_http_request_t const* requests,
+    static void batch_member_trampoline_(ucall_server_t handle, ucall_received_http_request_t const* requests,
                                          std::size_t count, void* context) noexcept {
-        (static_cast<object_type_*>(context)->*member_)(batch_t {server, {requests, count}});
+        for_callback_(handle, [requests, count, context](server_t const& server) noexcept {
+            (static_cast<object_type_*>(context)->*member_)(server, batch_t {{requests, count}, server.identity_()});
+        });
     }
 
     template <typename handler_type_>
-    static void batch_handler_trampoline_(ucall_server_t server, ucall_received_http_request_t const* requests,
+    static void batch_handler_trampoline_(ucall_server_t handle, ucall_received_http_request_t const* requests,
                                           std::size_t count, void* context) noexcept {
-        (*static_cast<handler_type_*>(context))(batch_t {server, {requests, count}});
+        for_callback_(handle, [requests, count, context](server_t const& server) noexcept {
+            (*static_cast<handler_type_*>(context))(server, batch_t {{requests, count}, server.identity_()});
+        });
     }
 
-    status_t routed_(std::string_view path, ucall_verb_t verb, ucall_body_delivery_t delivery,
-                     ucall_received_http_request_callback_t callback, void* context) noexcept {
+    status_t endpoint_(std::string_view path, ucall_verb_t verb, ucall_body_delivery_t delivery,
+                       ucall_received_http_request_callback_t callback, void* context) noexcept {
         ucall_server_add_http_endpoint_t arguments {.server = owner_.handle(),
                                                     .uri_template = bytes_view(path),
                                                     .verb = verb,
@@ -728,10 +435,10 @@ class server_t {
     }
 
     template <typename endpoint_type_>
-    expected<endpoint_type_> batch_routed_(std::string_view path, ucall_verb_t verb, batching_t const& batching,
-                                           void (*add_endpoint)(ucall_server_add_http_pooled_batch_endpoint_t*),
-                                           ucall_received_http_batch_callback_t callback, void* context) noexcept {
-        ucall_http_batch_endpoint_t endpoint = nullptr;
+    expected<endpoint_type_> batch_endpoint_(std::string_view path, ucall_verb_t verb, batching_t const& batching,
+                                             void (*add_endpoint)(ucall_server_add_http_pooled_batch_endpoint_t*),
+                                             ucall_received_http_batch_callback_t callback, void* context) noexcept {
+        endpoint_type_ endpoint {};
         ucall_server_add_http_pooled_batch_endpoint_t arguments {
             .server = owner_.handle(),
             .uri_template = bytes_view(path),
@@ -741,20 +448,96 @@ class server_t {
             .min_batch_size = batching.min_batch_size,
             .max_batch_size = batching.max_batch_size,
             .max_latency_microseconds = static_cast<std::size_t>(batching.max_latency.count()),
-            .endpoint = &endpoint};
+            .endpoint = &endpoint.handle};
         status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
             arguments.outcome = outcome;
             add_endpoint(&arguments);
         });
         if (status.failed()) return {{}, status};
-        return {endpoint_type_ {owner_.handle(), endpoint}};
+        endpoint.identity = identity_();
+        return {endpoint};
+    }
+
+    /** Reads one counted view of @p request through a verb whose @p field receives it. */
+    template <typename arguments_type_>
+    expected<std::string_view> viewed_(request_t const& request, void (*verb)(arguments_type_*),
+                                       ucall_bytes_view_t* arguments_type_::* field) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return {{}, foreign_request_k};
+        ucall_bytes_view_t value {};
+        arguments_type_ arguments {.server = owner_.handle(), .request = request.handle_};
+        arguments.*field = &value;
+        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            verb(&arguments);
+        });
+        if (status.failed()) return {{}, status};
+        return {text_view_(value)};
+    }
+
+    /** Looks @p name up in @p request through one of the three verbs sharing a name and a value. */
+    template <typename arguments_type_>
+    expected<std::string_view> named_(request_t const& request, void (*verb)(arguments_type_*),
+                                      std::string_view name) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return {{}, foreign_request_k};
+        ucall_bytes_view_t value {};
+        arguments_type_ arguments {.server = owner_.handle(),
+                                   .request = request.handle_,
+                                   .name = bytes_view(name),
+                                   .value = &value};
+        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            verb(&arguments);
+        });
+        if (status.failed()) return {{}, status};
+        return {text_view_(value)};
+    }
+
+    /** Counts what @p request holds through a counting verb, zero for another server's. */
+    std::size_t counted_(request_t const& request,
+                         std::size_t (*verb)(ucall_server_t, ucall_received_http_request_t)) const noexcept {
+        return !foreign_(request.handle_, request.identity_) ? verb(owner_.handle(), request.handle_) : 0;
+    }
+
+    template <typename endpoint_type_>
+    expected<batch_endpoint_statistics_t> batch_statistics_(endpoint_type_ endpoint) const noexcept {
+        if (foreign_(endpoint.handle, endpoint.identity)) return {{}, foreign_endpoint_k};
+        batch_endpoint_statistics_t statistics {};
+        ucall_server_batch_endpoint_statistics_t arguments {.server = owner_.handle(),
+                                                            .endpoint = endpoint.handle,
+                                                            .statistics = &statistics};
+        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_batch_endpoint_statistics(&arguments);
+        });
+        if (status.failed()) return {{}, status};
+        return {statistics};
+    }
+
+    /** The options as the library resolved them, which the server holds, so the server a callback
+     *  receives reads them as its owner does. */
+    ucall_server_options_t resolved_() const noexcept {
+        ucall_server_options_t const* const options = ucall_server_options(owner_.handle());
+        return options ? *options : ucall_server_options_t {};
+    }
+
+    std::span<ucall_network_interface_t const> resolved_interfaces_() const noexcept {
+        ucall_server_options_t const* const options = ucall_server_options(owner_.handle());
+        if (!options) return {};
+        return {options->interfaces, options->interfaces_count};
     }
 
   public:
+    server_t() noexcept = default;
+
     /** Starts a server answering on @p interfaces, whose callbacks it calls until it is freed. */
     template <std::size_t count_>
     static expected<server_t> make(interface_t const (&interfaces)[count_],
                                    server_options_t const& options = {}) noexcept {
+        std::chrono::microseconds::rep const reply_timeout = options.reply_timeout.count();
+        if (reply_timeout < 0)
+            return {{}, status_t {status_code_t::invalid_argument_k, "The reply timeout is negative"}};
+        if (!std::in_range<std::size_t>(reply_timeout))
+            return {{}, status_t {status_code_t::overflow_k, "The reply timeout is too large"}};
         std::array<ucall_network_interface_t, count_> lowered {};
         for (std::size_t index = 0; index != count_; ++index) lowered[index] = interfaces[index].raw();
         ucall_server_options_t const config {
@@ -768,11 +551,10 @@ class server_t {
             .metrics_tags_count = options.metrics_tags.size(),
             .metrics_interval_microseconds = static_cast<std::size_t>(options.metrics_interval.count()),
             .backend = options.backend,
-            .cpu_class_ceiling = options.cpu_class_ceiling};
+            .cpu_class_ceiling = options.cpu_class_ceiling,
+            .reply_timeout_microseconds = static_cast<std::size_t>(reply_timeout)};
         server_t server;
-        ucall_server_init_t arguments {.server = server.owner_.handle_field(),
-                                       .options = &config,
-                                       .resolved = &server.resolved_};
+        ucall_server_init_t arguments {.server = server.owner_.handle_field(), .options = &config};
         status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
             arguments.outcome = outcome;
             ucall_server_init(&arguments);
@@ -792,10 +574,10 @@ class server_t {
     }
 
     /** The I/O backend the server resolved to. */
-    ucall_io_backend_t backend() const noexcept { return resolved_.backend; }
+    ucall_io_backend_t backend() const noexcept { return resolved_().backend; }
 
     /** The CPU class the server resolved to under its ceiling. */
-    ucall_cpu_class_t cpu_class_ceiling() const noexcept { return resolved_.cpu_class_ceiling; }
+    ucall_cpu_class_t cpu_class_ceiling() const noexcept { return resolved_().cpu_class_ceiling; }
 
     /** The numeric address interface @p index listens on, with the port it bound. */
     expected<std::string_view> address(std::size_t index) const noexcept {
@@ -820,133 +602,137 @@ class server_t {
      *
      *  Templates capture @c {name} segments and a greedy @c {*name} tail; literal segments match
      *  before captures. A streamed @p delivery runs the handler once the headers arrive, the body
-     *  still to be pulled through @c request_t::body_chunk.
+     *  still to be pulled through @c request_body_chunk.
      */
     template <request_function_t function_>
-    status_t route(std::string_view path, ucall_verb_t verb,
-                   ucall_body_delivery_t delivery = ucall_body_delivery_buffered_k) noexcept {
-        return routed_(path, verb, delivery, &function_trampoline_<function_>, nullptr);
+    status_t add_http_endpoint(std::string_view path, ucall_verb_t verb,
+                               ucall_body_delivery_t delivery = ucall_body_delivery_buffered_k) noexcept {
+        return endpoint_(path, verb, delivery, &function_trampoline_<function_>, nullptr);
     }
 
     /** Routes like the function overload to the member function @p member_ of @p object, which
      *  the caller keeps until the server is freed. */
     template <auto member_, typename object_type_>
         requires a_request_handling_member<member_, object_type_>
-    status_t route(std::string_view path, ucall_verb_t verb, object_type_& object,
-                   ucall_body_delivery_t delivery = ucall_body_delivery_buffered_k) noexcept {
-        return routed_(path, verb, delivery, &member_trampoline_<member_, object_type_>, &object);
+    status_t add_http_endpoint(std::string_view path, ucall_verb_t verb, object_type_& object,
+                               ucall_body_delivery_t delivery = ucall_body_delivery_buffered_k) noexcept {
+        return endpoint_(path, verb, delivery, &member_trampoline_<member_, object_type_>, &object);
     }
 
     /** Routes like the function overload to a @p handler with state, which the caller keeps until
      *  the server is freed. Every polling loop calls it as const; the reference is non-const only
      *  because the C context is @c void*. */
     template <a_request_handler handler_type_>
-    status_t route(std::string_view path, ucall_verb_t verb, handler_type_& handler,
-                   ucall_body_delivery_t delivery = ucall_body_delivery_buffered_k) noexcept {
-        return routed_(path, verb, delivery, &handler_trampoline_<handler_type_>, &handler);
+    status_t add_http_endpoint(std::string_view path, ucall_verb_t verb, handler_type_& handler,
+                               ucall_body_delivery_t delivery = ucall_body_delivery_buffered_k) noexcept {
+        return endpoint_(path, verb, delivery, &handler_trampoline_<handler_type_>, &handler);
     }
 
     /** Routes GET requests on @p path to the function or member @p handler_, the member's object
      *  following the path. */
     template <auto handler_, typename... object_types_>
     status_t get(std::string_view path, object_types_&... object) noexcept {
-        return route<handler_>(path, ucall_verb_get_k, object...);
+        return add_http_endpoint<handler_>(path, ucall_verb_get_k, object...);
     }
 
     /** Routes GET requests on @p path to a @p handler the caller keeps. */
     template <a_request_handler handler_type_>
     status_t get(std::string_view path, handler_type_& handler) noexcept {
-        return route(path, ucall_verb_get_k, handler);
+        return add_http_endpoint(path, ucall_verb_get_k, handler);
     }
 
     /** Routes POST requests on @p path to the function or member @p handler_. */
     template <auto handler_, typename... object_types_>
     status_t post(std::string_view path, object_types_&... object) noexcept {
-        return route<handler_>(path, ucall_verb_post_k, object...);
+        return add_http_endpoint<handler_>(path, ucall_verb_post_k, object...);
     }
 
     /** Routes POST requests on @p path to a @p handler the caller keeps. */
     template <a_request_handler handler_type_>
     status_t post(std::string_view path, handler_type_& handler) noexcept {
-        return route(path, ucall_verb_post_k, handler);
+        return add_http_endpoint(path, ucall_verb_post_k, handler);
     }
 
     /** Routes PUT requests on @p path to the function or member @p handler_. */
     template <auto handler_, typename... object_types_>
     status_t put(std::string_view path, object_types_&... object) noexcept {
-        return route<handler_>(path, ucall_verb_put_k, object...);
+        return add_http_endpoint<handler_>(path, ucall_verb_put_k, object...);
     }
 
     /** Routes PUT requests on @p path to a @p handler the caller keeps. */
     template <a_request_handler handler_type_>
     status_t put(std::string_view path, handler_type_& handler) noexcept {
-        return route(path, ucall_verb_put_k, handler);
+        return add_http_endpoint(path, ucall_verb_put_k, handler);
     }
 
     /** Routes DELETE requests on @p path to the function or member @p handler_, spelled with an
      *  underscore as the method's name is a keyword. */
     template <auto handler_, typename... object_types_>
     status_t delete_(std::string_view path, object_types_&... object) noexcept {
-        return route<handler_>(path, ucall_verb_delete_k, object...);
+        return add_http_endpoint<handler_>(path, ucall_verb_delete_k, object...);
     }
 
     /** Routes DELETE requests on @p path to a @p handler the caller keeps. */
     template <a_request_handler handler_type_>
     status_t delete_(std::string_view path, handler_type_& handler) noexcept {
-        return route(path, ucall_verb_delete_k, handler);
+        return add_http_endpoint(path, ucall_verb_delete_k, handler);
     }
 
     /** Routes PATCH requests on @p path to the function or member @p handler_. */
     template <auto handler_, typename... object_types_>
     status_t patch(std::string_view path, object_types_&... object) noexcept {
-        return route<handler_>(path, ucall_verb_patch_k, object...);
+        return add_http_endpoint<handler_>(path, ucall_verb_patch_k, object...);
     }
 
     /** Routes PATCH requests on @p path to a @p handler the caller keeps. */
     template <a_request_handler handler_type_>
     status_t patch(std::string_view path, handler_type_& handler) noexcept {
-        return route(path, ucall_verb_patch_k, handler);
+        return add_http_endpoint(path, ucall_verb_patch_k, handler);
     }
 
     /** Collects requests matching @p path and @p verb from every event loop into one queue, which
-     *  the returned endpoint drains into the plain function @p function_ on its polling thread. */
+     *  @c take_pooled_batch and @c take_pooled_batches drain into the plain function @p function_
+     *  on their thread. */
     template <batch_function_t function_>
-    expected<pooled_batch_endpoint_t> pooled_batch(std::string_view path, ucall_verb_t verb,
-                                                   batching_t const& batching) noexcept {
-        return batch_routed_<pooled_batch_endpoint_t>(path, verb, batching,
-                                                      &ucall_server_add_http_pooled_batch_endpoint,
-                                                      &batch_function_trampoline_<function_>, nullptr);
+    expected<pooled_batch_endpoint_t> add_http_pooled_batch_endpoint(std::string_view path, ucall_verb_t verb,
+                                                                     batching_t const& batching) noexcept {
+        return batch_endpoint_<pooled_batch_endpoint_t>(path, verb, batching,
+                                                        &ucall_server_add_http_pooled_batch_endpoint,
+                                                        &batch_function_trampoline_<function_>, nullptr);
     }
 
     /** Batches like the function overload into the member function @p member_ of @p object, which
      *  the caller keeps until the server is freed. */
     template <auto member_, typename object_type_>
         requires a_batch_handling_member<member_, object_type_>
-    expected<pooled_batch_endpoint_t> pooled_batch(std::string_view path, ucall_verb_t verb, batching_t const& batching,
-                                                   object_type_& object) noexcept {
-        return batch_routed_<pooled_batch_endpoint_t>(path, verb, batching,
-                                                      &ucall_server_add_http_pooled_batch_endpoint,
-                                                      &batch_member_trampoline_<member_, object_type_>, &object);
+    expected<pooled_batch_endpoint_t> add_http_pooled_batch_endpoint(std::string_view path, ucall_verb_t verb,
+                                                                     batching_t const& batching,
+                                                                     object_type_& object) noexcept {
+        return batch_endpoint_<pooled_batch_endpoint_t>(path, verb, batching,
+                                                        &ucall_server_add_http_pooled_batch_endpoint,
+                                                        &batch_member_trampoline_<member_, object_type_>, &object);
     }
 
     /** Batches like the function overload into a @p handler with state, which the caller keeps
      *  until the server is freed. */
     template <a_batch_handler handler_type_>
-    expected<pooled_batch_endpoint_t> pooled_batch(std::string_view path, ucall_verb_t verb, batching_t const& batching,
-                                                   handler_type_& handler) noexcept {
-        return batch_routed_<pooled_batch_endpoint_t>(path, verb, batching,
-                                                      &ucall_server_add_http_pooled_batch_endpoint,
-                                                      &batch_handler_trampoline_<handler_type_>, &handler);
+    expected<pooled_batch_endpoint_t> add_http_pooled_batch_endpoint(std::string_view path, ucall_verb_t verb,
+                                                                     batching_t const& batching,
+                                                                     handler_type_& handler) noexcept {
+        return batch_endpoint_<pooled_batch_endpoint_t>(path, verb, batching,
+                                                        &ucall_server_add_http_pooled_batch_endpoint,
+                                                        &batch_handler_trampoline_<handler_type_>, &handler);
     }
 
     /** Batches requests matching @p path and @p verb per event loop into the plain function
      *  @p function_, which each loop runs on its own requests inside @c take_call or @c take_calls,
      *  where it may reply; it must not take calls itself. */
     template <batch_function_t function_>
-    expected<local_batch_endpoint_t> local_batch(std::string_view path, ucall_verb_t verb,
-                                                 batching_t const& batching) noexcept {
-        return batch_routed_<local_batch_endpoint_t>(path, verb, batching, &ucall_server_add_http_local_batch_endpoint,
-                                                     &batch_function_trampoline_<function_>, nullptr);
+    expected<local_batch_endpoint_t> add_http_local_batch_endpoint(std::string_view path, ucall_verb_t verb,
+                                                                   batching_t const& batching) noexcept {
+        return batch_endpoint_<local_batch_endpoint_t>(path, verb, batching,
+                                                       &ucall_server_add_http_local_batch_endpoint,
+                                                       &batch_function_trampoline_<function_>, nullptr);
     }
 
     /** Batches locally like the function overload into the member function @p member_ of
@@ -954,10 +740,12 @@ class server_t {
      *  at once, so the object must be safe to call from several threads. */
     template <auto member_, typename object_type_>
         requires a_batch_handling_member<member_, object_type_>
-    expected<local_batch_endpoint_t> local_batch(std::string_view path, ucall_verb_t verb, batching_t const& batching,
-                                                 object_type_& object) noexcept {
-        return batch_routed_<local_batch_endpoint_t>(path, verb, batching, &ucall_server_add_http_local_batch_endpoint,
-                                                     &batch_member_trampoline_<member_, object_type_>, &object);
+    expected<local_batch_endpoint_t> add_http_local_batch_endpoint(std::string_view path, ucall_verb_t verb,
+                                                                   batching_t const& batching,
+                                                                   object_type_& object) noexcept {
+        return batch_endpoint_<local_batch_endpoint_t>(path, verb, batching,
+                                                       &ucall_server_add_http_local_batch_endpoint,
+                                                       &batch_member_trampoline_<member_, object_type_>, &object);
     }
 
     /** Batches locally like the function overload into a @p handler the caller keeps until the
@@ -965,10 +753,12 @@ class server_t {
      *  the same time. */
     template <typename handler_type_>
         requires a_batch_handler<handler_type_ const>
-    expected<local_batch_endpoint_t> local_batch(std::string_view path, ucall_verb_t verb, batching_t const& batching,
-                                                 handler_type_& handler) noexcept {
-        return batch_routed_<local_batch_endpoint_t>(path, verb, batching, &ucall_server_add_http_local_batch_endpoint,
-                                                     &batch_handler_trampoline_<handler_type_ const>, &handler);
+    expected<local_batch_endpoint_t> add_http_local_batch_endpoint(std::string_view path, ucall_verb_t verb,
+                                                                   batching_t const& batching,
+                                                                   handler_type_& handler) noexcept {
+        return batch_endpoint_<local_batch_endpoint_t>(path, verb, batching,
+                                                       &ucall_server_add_http_local_batch_endpoint,
+                                                       &batch_handler_trampoline_<handler_type_ const>, &handler);
     }
 
     /** Advances one event loop, running the handlers of the requests it completes on this thread,
@@ -993,6 +783,29 @@ class server_t {
         });
     }
 
+    /** Runs @p endpoint's handler on this thread if a batch is due, waiting up to @p timeout for
+     *  one; zero performs one nonblocking round. */
+    status_t take_pooled_batch(pooled_batch_endpoint_t endpoint, std::chrono::microseconds timeout) const noexcept {
+        if (foreign_(endpoint.handle, endpoint.identity)) return foreign_endpoint_k;
+        ucall_server_take_pooled_batch_t arguments {.server = owner_.handle(),
+                                                    .endpoint = endpoint.handle,
+                                                    .timeout_microseconds = static_cast<std::size_t>(timeout.count())};
+        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_take_pooled_batch(&arguments);
+        });
+    }
+
+    /** Runs @p endpoint's handler on this thread for every due batch until the server stops. */
+    status_t take_pooled_batches(pooled_batch_endpoint_t endpoint) const noexcept {
+        if (foreign_(endpoint.handle, endpoint.identity)) return foreign_endpoint_k;
+        ucall_server_take_pooled_batches_t arguments {.server = owner_.handle(), .endpoint = endpoint.handle};
+        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_take_pooled_batches(&arguments);
+        });
+    }
+
     /** Requests shutdown from any thread, handlers included: the first call drains, answering the
      *  requests already held, and a second one cuts the replies still in flight. */
     void stop() const noexcept { ucall_server_stop(owner_.handle()); }
@@ -1011,9 +824,292 @@ class server_t {
         return {statistics};
     }
 
-  private:
-    std::span<ucall_network_interface_t const> resolved_interfaces_() const noexcept {
-        return {resolved_.interfaces, resolved_.interfaces_count};
+    /** A snapshot of a pooled batch endpoint's counters, readable from any thread while it is
+     *  polled. */
+    expected<batch_endpoint_statistics_t> batch_endpoint_statistics(pooled_batch_endpoint_t endpoint) const noexcept {
+        return batch_statistics_(endpoint);
+    }
+
+    /** A snapshot of a local batch endpoint's counters, readable from any thread while its loops
+     *  run. */
+    expected<batch_endpoint_statistics_t> batch_endpoint_statistics(local_batch_endpoint_t endpoint) const noexcept {
+        return batch_statistics_(endpoint);
+    }
+
+    /** The HTTP method of @p request, which tells apart the requests of an endpoint taking any
+     *  verb; unknown for another server's. */
+    ucall_verb_t request_verb(request_t const& request) const noexcept {
+        return !foreign_(request.handle_, request.identity_)
+                   ? ucall_server_request_verb(owner_.handle(), request.handle_)
+                   : ucall_verb_unknown_k;
+    }
+
+    /** The path of @p request as sent, still percent-encoded, without the query. */
+    expected<std::string_view> request_path(request_t const& request) const noexcept {
+        return viewed_(request, ucall_server_request_path, &ucall_server_request_path_t::path);
+    }
+
+    /** The query of @p request after the first '?', still percent-encoded, or empty without one. */
+    expected<std::string_view> request_query(request_t const& request) const noexcept {
+        return viewed_(request, ucall_server_request_query, &ucall_server_request_query_t::query);
+    }
+
+    /** The body of @p request, decoded from chunked framing if it arrived that way; a streamed
+     *  endpoint refuses it, as @c request_body_chunk pulls its body. */
+    expected<std::string_view> request_body(request_t const& request) const noexcept {
+        return viewed_(request, ucall_server_request_body, &ucall_server_request_body_t::body);
+    }
+
+    /** The value the endpoint's template captured under @p name, case-sensitive. */
+    expected<std::string_view> request_path_parameter(request_t const& request, std::string_view name) const noexcept {
+        return named_(request, ucall_server_request_path_parameter, name);
+    }
+
+    /** The value of query parameter @p name, case-sensitive and still percent-encoded. */
+    expected<std::string_view> request_query_parameter(request_t const& request, std::string_view name) const noexcept {
+        return named_(request, ucall_server_request_query_parameter, name);
+    }
+
+    /** The value of header @p name, matched case-insensitively. */
+    expected<std::string_view> request_header(request_t const& request, std::string_view name) const noexcept {
+        return named_(request, ucall_server_request_header, name);
+    }
+
+    /** Header field lines of @p request, repeated names apart. */
+    std::size_t request_fields_count(request_t const& request) const noexcept {
+        return counted_(request, ucall_server_request_fields_count);
+    }
+
+    /** Header field line @p index of @p request in arrival order. */
+    expected<field_t> request_field(request_t const& request, std::size_t index) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return {{}, foreign_request_k};
+        ucall_bytes_view_t name {}, value {};
+        ucall_server_request_field_t arguments {.server = owner_.handle(),
+                                                .request = request.handle_,
+                                                .index = index,
+                                                .name = &name,
+                                                .value = &value};
+        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_request_field(&arguments);
+        });
+        if (status.failed()) return {{}, status};
+        return {field_t {text_view_(name), text_view_(value)}};
+    }
+
+    /** Path components of @p request, as sent and still percent-encoded. */
+    std::size_t request_path_segments_count(request_t const& request) const noexcept {
+        return counted_(request, ucall_server_request_path_segments_count);
+    }
+
+    /** Path component @p index of @p request, counting from zero. */
+    expected<std::string_view> request_path_segment(request_t const& request, std::size_t index) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return {{}, foreign_request_k};
+        ucall_bytes_view_t segment {};
+        ucall_server_request_path_segment_t arguments {.server = owner_.handle(),
+                                                       .request = request.handle_,
+                                                       .index = index,
+                                                       .segment = &segment};
+        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_request_path_segment(&arguments);
+        });
+        if (status.failed()) return {{}, status};
+        return {text_view_(segment)};
+    }
+
+    /** Parts of a @c multipart/form-data body, zero for any other body. */
+    std::size_t request_parts_count(request_t const& request) const noexcept {
+        return counted_(request, ucall_server_request_parts_count);
+    }
+
+    /** Part @p index of a @c multipart/form-data body, its payload undecoded. */
+    expected<request_part_t> request_part(request_t const& request, std::size_t index) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return {{}, foreign_request_k};
+        ucall_bytes_view_t name {}, content_type {}, data {};
+        ucall_server_request_part_t arguments {.server = owner_.handle(),
+                                               .request = request.handle_,
+                                               .index = index,
+                                               .name = &name,
+                                               .content_type = &content_type,
+                                               .data = &data};
+        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_request_part(&arguments);
+        });
+        if (status.failed()) return {{}, status};
+        return {request_part_t {text_view_(name), text_view_(content_type), text_view_(data)}};
+    }
+
+    /** The interface @p request arrived on, the client's key and its address, readable after its
+     *  connection closed. */
+    expected<peer_t> request_peer(request_t const& request) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return {{}, foreign_request_k};
+        peer_t peer;
+        ucall_server_request_peer_t arguments {.server = owner_.handle(),
+                                               .request = request.handle_,
+                                               .network_interface_index = &peer.network_interface_index,
+                                               .static_key = &peer.static_key,
+                                               .address = &peer.address};
+        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_request_peer(&arguments);
+        });
+        if (status.failed()) return {{}, status};
+        return {peer};
+    }
+
+    /**
+     *  @brief Pulls the body bytes of @p request decoded since the last pull into @p into, empty
+     *      once the body ended and valid until the next pull or the reply; answers a refusal, or
+     *      success while the pull runs.
+     *
+     *  On a streamed endpoint the pull is final once the bytes arrive, which the polling thread
+     *  delivers, so await it between that thread's rounds or on another; a pull inside a round of
+     *  the polling thread finding nothing answers @c status_code_t::would_block_k instead. On a
+     *  buffered one the first pull is the whole body. The slot waits for its previous call first,
+     *  if that still runs.
+     */
+    status_t request_body_chunk(request_t& request, deferred<std::string_view>& into) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return foreign_request_k;
+        into.resubmit([&](ucall_outcome_t* outcome, outputs<std::string_view>* written) noexcept {
+            ucall_server_request_body_chunk_t arguments {.server = owner_.handle(),
+                                                         .outcome = outcome,
+                                                         .request = request.handle_,
+                                                         .data = &written->value};
+            ucall_server_request_body_chunk(&arguments);
+        });
+        if (into.status() == status_code_t::deferred_k) return {};
+        return into.wait().status;
+    }
+
+    /** Replies to @p request with @p http_status, full header lines like "content-type:
+     *  text/plain", and @p body, generating the length, date and server lines. A refused reply
+     *  leaves the request with the caller, for another. */
+    status_t reply_content(request_t&& request, ucall_http_status_t http_status,
+                           std::span<ucall_bytes_view_t const> headers, std::string_view body) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return foreign_request_k;
+        ucall_server_reply_content_t arguments {.server = owner_.handle(),
+                                                .request = &request.handle_,
+                                                .http_status = http_status,
+                                                .headers = headers.data(),
+                                                .headers_count = headers.size(),
+                                                .body = bytes_view(body)};
+        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_reply_content(&arguments);
+        });
+    }
+
+    /** Replies to @p request with an error @p http_status, 400 or above, and a plain-text
+     *  @p message. */
+    status_t reply_error(request_t&& request, ucall_http_status_t http_status,
+                         std::string_view message) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return foreign_request_k;
+        ucall_server_reply_error_t arguments {.server = owner_.handle(),
+                                              .request = &request.handle_,
+                                              .http_status = http_status,
+                                              .message = bytes_view(message)};
+        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_reply_error(&arguments);
+        });
+    }
+
+    /**
+     *  @brief Replies to @p request with @p http_status, header lines and @p parts concatenated
+     *      into the body, its length measured from the files.
+     *
+     *  Final on return for bytes alone; with a memory, file or path part the caller's slot @p into
+     *  stays deferred until every part is sent, which the polling thread does, so await it between
+     *  its rounds or wait on another thread. Answers a refusal, or success while the parts send. A
+     *  part failing before the head left replaces the reply with 404, 416 or 500, reported as a
+     *  status. The slot waits for its previous call first, if that still runs.
+     */
+    status_t reply_vectored(request_t&& request, ucall_http_status_t http_status,
+                            std::span<ucall_bytes_view_t const> headers, std::span<ucall_reply_part_t const> parts,
+                            deferred<>& into) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return foreign_request_k;
+        into.resubmit([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            ucall_server_reply_vectored_t arguments {.server = owner_.handle(),
+                                                     .outcome = outcome,
+                                                     .request = &request.handle_,
+                                                     .http_status = http_status,
+                                                     .headers = headers.data(),
+                                                     .headers_count = headers.size(),
+                                                     .parts = parts.data(),
+                                                     .parts_count = parts.size()};
+            ucall_server_reply_vectored(&arguments);
+        });
+        if (into.status() == status_code_t::deferred_k) return {};
+        return into.wait();
+    }
+
+    /**
+     *  @brief Sends the status line and header lines of @p request's reply and opens a body
+     *      appended part by part: chunked, or of the length a @c Content-Length line declares.
+     *
+     *  The request moves into the stream it answers, and the caller's slot @p into stays
+     *  deferred for the stream's whole life, so the parts appended stay valid until it is final:
+     *  success once the end and every part were sent, or the failure that cut the stream, as a
+     *  lost connection or a reply deadline passing without a part does. A refusal leaves the
+     *  request with the caller, for another reply, unless a closed connection or an earlier
+     *  answer of its loop took it.
+     */
+    expected<reply_stream_t> reply_begin(request_t&& request, ucall_http_status_t http_status,
+                                         std::span<ucall_bytes_view_t const> headers, deferred<>& into) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return {{}, foreign_request_k};
+        into.resubmit([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            ucall_server_reply_begin_t arguments {.server = owner_.handle(),
+                                                  .outcome = outcome,
+                                                  .request = &request.handle_,
+                                                  .http_status = http_status,
+                                                  .headers = headers.data(),
+                                                  .headers_count = headers.size()};
+            ucall_server_reply_begin(&arguments);
+        });
+        if (into.status() != status_code_t::deferred_k) {
+            status_t const status = into.wait();
+            // A stream its loop finished before this read still holds the request, so end it.
+            if (request.handle_ &&
+                (status == status_code_t::connection_closed_k || status == status_code_t::timeout_k)) {
+                ucall_server_reply_end_t end {.server = owner_.handle(), .request = &request.handle_};
+                [[maybe_unused]] ucall_status_t const ended = ucall_server_reply_end(&end);
+            }
+            return {{}, status};
+        }
+        return {reply_stream_t {std::exchange(request.handle_, nullptr), identity_()}};
+    }
+
+    /** Queues @p parts on @p stream together, or none of them, answering
+     *  @c status_code_t::would_block_k while the peer lags behind the parts already queued. */
+    status_t reply_append(reply_stream_t& stream, std::span<ucall_reply_part_t const> parts) const noexcept {
+        if (foreign_(stream.handle_, stream.identity_)) return foreign_request_k;
+        ucall_server_reply_append_t arguments {.server = owner_.handle(),
+                                               .request = stream.handle_,
+                                               .parts = parts.data(),
+                                               .parts_count = parts.size()};
+        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+            arguments.outcome = outcome;
+            ucall_server_reply_append(&arguments);
+        });
+    }
+
+    /** Marks @p stream complete, answering at once; the slot its begin filled turns final once
+     *  every part was sent. */
+    status_t reply_end(reply_stream_t&& stream) const noexcept {
+        if (foreign_(stream.handle_, stream.identity_)) return foreign_request_k;
+        ucall_server_reply_end_t arguments {.server = owner_.handle(), .request = &stream.handle_};
+        return static_cast<status_code_t>(ucall_server_reply_end(&arguments));
+    }
+
+    /** Answers @p request 500 at once, unless a reply began, rather than at its deadline. */
+    status_t release(request_t&& request) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return foreign_request_k;
+        auto const status = static_cast<status_code_t>(ucall_server_release(owner_.handle(), request.handle_));
+        if (status != status_code_t::uninitialized_k && status != status_code_t::already_exists_k)
+            request.handle_ = nullptr;
+        return status;
     }
 };
 

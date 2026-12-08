@@ -717,8 +717,6 @@ static void test_bound_client_calls_from_handler(sweep_cell_t const& cell) {
     bound_config.cpu_class_ceiling = cell.cpu_class_ceiling;
     ucall_client_init(&bind);
     expect_true(outcome.status == ucall_status_success_k, "bind: {}", ucall_status_name(outcome.status));
-    ucall_server_free(front.server);
-    expect_true(front.bound, "the server freed under its bound client");
     if (front.bound) {
         std::string const url = fmt::format("http://{}/front", text_view(resolved.interfaces[0].address));
         ucall_client_call_t call {};
@@ -873,13 +871,17 @@ static ucall_status_t pull_until_end(fixture_t& fixture, ucall_received_http_res
     }
 }
 
-/** The 64 MiB body the download routes send, as one view and as uneven chunk-sized parts. */
+/** The 4 MiB body the download routes send, past the 1 MiB response cap, as one view and as
+ *  uneven chunk-sized parts. */
 struct download_t {
     std::string body;
     std::vector<ucall_reply_part_t> parts;
     ucall_server_t server {};
 
-    explicit download_t(split_mix_generator_t& generator) : body(std::size_t {64} << 20, '\0') {
+    /** The chunked route's stream outcome, which the fixture keeps past the server's free. */
+    ucall_outcome_t* streamed {};
+
+    explicit download_t(split_mix_generator_t& generator) : body(std::size_t {4} << 20, '\0') {
         for (std::size_t offset = 0; offset != body.size(); offset += sizeof(std::uint64_t)) {
             std::uint64_t const word = generator();
             std::memcpy(body.data() + offset, &word, sizeof(word));
@@ -906,22 +908,23 @@ struct download_t {
     /** Replies with the body in chunks of every size in @c parts. */
     static void chunked(ucall_server_t, ucall_received_http_request_t request, void* context) {
         auto& download = *static_cast<download_t*>(context);
-        ucall_outcome_t outcome {};
-        ucall_server_reply_begin_t begin {download.server, &outcome, &request, ucall_http_status_ok_k, nullptr, 0};
+        ucall_server_reply_begin_t begin {download.server,        download.streamed, &request,
+                                          ucall_http_status_ok_k, nullptr,           0};
         ucall_server_reply_begin(&begin);
-        expect_true(outcome.status == ucall_status_success_k, "begin: {}", ucall_status_name(outcome.status));
+        expect_true(ucall_outcome_status(download.streamed) == ucall_status_deferred_k, "begin: {}",
+                    ucall_status_name(ucall_outcome_status(download.streamed)));
+        ucall_outcome_t outcome {};
         ucall_server_reply_append_t append {download.server, &outcome, request, download.parts.data(),
                                             download.parts.size()};
         ucall_server_reply_append(&append);
         expect_true(outcome.status == ucall_status_success_k, "append: {}", ucall_status_name(outcome.status));
-        ucall_outcome_t ended {};
-        ucall_server_reply_end_t end {download.server, &ended, &request};
-        ucall_server_reply_end(&end);
-        expect_true(ended.status == ucall_status_success_k, "end: {}", ucall_status_name(ended.status));
+        ucall_server_reply_end_t end {download.server, &request};
+        ucall_status_t const ended = ucall_server_reply_end(&end);
+        expect_true(ended == ucall_status_success_k, "end: {}", ucall_status_name(ended));
     }
 };
 
-/** A 64 MiB download through a 1 MiB response cap, by <tt>content-length</tt> and by chunks: the
+/** A 4 MiB download through a 1 MiB response cap, by <tt>content-length</tt> and by chunks: the
  *  call completes at the head, and the pulls hand every byte in order, then the end. */
 static void test_streamed_download(sweep_cell_t const& cell, split_mix_generator_t& generator) {
     std::size_t const cap = std::size_t {1} << 20;
@@ -929,6 +932,7 @@ static void test_streamed_download(sweep_cell_t const& cell, split_mix_generator
     if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
     download_t download {generator};
     download.server = fixture.server;
+    download.streamed = &fixture.streamed[0];
     for (auto [route, callback] :
          {std::pair {"/download/length", &download_t::length}, std::pair {"/download/chunked", &download_t::chunked}}) {
         ucall_outcome_t outcome {};

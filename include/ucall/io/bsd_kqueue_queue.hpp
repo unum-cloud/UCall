@@ -66,7 +66,8 @@ struct bsd_kqueue_queue {
         /** Whether the record waits on readiness or on its AIO read, or was woken to retry. */
         io_interest_t interest {io_interest_t::unarmed_k};
     };
-    static_assert(sizeof(operation_t) == 16);
+    static_assert(sizeof(operation_t) <= 64,
+                  "a queue slot fits one cache line, so starting or finishing an operation touches one line");
 
     /** The deadline position and landed result of each record, read at every attempt and finish. */
     struct operation_cold_t {

@@ -91,7 +91,7 @@ static inline uint64_t read_seed_setting(int argc, char** argv, char const* vari
     char const* text = setting_text(argc, argv, variable, flag);
     char* end = NULL;
     if (!text) return 42;
-    if (strcmp(text, "random") == 0) return split_mix_bits((uint64_t)time(NULL) ^ (uint64_t)clock());
+    if (strcmp(text, "random") == 0) return split_mix_bits((uint64_t)time(NULL));
     uint64_t const seed = (uint64_t)strtoull(text, &end, 10);
     if (*end != '\0' || *text == '-') exit_unparsed(variable, text, "an unsigned integer or random");
     return seed;
@@ -387,6 +387,9 @@ static void test_handle_refusals(void) {
     expect_server_init_(ucall_status_invalid_argument_k, options_.interfaces_count = 0);
     expect_server_init_(ucall_status_invalid_argument_k, options_.interfaces = NULL);
     expect_server_init_(ucall_status_invalid_argument_k, options_.cpu_class_ceiling = (ucall_cpu_class_t)4);
+    expect_server_init_(ucall_status_invalid_argument_k, options_.backend = (ucall_io_backend_t)99);
+    expect_server_init_(ucall_status_invalid_argument_k, options_.log.format = (ucall_log_format_t)9);
+    expect_server_init_(ucall_status_invalid_argument_k, options_.log.level = (ucall_log_level_t)9);
     expect_server_init_(ucall_status_invalid_argument_k, options_.metrics_sample_rate = 2.f);
     expect_server_init_(ucall_status_invalid_argument_k, options_.metrics_prefix = prefix_with_colon);
     expect_server_init_(ucall_status_invalid_argument_k, options_.metrics_tags_count = 1);
@@ -394,6 +397,8 @@ static void test_handle_refusals(void) {
     expect_server_init_(ucall_status_invalid_argument_k, interface_.address = empty_directory);
     expect_server_init_(ucall_status_invalid_argument_k, interface_.address = view_of_("127.0.0.1"));
     expect_server_init_(ucall_status_invalid_argument_k, interface_.security = (ucall_security_t)9);
+    expect_server_init_(ucall_status_invalid_argument_k, interface_.key_exchange = (ucall_key_exchange_t)9);
+    expect_server_init_(ucall_status_invalid_argument_k, interface_.send_policy = (ucall_send_policy_t)9);
     expect_server_init_(ucall_status_invalid_argument_k, interface_.security = ucall_security_noise_ik_k);
     expect_server_init_(ucall_status_invalid_argument_k,
                         (interface_.security = ucall_security_noise_xx_k, interface_.noise_private_key = &key));
@@ -465,12 +470,12 @@ static void test_handle_refusals(void) {
     expect_call_(ucall_status_success_k, ucall_server_event_loop_statistics, .server = server,
                  .statistics = &loop_statistics);
     expect_call_(ucall_status_uninitialized_k, ucall_server_take_pooled_batch, .server = NULL);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_take_pooled_batch, .server = server, .endpoint = NULL);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_take_pooled_batch, .server = server, .endpoint = NULL);
     expect_call_(ucall_status_uninitialized_k, ucall_server_take_pooled_batches, .server = NULL);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_take_pooled_batches, .server = server, .endpoint = NULL);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_take_pooled_batches, .server = server, .endpoint = NULL);
     expect_call_(ucall_status_uninitialized_k, ucall_server_batch_endpoint_statistics, .server = NULL,
                  .statistics = &batch_statistics);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_batch_endpoint_statistics, .server = server,
+    expect_call_(ucall_status_uninitialized_k, ucall_server_batch_endpoint_statistics, .server = server,
                  .endpoint = NULL, .statistics = &batch_statistics);
 
     expect_call_(ucall_status_uninitialized_k, ucall_server_add_http_endpoint, .server = NULL,
@@ -479,6 +484,11 @@ static void test_handle_refusals(void) {
                  .uri_template = view_of_("/users"), .verb = ucall_verb_get_k, .callback = NULL);
     expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_endpoint, .server = server,
                  .uri_template = view_of_("/users"), .verb = ucall_verb_unknown_k, .callback = on_request);
+    expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_endpoint, .server = server,
+                 .uri_template = view_of_("/users"), .verb = (ucall_verb_t)99, .callback = on_request);
+    expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_endpoint, .server = server,
+                 .uri_template = view_of_("/users"), .verb = ucall_verb_get_k, .callback = on_request,
+                 .body_delivery = (ucall_body_delivery_t)2);
     expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_endpoint, .server = server,
                  .uri_template = view_of_(""), .verb = ucall_verb_get_k, .callback = on_request);
     expect_call_(ucall_status_invalid_argument_k, ucall_server_add_http_endpoint, .server = server,
@@ -535,48 +545,59 @@ static void test_handle_refusals(void) {
     ucall_peer_address_t peer_address;
     size_t count = 0;
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_path, .server = NULL, .path = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_path, .server = server, .path = &view);
+    // A refused accessor still empties its output.
+    view = view_of_("stale");
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_path, .server = server, .path = &view);
+    expect_(view.length == 0);
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_query, .server = NULL, .query = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_query, .server = server, .query = &view);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_query, .server = server, .query = &view);
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_path_segment, .server = NULL, .segment = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_path_segment, .server = server,
-                 .segment = &view);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_path_segment, .server = server, .segment = &view);
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_path_parameter, .server = NULL, .value = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_path_parameter, .server = server,
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_path_parameter, .server = server,
                  .name = view_of_("id"), .value = &view);
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_query_parameter, .server = NULL, .value = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_query_parameter, .server = server,
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_query_parameter, .server = server,
                  .name = view_of_("page"), .value = &view);
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_header, .server = NULL, .value = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_header, .server = server,
-                 .name = view_of_("Host"), .value = &view);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_header, .server = server, .name = view_of_("Host"),
+                 .value = &view);
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_field, .server = NULL, .name = &view,
                  .value = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_field, .server = server, .name = &view,
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_field, .server = server, .name = &view,
                  .value = &view);
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_peer, .server = NULL);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_peer, .server = server,
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_peer, .server = server,
                  .network_interface_index = &count, .static_key = &peer_key, .address = &peer_address);
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_body, .server = NULL, .body = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_body, .server = server, .body = &view);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_body, .server = server, .body = &view);
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_body_chunk, .server = NULL, .data = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_body_chunk, .server = server, .data = &view);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_body_chunk, .server = server, .data = &view);
     expect_call_(ucall_status_uninitialized_k, ucall_server_request_part, .server = NULL);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_request_part, .server = server, .name = &view,
+    expect_call_(ucall_status_uninitialized_k, ucall_server_request_part, .server = server, .name = &view,
                  .content_type = &view, .data = &view);
     expect_call_(ucall_status_uninitialized_k, ucall_server_reply_content, .server = NULL);
     expect_call_(ucall_status_invalid_argument_k, ucall_server_reply_content, .server = server, .request = NULL);
+    ucall_received_http_request_t missing = NULL;
+    expect_call_(ucall_status_uninitialized_k, ucall_server_reply_content, .server = server, .request = &missing);
     expect_call_(ucall_status_uninitialized_k, ucall_server_reply_error, .server = NULL);
     expect_call_(ucall_status_invalid_argument_k, ucall_server_reply_error, .server = server, .request = NULL,
                  .http_status = 404);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_reply_error, .server = server, .request = &missing,
+                 .http_status = 404);
     expect_call_(ucall_status_uninitialized_k, ucall_server_reply_vectored, .server = NULL);
     expect_call_(ucall_status_invalid_argument_k, ucall_server_reply_vectored, .server = server, .request = NULL);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_reply_vectored, .server = server, .request = &missing);
     expect_call_(ucall_status_uninitialized_k, ucall_server_reply_begin, .server = NULL);
     expect_call_(ucall_status_invalid_argument_k, ucall_server_reply_begin, .server = server, .request = NULL);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_reply_begin, .server = server, .request = &missing);
     expect_call_(ucall_status_uninitialized_k, ucall_server_reply_append, .server = NULL);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_reply_append, .server = server, .request = NULL);
-    expect_call_(ucall_status_uninitialized_k, ucall_server_reply_end, .server = NULL);
-    expect_call_(ucall_status_invalid_argument_k, ucall_server_reply_end, .server = server, .request = NULL);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_reply_append, .server = server, .request = NULL);
+    ucall_server_reply_end_t end_unnamed = {.server = NULL}, end_null = {.server = server, .request = NULL},
+                             end_missing = {.server = server, .request = &missing};
+    expect_(ucall_server_reply_end(&end_unnamed) == ucall_status_uninitialized_k);
+    expect_(ucall_server_reply_end(&end_null) == ucall_status_invalid_argument_k);
+    expect_(ucall_server_reply_end(&end_missing) == ucall_status_uninitialized_k);
     expect_(ucall_server_request_verb(NULL, NULL) == ucall_verb_unknown_k);
     expect_(ucall_server_request_path_segments_count(NULL, NULL) == 0);
     expect_(ucall_server_request_parts_count(NULL, NULL) == 0);
@@ -590,6 +611,9 @@ static void test_handle_refusals(void) {
     expect_client_init_(ucall_status_success_k, (void)0);
     expect_client_init_(ucall_status_invalid_argument_k, options_.max_concurrent_connections = 0);
     expect_client_init_(ucall_status_invalid_argument_k, options_.cpu_class_ceiling = (ucall_cpu_class_t)4);
+    expect_client_init_(ucall_status_invalid_argument_k, options_.backend = (ucall_io_backend_t)99);
+    expect_client_init_(ucall_status_invalid_argument_k, options_.log.format = (ucall_log_format_t)9);
+    expect_client_init_(ucall_status_invalid_argument_k, options_.log.level = (ucall_log_level_t)9);
     expect_client_init_(ucall_status_invalid_argument_k,
                         (options_.max_concurrent_connections = SIZE_MAX, options_.max_pipelined_calls = 2));
     expect_client_init_(ucall_status_invalid_argument_k, (options_.server = server, options_.event_loop = 1));
@@ -607,6 +631,8 @@ static void test_handle_refusals(void) {
     }
     expect_client_init_(ucall_status_overflow_k,
                         (options_.max_pipelined_calls = SIZE_MAX, options_.max_concurrent_calls = 1));
+    expect_client_init_(ucall_status_success_k,
+                        (options_.max_pipelined_calls = (size_t)1 << 30, options_.max_concurrent_calls = 1));
     expect_client_init_(ucall_status_overflow_k, options_.max_concurrent_connections = (size_t)1 << 31);
     {
         ucall_client_t client = NULL;
@@ -617,8 +643,6 @@ static void test_handle_refusals(void) {
         options.server = server;
         expect_call_(ucall_status_success_k, ucall_client_init, .client = &client, .options = &options);
         expect_(client != NULL);
-        // The bound client keeps its server, so this free returns and the rows below still use it.
-        ucall_server_free(server);
         ucall_client_free(client);
     }
 
@@ -673,25 +697,401 @@ static void test_handle_refusals(void) {
     expect_call_(ucall_status_not_found_k, ucall_client_take_completed_call, .client = client, .context = &count,
                  .call = completed);
 
-    expect_call_(ucall_status_invalid_argument_k, ucall_client_response_header, .response = NULL,
-                 .name = view_of_("Date"), .value = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_client_response_field, .response = NULL, .name = &view,
+    expect_call_(ucall_status_uninitialized_k, ucall_client_response_header, .response = NULL, .name = view_of_("Date"),
                  .value = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_client_response_body, .response = NULL, .body = &view);
+    expect_call_(ucall_status_uninitialized_k, ucall_client_response_field, .response = NULL, .name = &view,
+                 .value = &view);
+    expect_call_(ucall_status_uninitialized_k, ucall_client_response_body, .response = NULL, .body = &view);
     expect_call_(ucall_status_uninitialized_k, ucall_client_response_body_chunk, .client = NULL, .data = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_client_response_body_chunk, .client = client, .response = NULL,
+    expect_call_(ucall_status_uninitialized_k, ucall_client_response_body_chunk, .client = client, .response = NULL,
                  .data = &view);
-    expect_call_(ucall_status_invalid_argument_k, ucall_client_response_body_chunk, .client = client, .data = NULL);
     expect_(ucall_client_response_status(NULL) == 0);
     expect_(ucall_client_response_fields_count(NULL) == 0);
     ucall_client_response_free(NULL);
 
     ucall_client_free(client);
     ucall_client_free(NULL);
+    expect_(ucall_server_release(NULL, NULL) == ucall_status_uninitialized_k);
+    expect_(ucall_server_release(server, NULL) == ucall_status_uninitialized_k);
     ucall_server_stop(NULL);
     ucall_server_stop(server);
     ucall_server_free(server);
     ucall_server_free(NULL);
+}
+
+/** Keeps the request it receives in @p context, unanswered, as a handler that drops it does. */
+static void keep_request(ucall_server_t server, ucall_received_http_request_t request, void* context) {
+    expect_(server != NULL);
+    *(ucall_received_http_request_t*)context = request;
+}
+
+/** The longest one poll of the server or the client waits. */
+static size_t const poll_microseconds = 1000;
+
+/** The longest any wait of this suite takes, which a passing case never reaches. */
+static size_t const wait_limit_microseconds = 120000000;
+
+/** A server with one loop and a client of its own queue, polled in turns on one thread. */
+typedef struct polled_pair_t {
+
+    /** The server, whose only loop the pair polls. */
+    ucall_server_t server;
+
+    /** The client, polled for its one call. */
+    ucall_client_t client;
+
+    /** The last poll of the loop, reading @c ucall_status_connection_closed_k once it retired. */
+    ucall_outcome_t loop;
+
+    /** The submitted call, @c ucall_status_would_block_k until it finished and was taken. */
+    ucall_outcome_t call;
+
+    /** The call's completion, once taken. */
+    ucall_completed_call_t completed;
+
+} polled_pair_t;
+
+/** Polls the loop, unless it retired, and then the client for its one call, unless it was taken. */
+static void poll_pair(polled_pair_t* pair) {
+    if (pair->loop.status != ucall_status_connection_closed_k) {
+        ucall_server_take_call_t poll = {.server = pair->server,
+                                         .outcome = &pair->loop,
+                                         .timeout_microseconds = poll_microseconds};
+        ucall_server_take_call(&poll);
+    }
+    if (pair->call.status != ucall_status_would_block_k) return;
+    ucall_client_take_completed_call_t take = {.client = pair->client,
+                                               .outcome = &pair->call,
+                                               .call = &pair->completed,
+                                               .timeout_microseconds = poll_microseconds};
+    ucall_client_take_completed_call(&take);
+}
+
+/** Submits @p verb to @p url and polls until its handler kept the request in @p kept. */
+static void submit_until_kept(polled_pair_t* pair, ucall_bytes_view_t url, ucall_verb_t verb,
+                              ucall_received_http_request_t* kept) {
+    ucall_client_call_t call = {.client = pair->client, .outcome = &pair->call, .url = url, .verb = verb};
+    ucall_client_call(&call);
+    if (!expect_(pair->call.status == ucall_status_success_k)) return;
+    pair->call.status = ucall_status_would_block_k;
+    while (!*kept && pair->call.status == ucall_status_would_block_k) poll_pair(pair);
+}
+
+/** Polls until the call finished and was taken. */
+static void poll_until_finished(polled_pair_t* pair) {
+    while (pair->call.status == ucall_status_would_block_k) poll_pair(pair);
+    expect_(pair->call.status == ucall_status_success_k);
+}
+
+/** A request its handler keeps and releases unanswered gets a 500 at once while the server serves
+ *  on, a release after a streamed reply began leaves that stream to end, and a request still kept
+ *  when a second stop cuts is abandoned with its peer reset, so its release sends nothing. Answers
+ *  why it skipped, or NULL. */
+static char const* test_dropped_requests(void) {
+    ucall_network_interface_t listener = {.address = view_of_("127.0.0.1:0"), .max_concurrent_connections = 4};
+    ucall_server_options_t options = {.interfaces = &listener, .interfaces_count = 1}, resolved = {0};
+    polled_pair_t pair = {0};
+    expect_call_(ucall_status_success_k, ucall_server_init, .server = &pair.server, .options = &options,
+                 .resolved = &resolved);
+    if (!pair.server) return NULL;
+    ucall_received_http_request_t kept = NULL;
+    expect_call_(ucall_status_success_k, ucall_server_add_http_endpoint, .server = pair.server,
+                 .uri_template = view_of_("/kept"), .verb = ucall_verb_any_k, .callback = keep_request,
+                 .context = &kept);
+    poll_pair(&pair);
+    if (pair.loop.status == ucall_status_unsupported_k) {
+        ucall_server_free(pair.server);
+        return "the stand-in serves no request";
+    }
+    // The client's own timeouts bound every wait for a call.
+    ucall_client_options_t client_options = {.max_concurrent_connections = 2,
+                                             .connect_timeout_microseconds = wait_limit_microseconds,
+                                             .call_timeout_microseconds = wait_limit_microseconds};
+    expect_call_(ucall_status_success_k, ucall_client_init, .client = &pair.client, .options = &client_options);
+    char text[128];
+    ucall_bytes_view_t const address = resolved.interfaces[0].address;
+    int const length = snprintf(text, sizeof text, "http://%.*s/kept", (int)address.length, (char const*)address.data);
+    ucall_bytes_view_t const url = {(ucall_byte_t const*)text, (size_t)length};
+
+    submit_until_kept(&pair, url, ucall_verb_get_k, &kept);
+    expect_(kept != NULL && ucall_server_release(pair.server, kept) == ucall_status_success_k);
+    kept = NULL;
+    poll_until_finished(&pair);
+    expect_(pair.completed.outcome.status == ucall_status_success_k &&
+            ucall_client_response_status(pair.completed.response) == ucall_http_status_internal_error_k);
+    ucall_client_response_free(pair.completed.response);
+
+    // A release after a streamed reply began answers already exists, leaving the stream to its end.
+    submit_until_kept(&pair, url, ucall_verb_get_k, &kept);
+    ucall_outcome_t streamed = {ucall_status_success_k, NULL};
+    ucall_server_reply_begin_t begin = {.server = pair.server, .outcome = &streamed, .request = &kept};
+    ucall_server_reply_begin(&begin);
+    expect_(ucall_outcome_status(&streamed) == ucall_status_deferred_k);
+    expect_(kept != NULL && ucall_server_release(pair.server, kept) == ucall_status_already_exists_k);
+    ucall_server_reply_end_t end = {.server = pair.server, .request = &kept};
+    expect_(ucall_server_reply_end(&end) == ucall_status_success_k && kept == NULL);
+    poll_until_finished(&pair);
+    // The stream's outcome is final once the loop took its sent end back, a round or so later.
+    for (size_t round = 0; ucall_outcome_status(&streamed) == ucall_status_deferred_k && round != 1000; ++round)
+        poll_pair(&pair);
+    expect_(ucall_outcome_status(&streamed) == ucall_status_success_k);
+    expect_(pair.completed.outcome.status == ucall_status_success_k &&
+            ucall_client_response_status(pair.completed.response) == ucall_http_status_ok_k);
+    ucall_client_response_free(pair.completed.response);
+
+    // A call that is not idempotent is never retried on a fresh connection, so the cut reaches the
+    // client as is; a reused one that read nothing of its response would retry it.
+    ucall_client_free(pair.client);
+    expect_call_(ucall_status_success_k, ucall_client_init, .client = &pair.client, .options = &client_options);
+    submit_until_kept(&pair, url, ucall_verb_post_k, &kept);
+    ucall_server_stop(pair.server);
+    ucall_server_stop(pair.server);
+    poll_until_finished(&pair);
+    expect_(pair.completed.outcome.status == ucall_status_connection_closed_k && !pair.completed.response);
+    expect_(kept != NULL && ucall_server_release(pair.server, kept) == ucall_status_connection_closed_k);
+    for (size_t waited = 0; pair.loop.status != ucall_status_connection_closed_k && waited < wait_limit_microseconds;
+         waited += poll_microseconds)
+        poll_pair(&pair);
+    expect_(pair.loop.status == ucall_status_connection_closed_k);
+
+    ucall_client_free(pair.client);
+    ucall_server_free(pair.server);
+    return NULL;
+}
+
+/** A close refuses every later verb on its handle and on a client bound to its server, a repeat
+ *  does nothing, a stop after it still runs, and the free still frees. */
+static void test_closed_handles(void) {
+    ucall_network_interface_t listener = {.address = view_of_("127.0.0.1:0"), .max_concurrent_connections = 4};
+    ucall_server_options_t options = {.interfaces = &listener, .interfaces_count = 1};
+    ucall_server_t server = NULL;
+    expect_call_(ucall_status_success_k, ucall_server_init, .server = &server, .options = &options);
+    ucall_client_options_t own_options = {.max_concurrent_connections = 2};
+    ucall_client_options_t bound_options = {.max_concurrent_connections = 2, .server = server};
+    ucall_client_t client = NULL, bound = NULL;
+    expect_call_(ucall_status_success_k, ucall_client_init, .client = &client, .options = &own_options);
+    expect_call_(ucall_status_success_k, ucall_client_init, .client = &bound, .options = &bound_options);
+    ucall_completed_call_t completed;
+    ucall_event_loop_statistics_t statistics;
+    ucall_server_close(NULL);
+    ucall_client_close(NULL);
+
+    ucall_client_close(client);
+    ucall_client_close(client);
+    expect_call_(ucall_status_uninitialized_k, ucall_client_call, .client = client,
+                 .url = view_of_("http://localhost/"), .verb = ucall_verb_get_k);
+    expect_call_(ucall_status_uninitialized_k, ucall_client_take_completed_call, .client = client, .call = &completed);
+    expect_call_(ucall_status_not_found_k, ucall_client_take_completed_call, .client = bound, .call = &completed);
+
+    ucall_server_close(server);
+    ucall_server_close(server);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_event_loop_statistics, .server = server,
+                 .statistics = &statistics);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_take_call, .server = server);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_take_calls, .server = server);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_add_http_endpoint, .server = server,
+                 .uri_template = view_of_("/"), .verb = ucall_verb_any_k, .callback = on_request);
+    expect_call_(ucall_status_uninitialized_k, ucall_client_take_completed_call, .client = bound, .call = &completed);
+    {
+        ucall_client_t refused = NULL;
+        expect_call_(ucall_status_uninitialized_k, ucall_client_init, .client = &refused, .options = &bound_options);
+        expect_(refused == NULL);
+    }
+    ucall_server_stop(server);
+    ucall_client_free(bound);
+    ucall_client_free(client);
+    ucall_server_free(server);
+}
+
+/** A call still in flight at the close of its client, or of the server its client is bound to,
+ *  ends with @c ucall_status_connection_closed_k, which the next take hands out before takes
+ *  refuse. Answers why it skipped, or NULL once it ran. */
+static char const* test_closes_settle_calls(void) {
+    ucall_network_interface_t listener = {.address = view_of_("127.0.0.1:0"), .max_concurrent_connections = 4};
+    ucall_server_options_t options = {.interfaces = &listener, .interfaces_count = 1};
+    ucall_server_t server = NULL;
+    expect_call_(ucall_status_success_k, ucall_server_init, .server = &server, .options = &options);
+    ucall_client_options_t own_options = {.max_concurrent_connections = 2};
+    ucall_client_options_t bound_options = {.max_concurrent_connections = 2, .server = server};
+    ucall_client_t client = NULL, bound = NULL;
+    expect_call_(ucall_status_success_k, ucall_client_init, .client = &client, .options = &own_options);
+    expect_call_(ucall_status_success_k, ucall_client_init, .client = &bound, .options = &bound_options);
+    int pending = 0, bound_pending = 0;
+    ucall_outcome_t submitted = {ucall_status_deferred_k, NULL};
+    ucall_client_call(&(ucall_client_call_t) {.client = client,
+                                              .outcome = &submitted,
+                                              .url = view_of_("http://127.0.0.1:9/"),
+                                              .verb = ucall_verb_get_k,
+                                              .context = &pending});
+    if (submitted.status == ucall_status_unsupported_k) {
+        ucall_client_free(bound);
+        ucall_client_free(client);
+        ucall_server_free(server);
+        return "the stand-in admits no call";
+    }
+    expect_call_(ucall_status_success_k, ucall_client_call, .client = bound, .url = view_of_("http://127.0.0.1:9/"),
+                 .verb = ucall_verb_get_k, .context = &bound_pending);
+    ucall_completed_call_t completed = {0};
+    ucall_client_close(client);
+    expect_call_(ucall_status_success_k, ucall_client_take_completed_call, .client = client, .context = &pending,
+                 .call = &completed);
+    expect_(completed.context == &pending && completed.outcome.status == ucall_status_connection_closed_k);
+    expect_call_(ucall_status_uninitialized_k, ucall_client_take_completed_call, .client = client, .context = &pending,
+                 .call = &completed);
+    completed = (ucall_completed_call_t) {0};
+    ucall_server_close(server);
+    expect_call_(ucall_status_success_k, ucall_client_take_completed_call, .client = bound, .context = &bound_pending,
+                 .call = &completed);
+    expect_(completed.context == &bound_pending && completed.outcome.status == ucall_status_connection_closed_k);
+    expect_call_(ucall_status_uninitialized_k, ucall_client_take_completed_call, .client = bound,
+                 .context = &bound_pending, .call = &completed);
+    ucall_client_free(bound);
+    ucall_client_free(client);
+    ucall_server_free(server);
+    return NULL;
+}
+
+/** Stops the server, then still replies to the request it received, as a handler ending service
+ *  does; the drain the stop requested keeps that request answerable. */
+static void stop_and_reply(ucall_server_t server, ucall_received_http_request_t request, void* context) {
+    ucall_server_stop(server);
+    expect_call_(ucall_status_success_k, ucall_server_reply_content, .server = server, .request = &request,
+                 .http_status = ucall_http_status_ok_k);
+    *(bool*)context = true;
+}
+
+/** A server stopped from its own handler drains the loop polling it, which retires once the call in
+ *  flight was answered, then a close refuses later takes, and a client on its own queue receives
+ *  the reply that handler sent after the stop; once that client closes, the response stays readable
+ *  and only pulling its streamed body refuses. Answers why it skipped, or NULL once it ran. */
+static char const* test_closed_server_drains(void) {
+    ucall_network_interface_t listener = {.address = view_of_("127.0.0.1:0"), .max_concurrent_connections = 4};
+    ucall_server_options_t options = {.interfaces = &listener, .interfaces_count = 1}, resolved = {0};
+    ucall_server_t server = NULL;
+    expect_call_(ucall_status_success_k, ucall_server_init, .server = &server, .options = &options,
+                 .resolved = &resolved);
+    if (!server) return NULL;
+    bool replied = false;
+    expect_call_(ucall_status_success_k, ucall_server_add_http_endpoint, .server = server,
+                 .uri_template = view_of_("/close"), .verb = ucall_verb_any_k, .callback = stop_and_reply,
+                 .context = &replied);
+    // The client shares the loop's queue, so the thread polling the loop also drives the call.
+    ucall_client_options_t client_options = {.max_concurrent_connections = 1,
+                                             .connect_timeout_microseconds = wait_limit_microseconds,
+                                             .call_timeout_microseconds = wait_limit_microseconds,
+                                             .server = server};
+    ucall_client_t client = NULL;
+    expect_call_(ucall_status_success_k, ucall_client_init, .client = &client, .options = &client_options);
+    ucall_outcome_t opened = {ucall_status_deferred_k, NULL};
+    ucall_server_take_call_t first_poll = {.server = server, .outcome = &opened};
+    ucall_server_take_call(&first_poll);
+    if (opened.status == ucall_status_unsupported_k) {
+        ucall_client_free(client);
+        ucall_server_free(server);
+        return "the stand-in serves no request";
+    }
+    char text[128];
+    ucall_bytes_view_t const address = resolved.interfaces[0].address;
+    int const length = snprintf(text, sizeof text, "http://%.*s/close", (int)address.length, (char const*)address.data);
+    ucall_bytes_view_t const url = {(ucall_byte_t const*)text, (size_t)length};
+    expect_call_(ucall_status_success_k, ucall_client_call, .client = client, .url = url, .verb = ucall_verb_get_k);
+    expect_call_(ucall_status_success_k, ucall_server_take_calls, .server = server);
+    expect_(replied);
+    ucall_server_close(server);
+    expect_call_(ucall_status_uninitialized_k, ucall_server_take_call, .server = server);
+    ucall_client_free(client);
+    ucall_server_free(server);
+
+    // A client on its own queue takes the reply the handler sent after closing the server.
+    polled_pair_t pair = {0};
+    ucall_server_options_t pair_resolved = {0};
+    expect_call_(ucall_status_success_k, ucall_server_init, .server = &pair.server, .options = &options,
+                 .resolved = &pair_resolved);
+    if (!pair.server) return NULL;
+    replied = false;
+    expect_call_(ucall_status_success_k, ucall_server_add_http_endpoint, .server = pair.server,
+                 .uri_template = view_of_("/close"), .verb = ucall_verb_any_k, .callback = stop_and_reply,
+                 .context = &replied);
+    ucall_client_options_t own_options = {.max_concurrent_connections = 1,
+                                          .connect_timeout_microseconds = wait_limit_microseconds,
+                                          .call_timeout_microseconds = wait_limit_microseconds};
+    expect_call_(ucall_status_success_k, ucall_client_init, .client = &pair.client, .options = &own_options);
+    ucall_bytes_view_t const pair_address = pair_resolved.interfaces[0].address;
+    int const pair_length = snprintf(text, sizeof text, "http://%.*s/close", (int)pair_address.length,
+                                     (char const*)pair_address.data);
+    ucall_client_call_t call = {.client = pair.client,
+                                .outcome = &pair.call,
+                                .url = {(ucall_byte_t const*)text, (size_t)pair_length},
+                                .verb = ucall_verb_get_k,
+                                .options = {.body_delivery = ucall_body_delivery_streamed_k}};
+    ucall_client_call(&call);
+    if (expect_(pair.call.status == ucall_status_success_k)) {
+        pair.call.status = ucall_status_would_block_k;
+        poll_until_finished(&pair);
+        expect_(replied && pair.completed.outcome.status == ucall_status_success_k);
+        ucall_client_close(pair.client);
+        expect_(ucall_client_response_status(pair.completed.response) == ucall_http_status_ok_k);
+        ucall_bytes_view_t chunk;
+        expect_call_(ucall_status_uninitialized_k, ucall_client_response_body_chunk, .client = pair.client,
+                     .response = pair.completed.response, .data = &chunk);
+        ucall_client_response_free(pair.completed.response);
+    }
+    for (size_t waited = 0; pair.loop.status != ucall_status_connection_closed_k && waited < wait_limit_microseconds;
+         waited += poll_microseconds)
+        poll_pair(&pair);
+    expect_(pair.loop.status == ucall_status_connection_closed_k);
+    ucall_client_free(pair.client);
+    ucall_server_free(pair.server);
+    return NULL;
+}
+
+/** A close drains and retires every loop, polled or not, and releases the listeners before it
+ *  returns, so a new server binds the same address at once and later takes refuse. Answers why it
+ *  skipped, or NULL when it ran. */
+static char const* test_closed_server_rebinds(void) {
+    ucall_network_interface_t listener = {.address = view_of_("127.0.0.1:0"), .max_concurrent_connections = 4};
+    ucall_server_options_t options = {.interfaces = &listener, .interfaces_count = 1}, resolved = {0};
+    {
+        ucall_server_t unpolled = NULL, rebound = NULL;
+        expect_call_(ucall_status_success_k, ucall_server_init, .server = &unpolled, .options = &options,
+                     .resolved = &resolved);
+        char text[64];
+        ucall_bytes_view_t const address = resolved.interfaces[0].address;
+        int const length = snprintf(text, sizeof text, "%.*s", (int)address.length, (char const*)address.data);
+        ucall_server_close(unpolled);
+        ucall_network_interface_t same = {.address = {(ucall_byte_t const*)text, (size_t)length},
+                                          .max_concurrent_connections = 4};
+        ucall_server_options_t same_options = {.interfaces = &same, .interfaces_count = 1};
+        expect_call_(ucall_status_success_k, ucall_server_init, .server = &rebound, .options = &same_options);
+        ucall_server_free(rebound);
+        ucall_server_free(unpolled);
+    }
+    ucall_server_t server = NULL;
+    expect_call_(ucall_status_success_k, ucall_server_init, .server = &server, .options = &options,
+                 .resolved = &resolved);
+    if (!server) return NULL;
+    char text[64];
+    ucall_bytes_view_t const address = resolved.interfaces[0].address;
+    int const length = snprintf(text, sizeof text, "%.*s", (int)address.length, (char const*)address.data);
+    // One poll opens the loop, which the close then drains on this thread.
+    ucall_outcome_t drained = {ucall_status_deferred_k, NULL};
+    ucall_server_take_call_t poll = {.server = server, .outcome = &drained, .timeout_microseconds = poll_microseconds};
+    ucall_server_take_call(&poll);
+    if (drained.status == ucall_status_unsupported_k) {
+        ucall_server_free(server);
+        return "the stand-in serves no request";
+    }
+    ucall_server_close(server);
+    ucall_server_take_call(&poll);
+    expect_(drained.status == ucall_status_uninitialized_k);
+    ucall_network_interface_t same = {.address = {(ucall_byte_t const*)text, (size_t)length},
+                                      .max_concurrent_connections = 4};
+    ucall_server_options_t same_options = {.interfaces = &same, .interfaces_count = 1};
+    ucall_server_t rebound = NULL;
+    expect_call_(ucall_status_success_k, ucall_server_init, .server = &rebound, .options = &same_options);
+    ucall_server_free(rebound);
+    ucall_server_free(server);
+    return NULL;
 }
 
 int main(int argc, char** argv) {
@@ -700,6 +1100,11 @@ int main(int argc, char** argv) {
     start_test_case("test_names_and_keys"), test_names_and_keys(), finish_test_case(NULL);
     start_test_case("test_type_refusals"), test_type_refusals(), finish_test_case(NULL);
     start_test_case("test_handle_refusals"), test_handle_refusals(), finish_test_case(NULL);
+    start_test_case("test_dropped_requests"), finish_test_case(test_dropped_requests());
+    start_test_case("test_closed_handles"), test_closed_handles(), finish_test_case(NULL);
+    start_test_case("test_closes_settle_calls"), finish_test_case(test_closes_settle_calls());
+    start_test_case("test_closed_server_drains"), finish_test_case(test_closed_server_drains());
+    start_test_case("test_closed_server_rebinds"), finish_test_case(test_closed_server_rebinds());
     return finish_test_run();
 }
 

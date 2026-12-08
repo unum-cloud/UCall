@@ -1,31 +1,39 @@
 //! UCall - HTTP and Noise clients and servers with capability-specialized I/O backends.
 //!
-//! The crate starts no threads: application threads drive every event loop with
-//! [`Server::take_calls`], every pooled batch endpoint with
-//! [`PooledBatchEndpoint::take_batches`], and each client on its own thread with
-//! [`Client::take_completed`].
+//! The crate starts no threads: the application's own pool threads drive every event loop with
+//! [`Server::take_calls`], every pooled batch endpoint with [`Server::take_pooled_batches`], and
+//! each client on its own thread with [`Client::take_completed`].
 //!
 //! ```
+//! use forkunion as fu;
 //! use ucall::*;
 //!
-//! let greet = |request: Request| {
-//!     let name = request.path_parameter("name").unwrap_or_default();
+//! let greet = |server: &Server<'_>, request: Request| {
+//!     let name = server.request_path_parameter(&request, "name").unwrap_or_default();
 //!     let greeting = [b"Hello, ", name].concat();
-//!     let _ = request.reply(HTTPStatus::OK, &["content-type: text/plain".into()], &greeting);
+//!     let _ = server.reply_content(request, HTTPStatus::OK, &["content-type: text/plain".into()], &greeting);
 //! };
 //! let mut server = Server::new(&[Interface::new("127.0.0.1:0")])?;
 //! server.get("/hello/{name}", &greet)?;
 //! let address = server.address(0).unwrap().to_owned();
 //!
 //! let mut client = Client::new(ClientOptions { connections: 1, ..Default::default() })?;
-//! std::thread::scope(|scope| {
-//!     scope.spawn(|| server.take_calls(0));
-//!     let response = client.get(format!("http://{address}/hello/world"));
-//!     server.stop();
-//!     assert_eq!(response?.body()?, b"Hello, world");
-//!     Ok::<(), Error>(())
-//! })?;
-//! # Ok::<(), ucall::Error>(())
+//! let topology = fu::Topology::new()?;
+//! let exclusive = fu::CallerExclusivity::Exclusive;
+//! let mut pool = fu::ThreadPool::spawn_with_exclusivity(&topology, server.event_loops(), exclusive)?;
+//! let response = pool.for_threads(
+//!     |event_loop, _| {
+//!         let _ = server.take_calls(event_loop);
+//!     },
+//!     |polling| {
+//!         let response = client.get(format!("http://{address}/hello/world"));
+//!         server.stop();
+//!         polling.join();
+//!         response
+//!     },
+//! );
+//! assert_eq!(response?.body()?, b"Hello, world");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! File: rust/lib.rs
@@ -45,9 +53,9 @@ mod testing;
 
 pub use client::{Client, ClientCall, ClientCallOptions, ClientOptions, Completed, Response, ResponseBodyChunk};
 pub use server::{
-    BatchEndpointStatistics, Batching, BodyChunk, DetachedRequest, EventLoopStatistics, FileRange, Interface,
-    LocalBatch, LocalBatchEndpoint, Metrics, PathRange, Peer, PeerAddress, Polling, PooledBatch, PooledBatchEndpoint,
-    ReplyPart, ReplyStream, Request, RequestPart, SendPolicy, Server, ServerOptions,
+    Batch, BatchEndpoint, BatchEndpointStatistics, Batching, EventLoopStatistics, FileRange, Interface,
+    LocalBatchEndpoint, Metrics, PathRange, Peer, PeerAddress, Polling, PooledBatchEndpoint, Reply, ReplyPart, Request,
+    RequestBodyChunk, RequestPart, SendPolicy, Server, ServerOptions,
 };
 #[cfg(windows)]
 pub use types::CrtDescriptor;

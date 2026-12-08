@@ -17,7 +17,7 @@ static PyObject* object_from_digits(yyjson_val* value) {
         integral &= (digits[index] >= '0' && digits[index] <= '9') || (index == 0 && digits[index] == '-');
     PyObject* const text = PyUnicode_DecodeASCII(digits, (Py_ssize_t)length, "strict");
     if (!text) return NULL;
-    PyObject* const number = integral ? PyLong_FromUnicodeObject(text, 10) : PyFloat_FromString(text);
+    PyObject* const number = integral ? PyNumber_Long(text) : PyFloat_FromString(text);
     Py_DECREF(text);
     return number;
 }
@@ -34,7 +34,7 @@ static PyObject* list_from_json(yyjson_val* value) {
             Py_DECREF(list);
             return NULL;
         }
-        PyList_SET_ITEM(list, (Py_ssize_t)index, item);
+        PyList_SetItem(list, (Py_ssize_t)index, item);
     }
     return list;
 }
@@ -131,7 +131,9 @@ static int json_from_dict(PyObject* object, yyjson_mut_doc* document, yyjson_mut
     ucall_py_section_begin(&section, object);
     while (!failed && PyDict_Next(object, &position, &name, &member)) {
         if (!PyUnicode_Check(name)) {
-            PyErr_Format(PyExc_TypeError, "a JSON object's keys are strings, not %s", Py_TYPE(name)->tp_name);
+            PyObject* const type_name = ucall_py_type_name(Py_TYPE(name));
+            if (type_name) PyErr_Format(PyExc_TypeError, "a JSON object's keys are strings, not %U", type_name);
+            Py_XDECREF(type_name);
             failed = 1;
             break;
         }
@@ -160,8 +162,9 @@ static int json_from_sequence(PyObject* object, yyjson_mut_doc* document, yyjson
     int failed = 0;
     ucall_py_section_t section;
     ucall_py_section_begin(&section, object);
-    for (Py_ssize_t index = 0; !failed && index < PySequence_Fast_GET_SIZE(object); ++index) {
-        PyObject* const held = Py_NewRef(PySequence_Fast_GET_ITEM(object, index));
+    int const listed = PyList_Check(object);
+    for (Py_ssize_t index = 0; !failed && index < (listed ? PyList_Size(object) : PyTuple_Size(object)); ++index) {
+        PyObject* const held = Py_NewRef(listed ? PyList_GetItem(object, index) : PyTuple_GetItem(object, index));
         yyjson_mut_val* item = NULL;
         failed = json_from_value(held, document, &item) != 0 || !yyjson_mut_arr_append(items, item);
         Py_DECREF(held);
@@ -177,7 +180,7 @@ static int json_from_value(PyObject* object, yyjson_mut_doc* document, yyjson_mu
     if (object == Py_None) *value = yyjson_mut_null(document);
     else if (PyBool_Check(object)) *value = yyjson_mut_bool(document, object == Py_True);
     else if (PyLong_Check(object)) return json_from_integer(object, document, value);
-    else if (PyFloat_Check(object)) *value = yyjson_mut_real(document, PyFloat_AS_DOUBLE(object));
+    else if (PyFloat_Check(object)) *value = yyjson_mut_real(document, PyFloat_AsDouble(object));
     else if (PyUnicode_Check(object)) {
         Py_ssize_t length = 0;
         char const* const text = PyUnicode_AsUTF8AndSize(object, &length);
@@ -192,8 +195,11 @@ static int json_from_value(PyObject* object, yyjson_mut_doc* document, yyjson_mu
         return serialized;
     }
     else {
-        PyErr_Format(PyExc_TypeError, "yyjson writes dicts, lists, strings, numbers, booleans and None, not %s",
-                     Py_TYPE(object)->tp_name);
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(object));
+        if (type_name)
+            PyErr_Format(PyExc_TypeError, "yyjson writes dicts, lists, strings, numbers, booleans and None, not %U",
+                         type_name);
+        Py_XDECREF(type_name);
         return -1;
     }
     if (*value) return 0;
@@ -220,7 +226,7 @@ PyObject* ucall_py_json_from_object(PyObject* object) {
     if (!PyErr_ExceptionMatches(PyExc_TypeError) && !PyErr_ExceptionMatches(PyExc_ValueError)) return NULL;
     // What only `json.dumps` spells, like numeric keys or lone surrogates, takes its slower path.
     PyErr_Clear();
-    PyObject* const dumped = PyObject_CallOneArg(ucall_py_json_dumps, object);
+    PyObject* const dumped = PyObject_Vectorcall(ucall_py_json_dumps, &object, 1, NULL);
     PyObject* const bytes = dumped ? PyUnicode_AsUTF8String(dumped) : NULL;
     Py_XDECREF(dumped);
     return bytes;

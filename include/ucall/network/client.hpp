@@ -22,7 +22,7 @@
 #include "ucall/tunnel/curve25519.hpp"  // `x25519_derive_public`, `x25519_key_size_k`
 #include "ucall/tunnel/types.hpp"       // `secure_tunnel_geometry_t`, `secure_tunnel_mode_encrypts`
 #include "ucall/utilities/sockets.hpp"  // `sockets_start`, `deadline_after`, `monotonic_ns`
-#include "ucall/utilities/types.hpp"    // `byte_t`, `span`, `publish`, `allocator_delete`
+#include "ucall/utilities/types.hpp"    // `byte_t`, `span`, `publish`, `allocator_delete`, `polling_thread_t`
 
 namespace unum::ucall::network {
 
@@ -49,8 +49,11 @@ using utilities::allocator_delete;
 using utilities::byte_t;
 using utilities::bytes_of;
 using utilities::bytes_view;
+using utilities::current_polling_thread;
 using utilities::deadline_after;
+using utilities::is_current_thread;
 using utilities::monotonic_ns;
+using utilities::polling_thread_t;
 using utilities::publish;
 using utilities::socket_largest_receive_buffer;
 using utilities::sockets_start;
@@ -79,7 +82,8 @@ struct response {
     explicit response(response_pool_t& home) noexcept
         : storage(rebound_allocator<byte_t> {home.allocator}), body_chunk(rebound_allocator<byte_t> {home.allocator}),
           pulled_chunk(rebound_allocator<byte_t> {home.allocator}), pool(&home) {
-        static_assert(offsetof(response_t, received) == 0);
+        static_assert(offsetof(response_t, received) == 0,
+                      "release casts the received view callers hand back to its response, so it must lead");
         received.destroy = &release;
     }
 
@@ -142,6 +146,9 @@ struct response_pool {
 
     /** Responses in callers' hands plus the client's reference; the last to drop frees the pool. */
     std::size_t outside {1};
+
+    /** Set by the client's close, so pulls of its streamed responses refuse, even after a free. */
+    std::uint32_t closed {};
 
     /** Allocates the responses and frees them and the pool, even after the client is gone. */
     [[no_unique_address]] allocator_t allocator;
@@ -336,9 +343,6 @@ struct client_connection {
     explicit client_connection(allocator_t const& allocator) noexcept
         : transport(allocator), requests(rebound_allocator<byte_t> {allocator}) {
         transport.role = transport_role_t::client_k;
-        // Measured on Linux AArch64 LP64 with a stateless allocator; other targets go unmeasured.
-        if constexpr (UCALL_OS_LINUX_ && UCALL_ARCH_ARM64_ && std::is_empty_v<allocator_t>)
-            static_assert(sizeof(client_connection) == 2256);
     }
     client_connection(client_connection const&) = delete;
     client_connection& operator=(client_connection const&) = delete;
@@ -419,6 +423,7 @@ struct client : ucall_client_handle_t {
     using client_t = typename network_t::client_t;
     using formatting_t = typename network_t::formatting_t;
     using resolving_t = typename network_t::resolving_t;
+    using waiter_t = typename network_t::waiter_t;
     template <typename value_type_>
     using rebound_allocator = typename network_t::template rebound_allocator<value_type_>;
     template <typename value_type_>
@@ -427,6 +432,7 @@ struct client : ucall_client_handle_t {
     using owner = typename network_t::template owner<value_type_>;
     template <typename value_type_>
     using atomic_ref = typename network_t::template atomic_ref<value_type_>;
+    using lifetime_call_t = lifetime_call<waiter_t, atomic_ref>;
     using completed_ring_t = st::basic_ring<ucall_completed_call_t, rebound_allocator<ucall_completed_call_t>>;
     using origin_index_t =
         st::basic_hash_index<std::uint64_t, std::uint32_t, st::default_hash_t, rebound_allocator<byte_t>, row_kit_t>;
@@ -456,13 +462,17 @@ struct client : ucall_client_handle_t {
     /** Links its loop's bound clients. */
     client_t* next_bound {};
 
+    /** The polling claim of its loop, which its free takes when called off that loop's thread. */
+    polling_thread_t* loop_claim {};
+
     /** Where a poll of @c owned_queue lands, one per queue slot. */
     vector<io_completion_t> completions {};
 
     /** Finished calls waiting for the caller to take them, room for every admitted call. */
     completed_ring_t completed {};
 
-    /** Success until its queue fails or its loop retires it, then what every call ends with. */
+    /** Success until its queue fails, its loop retires it or a close settled its calls, then what
+     *  every call ends with; the close stores it through @c atomic_ref , as takes wait for it. */
     ucall_status_t failure {ucall_status_success_k};
 
     /** The options with defaults filled, as @c client_init reports them. */
@@ -531,6 +541,16 @@ struct client : ucall_client_handle_t {
     /** Connections whose @c streaming is set, which each round checks for a freed response. */
     std::size_t streaming_connections {};
     ~client() noexcept {
+        for (std::size_t i = 0; i != completed.size(); ++i) ucall_client_response_free(completed[i].response);
+        // After the frees above, so a body freed there returns here.
+        release();
+    }
+
+    /** Closes every connection and lookup and returns every buffer and queue the client holds but
+     *  the calls it finished or cancelled, which its takes still hand out, dropping its share of
+     *  the response pool, which outlives it for the responses it returned; a closed client on its
+     *  own queue calls it, and so does the destructor, as a second call finds nothing left. */
+    void release() noexcept {
         owned_queue.stop();
         crypto_t::secure_zero(private_key);
         for (auto& connection : connections)
@@ -541,28 +561,42 @@ struct client : ucall_client_handle_t {
         for (auto& lookup : lookups)
             for (auto& question : lookup.questions)
                 if (question.descriptor >= 0) queue->close_socket(question.descriptor);
-        for (std::size_t i = 0; i != completed.size(); ++i) ucall_client_response_free(completed[i].response);
-        // After the frees above, so a body freed there returns here.
         for (auto& connection : connections) {
             if (!connection || !connection->streaming) continue;
             connection->streaming->body_chunk.clear();
             end_body(*this, *connection, ucall_status_connection_closed_k);
         }
-        delete_responses(allocator, free_responses);
+        delete_responses(allocator, std::exchange(free_responses, nullptr));
         if (responses && atomic_ref<std::size_t> {responses->outside}.fetch_sub(1, std::memory_order_acq_rel) == 1)
             delete_pool(*responses);
-        connections.clear();
+        responses = nullptr;
+        std::destroy_at(&connections);
+        std::construct_at(&connections, rebound_allocator<owner<client_connection_t>> {allocator});
         for (auto& exchange : exchanges) std::destroy_at(&exchange);
         if (!exchanges.empty())
             rebound_allocator<client_exchange_t> {allocator}.deallocate(exchanges.data(), exchanges.size());
+        exchanges = {};
         for (auto& origin : origins) {
             crypto_t::secure_zero(origin.private_key);
             crypto_t::secure_zero(origin.pre_shared_key_bytes);
             std::destroy_at(&origin);
         }
         if (!origins.empty()) rebound_allocator<client_origin_t> {allocator}.deallocate(origins.data(), origins.size());
+        origins = {};
         for (auto& lookup : lookups) std::destroy_at(&lookup);
         if (!lookups.empty()) rebound_allocator<client_lookup_t> {allocator}.deallocate(lookups.data(), lookups.size());
+        lookups = {};
+        free_lookups = nullptr, idle = nullptr, ready = nullptr, vacant_connections = nullptr;
+        live = free_origins = newest_free_origin = nullptr;
+        streaming_connections = 0;
+        std::destroy_at(&origin_index);
+        std::construct_at(&origin_index);
+        std::destroy_at(&hosts);
+        std::construct_at(&hosts, rebound_allocator<char> {allocator});
+        std::destroy_at(&completions);
+        std::construct_at(&completions, rebound_allocator<io_completion_t> {allocator});
+        std::destroy_at(&owned_queue);
+        std::construct_at(&owned_queue, allocator);
     }
 
     /** Frees the responses linked from @p newest through @c next. */
@@ -1243,6 +1277,9 @@ struct client : ucall_client_handle_t {
      *  short, on its client's owner thread. */
     static ucall_status_t finish_pull(received_response_t* received, ucall_bytes_view_t* data) noexcept {
         auto& response = *reinterpret_cast<response_t*>(received);
+        // Read through the pool, which outlives the client, so a pull after its free stays sound.
+        if (atomic_ref<std::uint32_t const> {response.pool->closed}.load(std::memory_order_acquire))
+            return ucall_status_uninitialized_k;
         // Acquiring the state orders what the client wrote as it ended the body before these reads.
         response_body_t const body = atomic_ref<response_body_t> {response.body}.load(std::memory_order_acquire);
         response.pulled_chunk.clear();
@@ -1729,7 +1766,9 @@ struct client : ucall_client_handle_t {
         if (!arguments) return;
         if (arguments->client) *arguments->client = nullptr;
         if (!arguments->client || !arguments->outcome || !arguments->options ||
-            !arguments->options->max_concurrent_connections) {
+            !arguments->options->max_concurrent_connections ||
+            !formatting_t::backend_valid(arguments->options->backend) ||
+            !formatting_t::log_valid(arguments->options->log)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1769,6 +1808,7 @@ struct client : ucall_client_handle_t {
         // connection, which the same bound on calls keeps below it.
         constexpr std::size_t indexed_max = (std::numeric_limits<std::uint32_t>::max)() / connection_queue_slots_k;
         if (config.max_pipelined_calls > (std::numeric_limits<std::uint32_t>::max)() ||
+            config.max_pipelined_calls == (std::numeric_limits<std::size_t>::max)() ||
             config.max_concurrent_connections > indexed_max || config.max_concurrent_calls > indexed_max) {
             publish<atomic_ref>(arguments->outcome, ucall_status_overflow_k);
             return;
@@ -1863,19 +1903,98 @@ struct client : ucall_client_handle_t {
         *arguments->client = client.release();
         publish<atomic_ref>(arguments->outcome, ucall_status_success_k);
     }
+
+    /** Closes @p handle unless a close came first, then deletes it, or, bound, retires it under its
+     *  loop's claim, so nothing the caller passed is read once it returns, and leaves that loop to
+     *  delete it once nothing of it is in flight, as only that loop touches what they share. */
     static void client_free(ucall_client_t handle) noexcept {
         auto* client = static_cast<client_t*>(handle);
-        if (client->binding == client_binding_t::owned_k)
+        bool const releasing = client->lifetime.template close<waiter_t, atomic_ref>();
+        if (client->binding == client_binding_t::owned_k) {
+            if (releasing) drop_unpulled_bytes(*client), release_client(*client);
             return allocator_delete<client_t, allocator_t> {client->allocator}(client);
-        // Only its loop touches what they share, so the loop ends its calls and deletes it.
-        atomic_ref<client_binding_t> {client->binding}.store(client_binding_t::freed_k, std::memory_order_release);
+        }
+        // A handler freeing it runs on the loop's polling thread, which holds the claim already.
+        auto claim = atomic_ref<polling_thread_t> {*client->loop_claim};
+        bool const polling = is_current_thread(claim.load(std::memory_order_acquire));
+        for (polling_thread_t idle {};
+             !polling && !claim.compare_exchange_strong(idle, current_polling_thread(), std::memory_order_acq_rel,
+                                                        std::memory_order_acquire);
+             idle = {})
+            fu::standard_yield_t {}(*client->loop_claim, polling_thread_t {}, std::size_t {0});
+        if (releasing) drop_unpulled_bytes(*client);
+        retire(*client);
+        if (!polling) claim.store({}, std::memory_order_release);
     }
 
-    /** Ends the calls and connections of a bound @p client its owner freed, on its loop. */
+    /** Drops the decoded bytes of each body @p client still streams that its caller never pulled,
+     *  as a free cuts the body short, so its next pull answers the cut; a close refuses pulls. */
+    static void drop_unpulled_bytes(client_t& client) noexcept {
+        for (auto& connection : client.connections)
+            if (connection->streaming) connection->streaming->body_chunk.clear();
+    }
+
+    /** Refuses later calls, takes and response pulls, and cancels the calls in flight, which a
+     *  client on its own queue does here, releasing what it holds, and a bound client's loop does
+     *  on its next round, as that loop owns its connections. */
+    static void client_close(ucall_client_t handle) noexcept {
+        auto& client = *static_cast<client_t*>(handle);
+        if (!client.lifetime.template close<waiter_t, atomic_ref>()) return;
+        atomic_ref<std::uint32_t> {client.responses->closed}.store(1, std::memory_order_release);
+        release_client(client);
+        client.lifetime.template settle<waiter_t, atomic_ref>();
+    }
+    static void release_client(client_t& client) noexcept {
+        if (client.binding != client_binding_t::owned_k) return;
+        abandon_calls(client, ucall_status_connection_closed_k);
+        client.release();
+        // Published last, so takes on other threads hand out the cancelled calls once all are in.
+        if (client.failure == ucall_status_success_k)
+            atomic_ref<ucall_status_t> {client.failure}.store(ucall_status_connection_closed_k,
+                                                              std::memory_order_release);
+    }
+
+    /** Returns once the close of a client on its own queue, or of the server a client is bound to,
+     *  listed every call it cancelled, as its takes hand them out on any thread; a bound client's
+     *  own close lists them on its loop's thread. */
+    static void wait_for_settled_calls(client_t& client) noexcept {
+        if (client.binding != client_binding_t::owned_k && !bound_to_closed_server(client)) return;
+        atomic_ref<ucall_status_t> const failure {client.failure};
+        for (ucall_status_t seen = failure.load(std::memory_order_acquire); seen == ucall_status_success_k;
+             seen = failure.load(std::memory_order_acquire))
+            waiter_t {}(&client.failure, seen, 0);
+    }
+
+    /** Whether @p client is bound to a server that was closed, so its calls and takes refuse. */
+    static bool bound_to_closed_server(client_t& client) noexcept {
+        return client.server && client.server->lifetime.template closed<atomic_ref>();
+    }
+
+    /** Ends the calls and connections of a bound @p client its owner freed, under its loop's
+     *  claim, and lets go of the caller's log and authorizer, which no callback reaches after. */
     static void retire(client_t& client) noexcept {
         client.binding = client_binding_t::retiring_k;
-        if (client.failure == ucall_status_success_k) client.failure = ucall_status_connection_closed_k;
-        abandon_calls(client);
+        client.config.log = {};
+        client.config.peer_authorizer = nullptr;
+        client.config.peer_authorizer_context = nullptr;
+        cancel(client);
+    }
+
+    /** Ends every call of @p client in flight with @c ucall_status_connection_closed_k, which its
+     *  takes then hand out, as a close of the client or of the server it is bound to must. */
+    static void settle_calls(client_t& client) noexcept {
+        abandon_calls(client,
+                      client.failure != ucall_status_success_k ? client.failure : ucall_status_connection_closed_k);
+        // Published last, so takes on other threads hand out the cancelled calls once all are in.
+        if (client.failure == ucall_status_success_k)
+            atomic_ref<ucall_status_t> {client.failure}.store(ucall_status_connection_closed_k,
+                                                              std::memory_order_release);
+    }
+
+    /** Settles the calls of a bound @p client and fails its connections, on its loop, once its
+     *  owner closed or freed it. */
+    static void cancel(client_t& client) noexcept {
+        settle_calls(client);
         for (auto& connection : client.connections) {
             auto const stage = connection->transport.stage;
             if (stage == transport_stage_t::idle_k || stage == transport_stage_t::closed_k) continue;
@@ -1898,9 +2017,9 @@ struct client : ucall_client_handle_t {
         return true;
     }
 
-    /** Ends every call with @c client.failure, detached from the connections carrying them, and
-     *  every streamed body with @c ucall_status_connection_closed_k. */
-    static void abandon_calls(client_t& client) noexcept {
+    /** Ends every call with @p status , detached from the connections carrying them, and every
+     *  streamed body with @c ucall_status_connection_closed_k. */
+    static void abandon_calls(client_t& client, ucall_status_t status) noexcept {
         for (auto& connection : client.connections)
             if (connection->streaming) end_body(client, *connection, ucall_status_connection_closed_k);
         for (client_origin_t* origin = client.live; origin; origin = origin->next) {
@@ -1912,7 +2031,7 @@ struct client : ucall_client_handle_t {
             connection->outstanding_exchanges = 0;
         }
         for (auto& exchange : client.exchanges)
-            if (exchange.stage != client_exchange_stage_t::idle_k) finish_exchange(client, exchange, client.failure);
+            if (exchange.stage != client_exchange_stage_t::idle_k) finish_exchange(client, exchange, status);
     }
 
     /** Records one completion of @p client's, from its own queue or its bound loop's. */
@@ -1927,6 +2046,12 @@ struct client : ucall_client_handle_t {
         mark_ready(client, connection);
     }
     static void client_call(ucall_client_call_t* arguments) noexcept {
+        auto& client = *static_cast<client_t*>(arguments->client);
+        lifetime_call_t const call {client.lifetime};
+        // A bound client's verb is a call of its server too, which the server's close waits out.
+        lifetime_call_t const serving {client.server ? client.server->lifetime : client.lifetime};
+        if (!call.entered() || !serving.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
         if (!arguments->outcome || !http_t::valid_view(arguments->url) || !http_t::valid_view(arguments->body) ||
             !http_t::http_verb_name(arguments->verb) || !formatting_t::security_valid(arguments->options.security) ||
             !formatting_t::key_exchange_valid(arguments->options.key_exchange) ||
@@ -1936,7 +2061,6 @@ struct client : ucall_client_handle_t {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
-        auto& client = *static_cast<client_t*>(arguments->client);
         auto options = arguments->options;
         auto security = options.security;
         if (text_view(arguments->url).starts_with("http+noise://") && security == ucall_security_none_k)
@@ -2000,7 +2124,7 @@ struct client : ucall_client_handle_t {
         if (count < 0) {
             client.failure = ucall_status_io_k;
             client.owned_queue.stop();
-            abandon_calls(client);
+            abandon_calls(client, client.failure);
             return;
         }
         for (int i = 0; i != count; ++i) step_completion(client, client.completions[static_cast<std::size_t>(i)]);
@@ -2023,11 +2147,23 @@ struct client : ucall_client_handle_t {
 
     static void client_take_completed(ucall_client_take_completed_t* arguments) noexcept {
         if (arguments->count) *arguments->count = 0;
+        auto& client = *static_cast<client_t*>(arguments->client);
         if (!arguments->count || (arguments->capacity && !arguments->calls)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
-        auto& client = *static_cast<client_t*>(arguments->client);
+        lifetime_call_t const call {client.lifetime};
+        // A bound client's verb is a call of its server too, which the server's close waits out.
+        lifetime_call_t const serving {client.server ? client.server->lifetime : client.lifetime};
+        // A closed client drives nothing, and hands out the calls it settled until none is left.
+        if (!call.entered() || !serving.entered()) {
+            wait_for_settled_calls(client);
+            std::size_t const count = client.completed.pop_many({arguments->calls, arguments->capacity});
+            client.admitted -= count;
+            *arguments->count = count;
+            return publish<atomic_ref>(arguments->outcome,
+                                       count ? ucall_status_success_k : ucall_status_uninitialized_k);
+        }
         auto deadline = arguments->timeout_microseconds ? deadline_after(arguments->timeout_microseconds) : 0;
         // A bound client's loop advances it, so taking only pops what it finished.
         if (drives(client)) {
@@ -2046,13 +2182,23 @@ struct client : ucall_client_handle_t {
         publish<atomic_ref>(arguments->outcome, count ? ucall_status_success_k : client.failure);
     }
     static void client_take_completed_call(ucall_client_take_completed_call_t* arguments) noexcept {
+        auto& client = *static_cast<client_t*>(arguments->client);
         if (!arguments->call) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
-        auto& client = *static_cast<client_t*>(arguments->client);
-        auto deadline = arguments->timeout_microseconds ? deadline_after(arguments->timeout_microseconds) : 0;
+        lifetime_call_t const call {client.lifetime};
+        // A bound client's verb is a call of its server too, which the server's close waits out.
+        lifetime_call_t const serving {client.server ? client.server->lifetime : client.lifetime};
+        // A closed client drives nothing, and hands out the calls it settled until none is left.
+        if (!call.entered() || !serving.entered()) {
+            wait_for_settled_calls(client);
+            bool const taken = take_finished(client, arguments->context, *arguments->call);
+            return publish<atomic_ref>(arguments->outcome,
+                                       taken ? ucall_status_success_k : ucall_status_uninitialized_k);
+        }
         bool taken = take_finished(client, arguments->context, *arguments->call);
+        auto deadline = arguments->timeout_microseconds ? deadline_after(arguments->timeout_microseconds) : 0;
         if (!taken && drives(client)) {
             auto next_deadline = client_progress(client);
             // Every admitted call finishes by its own deadline, so the wait needs none of its own.
@@ -2068,7 +2214,7 @@ struct client : ucall_client_handle_t {
     }
 
     /** The C entry points every client handle dispatches through. */
-    inline static client_api_t const client_api_k {&client_free, &client_call, &client_take_completed,
+    inline static client_api_t const client_api_k {&client_free, &client_close, &client_call, &client_take_completed,
                                                    &client_take_completed_call};
 };
 

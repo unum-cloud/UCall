@@ -1,5 +1,6 @@
 """The Mojo binding's tests: the library's name tables and helpers, then a server on a loopback port
-driven by a client bound to its event loop, all on one thread, and the README's Quickstart.
+driven by a client bound to its event loop, all on one thread, and the README's examples, served
+from a ForkUnion pool.
 
 Mojo has no test discovery, so every check below is registered in `main`, and one that is not
 silently never runs.
@@ -12,6 +13,7 @@ Date: November 8, 2026
 from std.memory import stack_allocation
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
+from forkunion import CallerExclusivity, Library as ForkUnion, Pool, Topology
 from ucall import (
     Backend,
     Batch,
@@ -22,6 +24,8 @@ from ucall import (
     ClientCall,
     ClientOptions,
     Completed,
+    Deferred,
+    Error,
     HTTPStatus,
     Interface,
     KeyExchange,
@@ -31,8 +35,10 @@ from ucall import (
     NoiseKey,
     PeerAuthorizer,
     PercentMode,
+    Polling,
     ReplyPart,
     Request,
+    RequestBodyChunk,
     Security,
     SendPolicy,
     Server,
@@ -118,76 +124,76 @@ def test_generated_noise_keys_derive_back() raises:
 
 
 def _owned(bytes: Span[Byte, _]) -> List[Byte]:
-    """A copy of bytes owned by a request, for a reply that consumes the request."""
+    """A copy of bytes owned by a request, for a reply that takes the request."""
     var copy = List[Byte](capacity=len(bytes))
     for byte in bytes:
         copy.append(byte)
     return copy^
 
 
-def hello(var request: Request):
+def hello(server: Server, var request: Request):
     """Answers every GET with a fixed greeting."""
     try:
-        request^.reply(HTTPStatus.OK, "Hello!".as_bytes())
+        server.reply_content(request^, HTTPStatus.OK, "Hello!".as_bytes())
     except error:
         print("hello:", error)
 
 
-def echo(var request: Request):
+def echo(server: Server, var request: Request):
     """Answers a POST with its own body."""
     try:
-        var body = _owned(request.body())
-        request^.reply(HTTPStatus.OK, body)
+        var body = _owned(server.request_body(request))
+        server.reply_content(request^, HTTPStatus.OK, body)
     except error:
         print("echo:", error)
 
 
-def missing(var request: Request):
+def missing(server: Server, var request: Request):
     """Answers with an error reply of its own."""
     try:
-        request^.reply_error(HTTPStatus.NOT_FOUND, "no such page")
+        server.reply_error(request^, HTTPStatus.NOT_FOUND, "no such page")
     except error:
         print("missing:", error)
 
 
-def unreplied(var request: Request):
-    """Leaves the request unreplied, so it answers 500 as it drops."""
+def unreplied(server: Server, var request: Request):
+    """Drops the request unreplied, which its loop answers 504 at the deadline."""
     pass
 
 
-def parts(var request: Request):
-    """Detaches the request and answers with two byte parts concatenated."""
+def parts(server: Server, var request: Request):
+    """Answers with two byte parts concatenated, final at once as no memory or file part is left."""
     var no_headers = List[BytesView[ImmUntrackedOrigin]]()
     var pieces = [ReplyPart.bytes("first, ".as_bytes()), ReplyPart.bytes("second".as_bytes())]
+    var sent = Deferred(server)
     try:
-        _ = request^.detach().reply_parts(HTTPStatus.OK, no_headers, pieces)
+        server.reply_vectored(request^, HTTPStatus.OK, no_headers, pieces, sent)
     except error:
         print("parts:", error)
 
 
-def chunks(var request: Request):
-    """Pulls the body through `body_chunk`, which on a buffered route answers it whole, then empty."""
-    var detached = request^.detach()
+def chunks(server: Server, var request: Request):
+    """Pulls the body through `request_body_chunk`, which on a buffered endpoint answers it whole, then empty."""
     var body = List[Byte]()
+    var pulled = RequestBodyChunk(server)
     try:
         while True:
-            var chunk = detached.body_chunk()
+            server.request_body_chunk(request, pulled)
+            var chunk = pulled.wait()
             if len(chunk) == 0:
                 break
-            for byte in chunk:
-                body.append(byte)
-        detached^.reply(HTTPStatus.OK, body)
+            body.extend(chunk)
+        server.reply_content(request^, HTTPStatus.OK, body)
     except error:
         print("chunks:", error)
 
 
-def score(batch: Batch):
+def score(server: Server, var batch: Batch):
     """Answers every request of a batch with the length of its body."""
-    for index in range(len(batch)):
+    for var request in batch^:
         try:
-            var request = batch.take(index)
-            var length = String(len(request.body()))
-            request^.reply(HTTPStatus.OK, length.as_bytes())
+            var length = String(len(server.request_body(request)))
+            server.reply_content(request^, HTTPStatus.OK, length.as_bytes())
         except error:
             print("score:", error)
 
@@ -226,9 +232,9 @@ def test_cpu_class_ceiling_caps_rather_than_refuses() raises:
 
 
 def test_server_answers_a_bound_client() raises:
-    """A server on a free loopback port answers plain, detached, chunked and batched routes, copying
-    every reply, polled on this thread together with the batch endpoint and the client its event
-    loop drives."""
+    """A server on a free loopback port answers plain, vectored, chunked and batched endpoints,
+    copying every reply, polled on this thread together with the batch endpoint and the client its
+    event loop drives, whose blocking call raises `WOULD_BLOCK`."""
     var library = Library()
     var lines = stack_allocation[1, Int]().unsafe_origin_cast[MutAnyOrigin]()
     lines[] = 0
@@ -240,33 +246,37 @@ def test_server_answers_a_bound_client() raises:
     server.get["/hello", hello]()
     server.post["/echo", echo]()
     server.get["/missing", missing]()
-    server.get["/unreplied", unreplied]()
     server.get["/parts", parts]()
     server.post["/chunks", chunks]()
-    var scores = server.pooled_batch["/score", score](Verb.POST)
+    var scores = server.add_http_pooled_batch_endpoint["/score", score](Verb.POST)
     var origin = String("http://", server.address(0).value())
     assert_equal(Int(server.memory_domain(0).value()), -1)
 
     var options = ClientOptions(connections=8)
-    options.calls = 7
+    options.calls = 6
     var client = Client(server, options, event_loop=0)
+    var blocked = Status.SUCCESS
+    try:
+        _ = client.get(origin + "/hello")
+    except error:
+        blocked = error.status
+    assert_true(blocked == Status.WOULD_BLOCK, "a bound client's blocking call refuses rather than spins")
     client.submit(ClientCall.get(origin + "/hello"), 0)
     client.submit(ClientCall.post(origin + "/echo", "ping".as_bytes()), 1)
     client.submit(ClientCall.get(origin + "/missing"), 2)
-    client.submit(ClientCall.get(origin + "/unreplied"), 3)
-    client.submit(ClientCall.get(origin + "/parts"), 4)
-    client.submit(ClientCall.post(origin + "/chunks", "chunked body".as_bytes()), 5)
-    client.submit(ClientCall.post(origin + "/score", "seven..".as_bytes()), 6)
+    client.submit(ClientCall.get(origin + "/parts"), 3)
+    client.submit(ClientCall.post(origin + "/chunks", "chunked body".as_bytes()), 4)
+    client.submit(ClientCall.post(origin + "/score", "seven..".as_bytes()), 5)
 
-    var expected_status: List[UInt32] = [200, 200, 404, 500, 200, 200, 200]
-    var expected_body: List[String] = ["Hello!", "ping", "no such page", "", "first, second", "chunked body", "7"]
-    var remaining = 7
+    var expected_status: List[UInt32] = [200, 200, 404, 200, 200, 200]
+    var expected_body: List[String] = ["Hello!", "ping", "no such page", "first, second", "chunked body", "7"]
+    var remaining = 6
     var completed = List[Completed]()
     var rounds = 0
     while remaining > 0 and rounds < 500:
         rounds += 1
         _ = server.take_call(0, 10_000)
-        scores.take_batch(0)
+        server.take_pooled_batch(scores)
         client.take_completed(completed)
         for position in range(len(completed)):
             ref done = completed[position]
@@ -275,11 +285,10 @@ def test_server_answers_a_bound_client() raises:
             var index = Int(done.context)
             remaining -= 1
             assert_equal(response.status_code().code, expected_status[index], String("call ", index))
-            if index != 3:
-                assert_equal(_text(response.body()), expected_body[index], String("call ", index))
+            assert_equal(_text(response.body()), expected_body[index], String("call ", index))
     assert_equal(remaining, 0, "every call was answered within the rounds allowed")
-    assert_true(server.event_loop_statistics(0).requests >= 7, "the loop counted every request")
-    assert_equal(Int(scores.statistics().requests), 1, "the batch endpoint took its request")
+    assert_true(server.event_loop_statistics(0).requests >= 6, "the loop counted every request")
+    assert_equal(Int(server.batch_endpoint_statistics(scores).requests), 1, "the batch endpoint took its request")
     assert_true(lines[] > 0, "the log sink heard the server")
     # A bound client must go first, as the server is not freed while one lives.
     _ = completed^
@@ -287,21 +296,127 @@ def test_server_answers_a_bound_client() raises:
     server.stop()
 
 
-def large(var request: Request):
+def test_reply_deadline_answers_dropped_requests() raises:
+    """A request its handler drops is answered 504 by its loop once a 10 ms reply deadline passed,
+    and the loop counts it. A negative deadline is refused."""
+    var library = Library()
+    var options = ServerOptions()
+    options.reply_timeout_microseconds = -1
+    var refusal = Status.SUCCESS
+    try:
+        _ = Server(library, [Interface("127.0.0.1:0", connections=1)], options)
+    except error:
+        refusal = error.status
+    assert_true(refusal == Status.INVALID_ARGUMENT, "a negative reply deadline is an invalid argument")
+    options.reply_timeout_microseconds = 10_000
+    var server = Server(library, [Interface("127.0.0.1:0", connections=1)], options)
+    server.get["/unreplied", unreplied]()
+    var client = Client(server, ClientOptions(connections=1), event_loop=0)
+    client.submit(ClientCall.get(String("http://", server.address(0).value(), "/unreplied")))
+    var completed = List[Completed]()
+    var rounds = 0
+    while len(completed) == 0 and rounds < 500:
+        rounds += 1
+        _ = server.take_call(0, 10_000)
+        client.take_completed(completed)
+    assert_equal(len(completed), 1, "the dropped request was answered within the rounds allowed")
+    assert_equal(completed[0].response.value().status_code().code, 504)
+    assert_equal(Int(server.event_loop_statistics(0).replies_timed_out), 1, "the loop counted its own answer")
+    _ = completed^
+    _ = client^
+    server.stop()
+
+
+struct Kept(Movable):
+    """Requests a handler handed over, answered later."""
+
+    var requests: List[Request]
+
+    def __init__(out self):
+        self.requests = List[Request]()
+
+
+def keep(var request: Request, mut kept: Kept):
+    """Hands every request over unanswered."""
+    kept.requests.append(request^)
+
+
+def test_requests_of_another_server_are_refused() raises:
+    """A request and a batch endpoint handed to another server's verbs answer `INVALID_ARGUMENT`
+    before their handles are read, and the server that received the request still answers it, its
+    stream kept by a release that refuses it."""
+    var library = Library()
+    var kept = Kept()
+    var receiving = Server(library, [Interface("127.0.0.1:0", connections=1)])
+    receiving.add_http_endpoint["/kept", keep](Verb.GET, BodyDelivery.BUFFERED, kept)
+    var scores = receiving.add_http_pooled_batch_endpoint["/score", score](Verb.POST)
+    var other = Server(library, [Interface("127.0.0.1:0", connections=1)])
+    var client = Client(receiving, ClientOptions(connections=1), event_loop=0)
+    client.submit(ClientCall.get(String("http://", receiving.address(0).value(), "/kept")))
+    var rounds = 0
+    while len(kept.requests) == 0 and rounds < 500:
+        rounds += 1
+        _ = receiving.take_call(0, 10_000)
+    var request = kept.requests.pop()
+
+    var refusals = List[Status]()
+    try:
+        _ = other.request_path(request)
+    except error:
+        refusals.append(error.status)
+    try:
+        other.reply_append(request, [ReplyPart.bytes("stolen".as_bytes())])
+    except error:
+        refusals.append(error.status)
+    try:
+        other.take_pooled_batch(scores)
+    except error:
+        refusals.append(error.status)
+    assert_equal(len(refusals), 3, "every foreign handle was refused")
+    for refusal in refusals:
+        assert_true(refusal == Status.INVALID_ARGUMENT, "a foreign handle is an invalid argument")
+
+    var sent = Deferred(receiving)
+    receiving.reply_begin(request, HTTPStatus.OK, [BytesView.of("content-type: text/plain")], sent)
+    var released = Status.SUCCESS
+    try:
+        receiving.release(request)
+    except error:
+        released = error.status
+    assert_true(released == Status.ALREADY_EXISTS, "a release leaves a begun stream to its end")
+    receiving.reply_append(request, [ReplyPart.bytes("kept".as_bytes())])
+    receiving.reply_end(request^)
+    var completed = List[Completed]()
+    rounds = 0
+    while len(completed) == 0 and rounds < 500:
+        rounds += 1
+        _ = receiving.take_call(0, 10_000)
+        client.take_completed(completed)
+    assert_equal(_text(completed[0].response.value().body()), "kept")
+    while sent.status() == Status.DEFERRED:
+        _ = receiving.take_call(0, 1_000)
+    sent.wait()
+    _ = completed^
+    _ = client^
+    receiving.stop()
+    _ = kept^
+
+
+def large(server: Server, var request: Request):
     """Answers with 4 MiB cycling through a prime period, so a misplaced or repeated chunk shows."""
     var body = List[Byte](capacity=4 << 20)
     for index in range(4 << 20):
         body.append(Byte(index % 251))
     try:
-        request^.reply(HTTPStatus.OK, body)
+        server.reply_content(request^, HTTPStatus.OK, body)
     except error:
         print("large:", error)
 
 
-def nothing(var request: Request):
+def nothing(server: Server, var request: Request):
     """Answers with no body at all."""
     try:
-        request^.reply(HTTPStatus.NO_CONTENT, List[Byte]())
+        server.reply_content(request^, HTTPStatus.NO_CONTENT, List[Byte]())
     except error:
         print("nothing:", error)
 
@@ -510,13 +625,21 @@ def test_pre_shared_key_admits_only_its_holders() raises:
 # region Quickstart
 
 
-def say_hello(var request: Request):
-    """Greets the name its route captures."""
-    var greeting = List[Byte](capacity=64)
-    greeting.extend("Hello, ".as_bytes())
-    greeting.extend(request.path_parameter("name").value())  # copied, as the reply consumes the request
+def say_hello(server: Server, var request: Request):
+    """Greets the name its endpoint captures."""
     try:
-        request^.reply(HTTPStatus.OK, greeting)
+        var greeting = List[Byte](capacity=64)
+        greeting.extend("Hello, ".as_bytes())
+        greeting.extend(server.request_path_parameter(request, "name"))  # copied, as the reply takes the request
+        server.reply_content(request^, HTTPStatus.OK, greeting)
+    except error:
+        print(error)
+
+
+def serve[origin: ImmOrigin](event_loop: Int, compute_domain: Int, mut server: Pointer[Server, origin]):
+    """Polls one event loop on its own pool thread until the server stops."""
+    try:
+        server[].take_calls(event_loop)
     except error:
         print(error)
 
@@ -527,21 +650,104 @@ def test_readme_quickstart() raises:
     """
     var server = Server(Library(), [Interface("127.0.0.1:0")])
     server.get["/hello/{name}", say_hello]()
-    var client = Client(server, ClientOptions(connections=1))  # advanced by the server's event loop
-    client.submit(ClientCall.get(String("http://", server.address(0).value(), "/hello/world")))
-    var completed = List[Completed]()
-    while len(completed) == 0:
-        _ = server.take_call(0, 1_000)
-        client.take_completed(completed)
-    var body = String(unsafe_from_utf8=completed[0].response.value().body())
+    var polled = Pointer[Server, ImmOrigin(origin_of(server))](to=server)
+    var pool = Pool(Topology(ForkUnion()), threads=server.event_loops(), exclusivity=CallerExclusivity.EXCLUSIVE)
+    var client = Client(Library(), ClientOptions(connections=1))
+    var body: String
+    with pool.unsafe_for_threads[serve[ImmOrigin(origin_of(server))]](polled):  # a pool thread per event loop
+        try:
+            var response = client.get(String("http://", server.address(0).value(), "/hello/world"))
+            body = String(unsafe_from_utf8=response.body())
+        finally:
+            server.stop()  # each pool thread returns once its loop drained
     print(body)
     assert_equal(body, "Hello, world")
-    _ = completed^
-    _ = client^  # a bound client goes before its server
-    server.stop()
 
 
 # endregion Quickstart
+
+# region Files and Streams
+
+
+struct Uploads(Movable):
+    """The uploads a handler handed over, drained by the thread polling their loop."""
+
+    var pending: List[Request]
+
+    def __init__(out self):
+        self.pending = List[Request]()
+
+
+def hand(var request: Request, mut uploads: Uploads):
+    """Hands a streamed upload over, as nothing more of its body arrives while a handler runs."""
+    uploads.pending.append(request^)
+
+
+def store(server: Server, var upload: Request, event_loop: Int) raises Error:
+    """Counts an upload's bytes as they arrive and answers the count, polling the upload's own loop
+    while it waits."""
+    var received_bytes = 0
+    var pulled = RequestBodyChunk(server)
+    while True:
+        server.request_body_chunk(upload, pulled)
+        while pulled.status() == Status.DEFERRED:
+            _ = server.take_call(event_loop, 1_000)  # this thread's loop receives the bytes
+        var chunk = pulled.wait()
+        if len(chunk) == 0:
+            break
+        received_bytes += len(chunk)
+    var total = String(received_bytes)
+    var sent = Deferred(server)
+    server.reply_begin(upload, HTTPStatus.OK, [BytesView.of("content-type: text/plain")], sent)
+    server.reply_append(upload, [ReplyPart.bytes(total.as_bytes())])
+    server.reply_end(upload^)
+    while sent.status() == Status.DEFERRED:
+        _ = server.take_call(event_loop, 1_000)  # and sends the stream
+    sent.wait()
+
+
+@fieldwise_init
+struct Serving[server_origin: ImmOrigin, uploads_origin: MutOrigin](Movable):
+    """What each pool thread reads: the server it polls and the uploads its handler hands over,
+    both kept alive until the pool joins."""
+
+    var server: Pointer[Server, Self.server_origin]
+    var uploads: Pointer[Uploads, Self.uploads_origin]
+
+
+def serve_uploads[
+    server_origin: ImmOrigin, uploads_origin: MutOrigin
+](event_loop: Int, compute_domain: Int, mut serving: Serving[server_origin, uploads_origin]):
+    """Polls one event loop, storing the uploads its handler handed over between rounds."""
+    try:
+        while serving.server[].take_call(event_loop, 1_000) != Polling.RETIRED:
+            while len(serving.uploads[].pending) != 0:
+                store(serving.server[], serving.uploads[].pending.pop(), event_loop)
+    except error:
+        print(error)
+
+
+def test_readme_streamed_upload() raises:
+    """A 1 MiB upload to a streamed endpoint is handed over, pulled between polling rounds and
+    answered with its byte count through a streamed reply, as `mojo/README.md` shows."""
+    var uploads = Uploads()
+    var server = Server(Library(), [Interface("127.0.0.1:0")])
+    server.add_http_endpoint["/upload", hand](Verb.POST, BodyDelivery.STREAMED, uploads)
+    var serving = Serving(Pointer[Server, ImmOrigin(origin_of(server))](to=server), Pointer(to=uploads))
+    var pool = Pool(Topology(ForkUnion()), threads=server.event_loops(), exclusivity=CallerExclusivity.EXCLUSIVE)
+    var client = Client(Library(), ClientOptions(connections=1))
+    var body: String
+    with pool.unsafe_for_threads[serve_uploads[ImmOrigin(origin_of(server)), origin_of(uploads)]](serving):
+        try:
+            var upload = List[Byte](length=1 << 20, fill=7)
+            var response = client.post(String("http://", server.address(0).value(), "/upload"), upload)
+            body = String(unsafe_from_utf8=response.body())
+        finally:
+            server.stop()
+    assert_equal(body, String(1 << 20))
+
+
+# endregion Files and Streams
 
 
 def main() raises:
@@ -551,8 +757,11 @@ def main() raises:
     suite.test[test_generated_noise_keys_derive_back]()
     suite.test[test_cpu_class_ceiling_caps_rather_than_refuses]()
     suite.test[test_server_answers_a_bound_client]()
+    suite.test[test_reply_deadline_answers_dropped_requests]()
+    suite.test[test_requests_of_another_server_are_refused]()
     suite.test[test_streamed_bodies_download_past_the_response_cap]()
     suite.test[test_noise_authorizers_admit_and_reject]()
     suite.test[test_pre_shared_key_admits_only_its_holders]()
     suite.test[test_readme_quickstart]()
+    suite.test[test_readme_streamed_upload]()
     suite^.run()

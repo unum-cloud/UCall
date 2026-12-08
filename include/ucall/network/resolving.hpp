@@ -352,7 +352,7 @@ struct resolving {
                                lookup.name, question.type));
         question.query[0] = static_cast<byte_t>(question.query_length >> 8);
         question.query[1] = static_cast<byte_t>(question.query_length);
-        std::uint64_t const deadline = deadline_after(std::size_t {settings.timeout_seconds} * 1'000'000);
+        std::uint64_t const deadline = deadline_after(std::uint64_t {settings.timeout_seconds} * 1'000'000);
         question.send_request = {.operation = io_operation_t::send_k,
                                  .descriptor = question.descriptor,
                                  .data = question.query + 2,
@@ -378,7 +378,7 @@ struct resolving {
         question.descriptor = client.queue->open_socket(server.ss_family);
         if (question.descriptor < 0) return retry(client, lookup, question);
         lookup.stream.clear();
-        std::uint64_t const deadline = deadline_after(std::size_t {options(client).timeout_seconds} * 1'000'000);
+        std::uint64_t const deadline = deadline_after(std::uint64_t {options(client).timeout_seconds} * 1'000'000);
         question.send_request = {.operation = io_operation_t::connect_k,
                                  .descriptor = question.descriptor,
                                  .data = bytes_of(&server, 1).data(),
@@ -485,7 +485,7 @@ struct resolving {
                 if (question.verdict == dns::answer_t::addresses_k) ttl = fu::min_of(ttl, question.ttl_seconds);
         }
         // RFC 1035 §3.2.1: a zero TTL serves only the transaction at hand, which a second covers.
-        origin.expires = deadline_after(std::size_t {fu::max_of(ttl, std::uint32_t {1})} * 1'000'000);
+        origin.expires = deadline_after(std::uint64_t {fu::max_of(ttl, std::uint32_t {1})} * 1'000'000);
         origin.resolution = resolution;
         origin.lookup = nullptr;
         lookup.origin = nullptr;

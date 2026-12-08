@@ -9,8 +9,12 @@ The library is reached by `dlopen`, so a consumer builds with no linker flags at
 ```mojo
 from ucall import HTTPStatus, Interface, Library, Request, Server
 
-def echo(request: Request) raises:
-    request.reply(HTTPStatus.OK, request.body())
+def echo(server: Server, var request: Request):
+    try:
+        var body = List[Byte](server.request_body(request))  # copied, as the reply takes the request
+        server.reply_content(request^, HTTPStatus.OK, body)
+    except error:
+        print(error)
 
 def main() raises:
     var server = Server(Library(), [Interface("127.0.0.1:8545")])
@@ -18,8 +22,8 @@ def main() raises:
     server.take_calls(0)
 ```
 
-Handlers are compile-time parameters of their routes, run on the thread polling the event loop,
-and own each request they receive. This package root re-exports every public symbol from
+Handlers are compile-time parameters of their endpoints, run on the thread polling the event loop,
+and receive the server beside each request, as every verb lives on the server. This package root re-exports every public symbol from
 the modules that mirror the C headers, so `from ucall import X` resolves whatever module X lives in.
 
 File: mojo/ucall/__init__.mojo
@@ -40,7 +44,7 @@ from ucall.server import (
     Batch,
     BatchEndpointStatistics,
     Batching,
-    DetachedRequest,
+    Deferred,
     EventLoopStatistics,
     FileRange,
     Interface,
@@ -50,10 +54,9 @@ from ucall.server import (
     Polling,
     PooledBatchEndpoint,
     ReplyPart,
-    ReplyStream,
     Request,
+    RequestBodyChunk,
     RequestPart,
-    RequestReads,
     SendPolicy,
     Server,
     ServerOptions,
@@ -64,7 +67,6 @@ from ucall.types import (
     BodyDelivery,
     BytesView,
     CPUClass,
-    Deferred,
     Error,
     HTTPStatus,
     KeyExchange,

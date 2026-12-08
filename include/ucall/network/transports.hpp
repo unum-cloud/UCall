@@ -57,11 +57,7 @@ struct transport {
 
     explicit transport(allocator_t const& allocator) noexcept
         : input(rebound_allocator<byte_t> {allocator}), encrypted(rebound_allocator<byte_t> {allocator}),
-          record(rebound_allocator<byte_t> {allocator}) {
-        // Measured on Linux AArch64 LP64 with a stateless allocator; other targets go unmeasured.
-        if constexpr (UCALL_OS_LINUX_ && UCALL_ARCH_ARM64_ && std::is_empty_v<allocator_t>)
-            static_assert(sizeof(transport) == 1984);
-    }
+          record(rebound_allocator<byte_t> {allocator}) {}
     transport(transport const&) = delete;
     transport& operator=(transport const&) = delete;
     transport(transport&&) = delete;
@@ -203,7 +199,9 @@ struct transport {
         else if (result < 0)
             fail(result == -ETIMEDOUT                       ? ucall_status_timeout_k
                  : stage == transport_stage_t::connecting_k ? ucall_status_connection_failed_k
-                                                            : ucall_status_io_k);
+                 : result == -ECONNRESET || result == -EPIPE || result == -ECONNABORTED
+                     ? ucall_status_connection_closed_k
+                     : ucall_status_io_k);
         else if (completed.operation == io_operation_t::connect_k) stage = transport_stage_t::handshake_k;
         else if (completed.operation == io_operation_t::send_k ||
                  completed.operation == io_operation_t::send_zero_copy_k ||

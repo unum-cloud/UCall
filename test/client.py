@@ -11,6 +11,7 @@ Date: October 25, 2026
 """
 
 import asyncio
+import concurrent.futures
 import socket
 import threading
 import time
@@ -20,12 +21,9 @@ import pytest
 import ucall
 
 
-def test_names_come_from_the_library():
-    """Statuses parse from the library's own spellings, a misspelled one is refused, and the version matches."""
-    assert ucall.Status.from_name("would-block") is ucall.Status.WOULD_BLOCK
-    assert ucall.Status.from_name("invalid-argument") is ucall.Status.INVALID_ARGUMENT
-    with pytest.raises(ValueError):  # noqa: PT011
-        ucall.Status.from_name("would-bloc")
+def test_version_comes_from_the_library():
+    """The package version is the linked library's, and statuses are members named after the library's spellings."""
+    assert ucall.Status(25) is ucall.Status.WOULD_BLOCK
     assert ucall.version() == ucall.__version__
 
 
@@ -35,7 +33,7 @@ def test_client_refuses_other_threads():
     failures = []
 
     attempts = (
-        lambda: client.submit("GET", "http://127.0.0.1:1/"),
+        lambda: client.submit(ucall.Verb.GET, "http://127.0.0.1:1/"),
         client.take_completed,
         lambda: client.get("http://127.0.0.1:1/"),
     )
@@ -59,8 +57,8 @@ def test_blocking_calls_keep_other_completions_for_the_next_take(backend, loopba
     server = ucall.Server(loopback(), backend=backend)
 
     @server.post("/echo")
-    def echo(request: ucall.Request):
-        return request.body
+    def echo(server: ucall.Server, request: ucall.Request):
+        return server.request_body(request)
 
     with serving(server) as base:
         # One connection carrying one call at a time finishes the submitted calls before the blocking one.
@@ -70,8 +68,8 @@ def test_blocking_calls_keep_other_completions_for_the_next_take(backend, loopba
             server.cpu_class_ceiling,
             3,
         )
-        client.submit("POST", f"{base}/echo", b"first", context="first")
-        client.submit("POST", f"{base}/echo", b"second", context="second")
+        client.submit(ucall.Verb.POST, f"{base}/echo", b"first", context="first")
+        client.submit(ucall.Verb.POST, f"{base}/echo", b"second", context="second")
         response = client.post(f"{base}/echo", b"own")
         assert bytes(response.body) == b"own"
         kept = client.take_completed(capacity=1) + client.take_completed(capacity=1)
@@ -90,8 +88,8 @@ def test_responses_over_the_cap_fail_with_overflow(backend, loopback, serving):
     server = ucall.Server(loopback(), backend=backend)
 
     @server.post("/echo")
-    def echo(request: ucall.Request):
-        return request.body
+    def echo(server: ucall.Server, request: ucall.Request):
+        return server.request_body(request)
 
     with serving(server) as base:
         client = ucall.Client(max_concurrent_connections=1, backend=backend, max_response_bytes=1024)
@@ -108,11 +106,11 @@ def test_streamed_bodies_download_past_the_response_cap(backend, loopback, servi
     payload = (bytes(range(251)) * ((4 << 20) // 251 + 1))[: 4 << 20]
 
     @server.get("/large")
-    def large(request: ucall.Request):
+    def large(server: ucall.Server, request: ucall.Request):
         return payload
 
     @server.get("/empty")
-    def empty(request: ucall.Request):
+    def empty(server: ucall.Server, request: ucall.Request):
         return b""
 
     with serving(server) as base:
@@ -165,14 +163,47 @@ def test_streamed_bodies_download_past_the_response_cap(backend, loopback, servi
         assert list(response.body_chunks()) == []
 
 
+def test_a_client_freed_mid_pull_cuts_its_awaited_body(backend, loopback, serving):
+    """A client freed while `async for` awaits more of its streamed body cuts that body, which the await raises."""
+    server = ucall.Server(loopback(), backend=backend)
+    ended = threading.Event()
+
+    def stream(request: ucall.Request):
+        sent = server.reply_begin(request)
+        server.reply_append(request, [b"first"])
+        ended.wait(10)
+        server.reply_end(request)
+        del sent
+
+    @server.get("/held")
+    def held(server: ucall.Server, request: ucall.Request):
+        workers.submit(stream, request)
+
+    with concurrent.futures.ThreadPoolExecutor(1) as workers, serving(server) as base:
+        owner = [ucall.Client(max_concurrent_connections=1, backend=backend)]
+        chunks = owner[0].get(f"{base}/held", body_delivery=ucall.BodyDelivery.STREAMED).body_chunks()
+        assert bytes(next(chunks)) == b"first"
+
+        async def await_freed():
+            awaiting = chunks.__anext__()
+            owner.clear()
+            return await awaiting
+
+        try:
+            with pytest.raises(ucall.ConnectionClosedError):
+                asyncio.run(await_freed())
+        finally:
+            ended.set()
+
+
 def test_request_options_timeout_overrides_client(backend, loopback, serving):
     """A timeout passed with one call ends that call, whatever the client's own default."""
     server = ucall.Server(loopback(), backend=backend)
     held = []
 
     @server.get("/slow")
-    def slow(request: ucall.Request):
-        held.append(request.detach())
+    def slow(server: ucall.Server, request: ucall.Request):
+        held.append(request)
 
     with serving(server) as base:
         client = ucall.Client(max_concurrent_connections=1, backend=backend)
@@ -180,7 +211,6 @@ def test_request_options_timeout_overrides_client(backend, loopback, serving):
         with pytest.raises(ucall.Error) as expired:
             client.get(f"{base}/slow", timeout_microseconds=200_000)
         elapsed = time.monotonic() - started
-        held.clear()
     assert expired.value.status == ucall.Status.TIMEOUT
     assert elapsed < 5
 
@@ -209,3 +239,36 @@ def test_clients_and_servers_log_lines_in_text_and_json(loopback, serving):
     with serving(server) as base:
         assert ucall.Client(max_concurrent_connections=1).get(f"{base}/missing").status_code == 404
     assert any(line.startswith('{"level":"info","event":"refused","status":"404"') for line in json_lines)
+    with pytest.raises(ucall.InvalidArgumentError):
+        ucall.Server(loopback(), log_level=99)
+    with pytest.raises(ucall.InvalidArgumentError):
+        ucall.Client(max_concurrent_connections=1, log_format=99)
+
+
+def test_close_settles_a_pending_call():
+    """Closing a client from another thread ends a call still awaiting its response with `CONNECTION_CLOSED`."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        _, port = listener.getsockname()
+        clients = []
+        submitted = threading.Event()
+        finished = []
+
+        def take():
+            # A client belongs to the thread that made it, so this one submits and takes.
+            client = ucall.Client(max_concurrent_connections=1)
+            client.submit(ucall.Verb.GET, f"http://127.0.0.1:{port}/", context="pending")
+            clients.append(client)
+            submitted.set()
+            while not finished:
+                finished.extend(client.take_completed(timeout_microseconds=10_000))
+
+        taker = threading.Thread(target=take)
+        taker.start()
+        assert submitted.wait(timeout=10)
+        time.sleep(0.05)
+        clients[0].close()
+        taker.join(timeout=10)
+        assert not taker.is_alive()
+        assert [(call.context, call.status) for call in finished] == [("pending", ucall.Status.CONNECTION_CLOSED)]

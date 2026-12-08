@@ -32,6 +32,8 @@ package main
 import (
 	"fmt"
 	"log"
+	"runtime"
+	"sync"
 
 	ucall "github.com/unum-cloud/ucall/golang"
 )
@@ -42,17 +44,24 @@ func main() {
 		log.Fatal(err)
 	}
 	defer server.Close()
-	err = server.Get("/hello/{name}", func(request *ucall.Request) {
-		name, _ := request.PathParameter("name")
+	err = server.Get("/hello/{name}", func(server *ucall.Server, request *ucall.Request) {
+		name, _ := server.RequestPathParameter(request, "name")
 		greeting := append([]byte("Hello, "), name...)
-		_ = request.Reply(ucall.HTTPStatusOK, []string{"content-type: text/plain"}, greeting)
+		_ = server.ReplyContent(request, ucall.HTTPStatusOK, []string{"content-type: text/plain"}, greeting)
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
 	address, _ := server.Address(0)
-	polled := make(chan error)
-	go func() { polled <- server.TakeCalls(0) }()
+	var polling sync.WaitGroup
+	for eventLoop := range server.EventLoops() {
+		polling.Add(1)
+		go func() {
+			defer polling.Done()
+			runtime.LockOSThread() // one OS thread per loop, as a ForkUnion worker owns one
+			_ = server.TakeCalls(eventLoop)
+		}()
+	}
 
 	client, err := ucall.NewClient(&ucall.ClientOptions{Connections: 1})
 	if err != nil {
@@ -61,9 +70,7 @@ func main() {
 	defer client.Close()
 	response, err := client.Get("http://" + address + "/hello/world")
 	server.Stop()
-	if err := <-polled; err != nil {
-		log.Fatal(err)
-	}
+	polling.Wait()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -76,12 +83,12 @@ func main() {
 }
 ```
 
-The polling goroutine runs the handler, the client blocks in `Get` until its response arrives, and `Stop` releases the polling goroutine.
+One goroutine locked to its thread polls each event loop and runs its handlers, the client blocks in `Get` until its response arrives, and `Stop` releases the polling goroutines, which the `WaitGroup` joins.
 `golang/example_test.go` compiles and runs this Quickstart.
 
 ## Serving
 
-`NewServer` takes the interfaces to answer on and optional `ServerOptions`: the `Backend`, a `CPUClass` ceiling that caps the picked class rather than demanding one the machine lacks, a `Log` sink and a StatsD endpoint in `Metrics`.
+`NewServer` takes the interfaces to answer on and optional `ServerOptions`: the `Backend`, a `CPUClass` ceiling that caps the picked class rather than demanding one the machine lacks, a `Log` sink, a StatsD endpoint in `Metrics`, and the `ReplyTimeout` past which a loop answers an unreplied request 504 itself, 30 seconds by default.
 It fails rather than substituting when the backend is unavailable or the CPU does not run the class.
 An `Interface` is an address, optionally pinned to a Linux device, with its own security and admission limits, so one server answers plaintext on loopback and Noise on the wire at once.
 `Server.MemoryDomain` reports the NUMA node the kernel ties an interface's device to, or -1, so the application inits and polls from goroutines locked to threads there; UCall places nothing by it.
@@ -114,17 +121,18 @@ if err != nil {
 }
 fmt.Println(server.EventLoops(), "event loops on", server.Backend(), "with", server.CPUClassCeiling(), "kernels")
 
-err = server.Get("/users/{user}/files/{*path}", func(request *ucall.Request) {
-	user, _ := request.PathParameter("user")
-	path, _ := request.PathParameter("path")
-	_ = request.Reply(ucall.HTTPStatusOK, nil, append(append(user, ':'), path...))
+err = server.Get("/users/{user}/files/{*path}", func(server *ucall.Server, request *ucall.Request) {
+	user, _ := server.RequestPathParameter(request, "user")
+	path, _ := server.RequestPathParameter(request, "path")
+	_ = server.ReplyContent(request, ucall.HTTPStatusOK, nil, append(append(user, ':'), path...))
 })
-err = server.Route("/anything", ucall.VerbAny, func(request *ucall.Request) {
-	_ = request.ReplyError(ucall.HTTPStatusNotImplemented, "This method is not served")
+err = server.AddHTTPEndpoint("/anything", ucall.VerbAny, ucall.BodyBuffered, func(server *ucall.Server, request *ucall.Request) {
+	_ = server.ReplyError(request, ucall.HTTPStatusNotImplemented, "This method is not served")
 })
 ```
 
-Routes register before any loop is polled, with `Route` taking any `Verb` and `Get`, `Post`, `Put`, `Delete` and `Patch` naming one, while `RouteWith` also names the `BodyDelivery`.
+Endpoints register before the first loop opens, with `AddHTTPEndpoint` taking any `Verb` and its `BodyDelivery`, and `Get`, `Post`, `Put`, `Delete` and `Patch` naming one verb with a buffered body.
+Each handler receives the server and the request, as the C callback does, and answers through the server's verbs.
 Templates capture `{name}` segments and a greedy `{*name}` tail, literal segments match before captures, and registering one template and verb twice fails with `StatusAlreadyExists`.
 Routing is exact: an empty segment is a segment, so `/users` and `/users/` are different paths.
 A path no route matches answers 404, one whose routes take other verbs answers 405 with an `allow` header, a GET route also serves HEAD, and `OPTIONS` answers 204 with the same `allow` list.
@@ -134,68 +142,76 @@ Log lines reach the callback on whichever goroutine produced them, and StatsD da
 
 ## Requests
 
-A handler receives each `*Request`.
-Its reads view the received bytes until the reply: `Verb`, `Path`, `QueryString`, `PathParameter`, `Query`, `Header` and `Body`, with `Peer` naming the interface it arrived on, the client's authenticated Noise key and its `PeerAddress`.
-Every read that can fail answers its value beside an error, so a missing header or parameter reports `StatusNotFound` and a body read on a streamed route `StatusInvalidArgument`.
+A handler receives its `*Server` and each `*Request`, a handle holding the C request and the identity of the server that received it.
+Every read and reply is a `Server` verb named after its C verb, taking the request first, and each refuses a request another server received with `StatusInvalidArgument` before touching its handle.
+The reads view the received bytes until the reply: `RequestVerb`, `RequestPath`, `RequestQuery`, `RequestPathParameter`, `RequestQueryParameter`, `RequestHeader` and `RequestBody`, with `RequestPeer` naming the interface it arrived on, the client's authenticated Noise key and its `PeerAddress`.
+Every read that can fail answers its value beside an error, so a missing header or parameter reports `StatusNotFound` and a body read on a streamed endpoint `StatusInvalidArgument`.
 The path and query values stay percent-encoded as sent, which `ucall.DecodePercent` decodes, header names match case-insensitively, and the body arrives whole, decoded from chunked framing if it was sent that way.
-`Fields` yields every header field in arrival order as a name and a value, names lowercased and values trimmed, as a proxy forwards a head.
-`PathSegmentsCount` and `PathSegment` read the path component by component, and `PartsCount` and `Part` read a `multipart/form-data` body as `RequestPart`s.
+`RequestFields` yields every header field in arrival order as a name and a value, names lowercased and values trimmed, as a proxy forwards a head.
+`RequestPathSegmentsCount` and `RequestPathSegment` read the path component by component, and `RequestPartsCount` and `RequestPart` read a `multipart/form-data` body as `RequestPart`s.
 
 ```go
-err = server.Post("/orders/{order}", func(request *ucall.Request) {
-	token, err := request.Header("authorization")
+err = server.Post("/orders/{order}", func(server *ucall.Server, request *ucall.Request) {
+	token, err := server.RequestHeader(request, "authorization")
 	if err != nil {
-		_ = request.ReplyError(ucall.HTTPStatusUnauthorized, "sign in first")
+		_ = server.ReplyError(request, ucall.HTTPStatusUnauthorized, "sign in first")
 		return
 	}
-	order, _ := request.PathParameter("order")
+	order, _ := server.RequestPathParameter(request, "order")
 	receipt := append(append(append([]byte{}, order...), " by "...), token...)
 	headers := []string{"content-type: text/plain", "cache-control: no-store"}
-	_ = request.Reply(ucall.HTTPStatusCreated, headers, receipt)
+	_ = server.ReplyContent(request, ucall.HTTPStatusCreated, headers, receipt)
 })
 ```
 
-`Reply` and `ReplyError` take the request, so a request is answered at most once, and Content-Length, Date and Server are generated.
+`ReplyContent` and `ReplyError` take the request, so a request is answered at most once, and Content-Length, Date and Server are generated.
 A reply copies what it sends before it returns, so a body may view the request's bytes.
-A handler that neither replies nor detaches its request answers 500 once it returns, and a handler that panics crashes the process, as a panic cannot unwind through the library.
-The library clears the request's handle once a reply took it, a closed connection included, which reports `StatusConnectionClosed`; a reply it refused keeps the handle, and the handler's return then answers 500.
+A request may be kept past its handler and answered later from any goroutine; dropping one does nothing, as its loop answers it 504 once `ReplyTimeout` passed, a later reply then failing with `StatusAlreadyExists`, and the stop answers every request still held.
+`Release` answers 500 sooner, and a handler that panics crashes the process, as a panic cannot unwind through the library.
+`Release` on a begun stream fails with `StatusAlreadyExists` and keeps the handle for `ReplyEnd`, and once `Server.Close` returned, every verb on a request it handed out fails with `StatusUninitialized`.
+The library clears the request's handle once a reply took it, a closed connection included, which reports `StatusConnectionClosed`; a reply it refused keeps the handle, so the request still takes a reply.
 
 ## Files & Streams
 
-Handlers run on the polling goroutine, so a reply or a pull that finishes later runs on a worker: `Request.Detach` hands the request over as a `*DetachedRequest`, which reads and replies like a `Request` and alone has the verbs below.
+Handlers run on the polling goroutine, so a reply or a pull that finishes later runs on a worker goroutine: the handler hands its `*Request` over a channel the application owns, and the worker answers through the server's verbs below.
 
-| Verb                                  | Returns                               | Final when                         |
-| :------------------------------------ | :------------------------------------ | :--------------------------------- |
-| `ReplyParts(status, headers, parts)`  | `*Deferred[struct{}]`                 | every part is sent                 |
-| `ReplyStream(status, headers)`        | `*ReplyStream` with `Append` and `End` | `End` answers a `*Deferred`        |
-| `BodyChunk()`                         | `*Deferred[BodyChunk]`                | the next bytes arrived             |
+| Verb                                              | Returns                  | Final when             |
+| :------------------------------------------------ | :----------------------- | :--------------------- |
+| `ReplyVectored(request, status, headers, parts)`  | `*Deferred[struct{}]`    | every part is sent     |
+| `ReplyBegin`, `ReplyAppend`, then `ReplyEnd`      | `*Deferred[struct{}]`¹   | every part is sent     |
+| `RequestBodyChunk(request)`                       | `*Deferred[BodyChunk]`   | the next bytes arrived |
+
+> ¹ From `ReplyBegin`, the other two answering an `error`.
 
 ### Serving a File
 
 Reply with a file beneath a served directory from a worker goroutine, while the event loop opens and sends it:
 
 ```go
-handed := make(chan *ucall.DetachedRequest, 16)
+handed := make(chan *ucall.Request, 16)
 videos := ucall.NewInterface("0.0.0.0:8080")
 videos.ReplyDirectories = []string{"/srv/videos"}
 server, err := ucall.NewServer([]ucall.Interface{videos}, nil)
 if err != nil {
 	return err
 }
-err = server.Get("/videos/{name}", func(request *ucall.Request) { handed <- request.Detach() })
-go server.TakeCalls(0)
-for detached := range handed {
-	name, _ := detached.PathParameter("name")
+err = server.Get("/videos/{name}", func(_ *ucall.Server, request *ucall.Request) { handed <- request })
+go func() {
+	runtime.LockOSThread()
+	_ = server.TakeCalls(0)
+}()
+for request := range handed {
+	name, _ := server.RequestPathParameter(request, "name")
 	parts := []ucall.ReplyPart{ucall.PathPart(ucall.PathRange{Directory: 0, Path: string(name)})}
-	if sent, err := detached.ReplyParts(ucall.HTTPStatusOK, nil, parts); err == nil {
+	if sent, err := server.ReplyVectored(request, ucall.HTTPStatusOK, nil, parts); err == nil {
 		_, _ = sent.Wait()
 	}
 }
 ```
 
-`ReplyParts` concatenates `BytesPart`, `MemoryPart`, `PathPart` and `FilePart` parts into one body whose Content-Length is measured from the files.
+`ReplyVectored` concatenates `BytesPart`, `MemoryPart`, `PathPart` and `FilePart` parts into one body whose Content-Length is measured from the files.
 A path part resolves beneath the interface's `ReplyDirectories`, refusing absolute paths, `..` and links leading out, and a file part names the caller's unbuffered descriptor until the reply is final, while bytes and paths are copied before the call returns.
-A memory part is sent in place, so its bytes stay pinned and unchanged until the reply is final, and a stream holding one must reach `End` or `Close`.
+A memory part is sent in place, so its bytes stay pinned and unchanged until the reply is final, by the `Deferred` of `ReplyVectored` or of `ReplyBegin` for an appended one.
 A missing, unreadable or too short file replaces the reply with 404, 416 or 500 before its head leaves, and the `Deferred` reports the cause.
 `Deferred.Status` polls, `Deferred.Wait` parks the goroutine in the library until the call is final, `Deferred.Close` waits and drops it, and a `Deferred` dropped without either is released by the collector once final.
 A refusal comes back as the error beside a nil `Deferred`, before anything is submitted.
@@ -205,36 +221,36 @@ A refusal comes back as the error beside a nil `Deferred`, before anything is su
 Send a reply of unknown length row by row, as a chunked stream:
 
 ```go
-func sendRows(detached *ucall.DetachedRequest, rows []string) error {
-	stream, err := detached.ReplyStream(ucall.HTTPStatusOK, []string{"content-type: text/csv"})
+func sendRows(server *ucall.Server, request *ucall.Request, rows []string) error {
+	sent, err := server.ReplyBegin(request, ucall.HTTPStatusOK, []string{"content-type: text/csv"})
 	if err != nil {
 		return err
 	}
 	for _, row := range rows {
-		if err := stream.Append([]ucall.ReplyPart{ucall.BytesPart([]byte(row))}); err != nil {
+		if err := server.ReplyAppend(request, []ucall.ReplyPart{ucall.BytesPart([]byte(row))}); err != nil {
 			return err
 		}
 	}
-	ended, err := stream.End()
-	if err != nil {
+	if err := server.ReplyEnd(request); err != nil {
 		return err
 	}
-	_, err = ended.Wait()
+	_, err = sent.Wait()
 	return err
 }
 ```
 
-The stream is chunked unless a Content-Length header declares the length, `Append` refuses with `StatusWouldBlock`, queueing nothing, while the peer lags behind, and `ReplyStream.Close` ends a stream not yet ended.
+The stream is chunked unless a Content-Length header declares the length, and `ReplyAppend` refuses with `StatusWouldBlock`, queueing nothing, while the peer lags behind.
+The `Deferred` of `ReplyBegin` turns final once the last part is sent, or once a cut, the reply deadline or a stop ended the reply.
 
 ### Streaming an Upload
 
 Take a large upload chunk by chunk as it arrives, rather than buffered whole, here only counting its bytes:
 
 ```go
-func store(detached *ucall.DetachedRequest) error {
+func store(server *ucall.Server, upload *ucall.Request) error {
 	receivedBytes := 0
 	for {
-		pulled, err := detached.BodyChunk()
+		pulled, err := server.RequestBodyChunk(upload)
 		if err != nil {
 			return err
 		}
@@ -247,11 +263,11 @@ func store(detached *ucall.DetachedRequest) error {
 		}
 		receivedBytes += len(chunk.Bytes())
 	}
-	return detached.Reply(ucall.HTTPStatusOK, nil, []byte(strconv.Itoa(receivedBytes)))
+	return server.ReplyContent(upload, ucall.HTTPStatusOK, nil, []byte(strconv.Itoa(receivedBytes)))
 }
 ```
 
-A route registered through `Server.RouteWith` with `BodyStreamed` runs its handler once the headers arrive and hands `request.Detach()` to a worker, whose pulls wait for the next bytes, each valid until the next pull.
+An endpoint registered through `Server.AddHTTPEndpoint` with `BodyStreamed` runs its handler once the headers arrive, and the handler hands the request to a worker, whose pulls wait for the next bytes, each valid until the next pull.
 On the polling goroutine a pull with nothing decoded fails with `StatusWouldBlock` instead, as nothing arrives while it runs.
 
 ## Batches
@@ -266,30 +282,37 @@ if err != nil {
 	return err
 }
 batching := ucall.Batching{MinSize: 16, MaxSize: 64, MaxLatency: 2 * time.Millisecond}
-infer, err := server.PooledBatch("/infer", ucall.VerbPost, batching, func(batch ucall.Batch) {
+infer, err := server.AddHTTPPooledBatchEndpoint("/infer", ucall.VerbPost, batching, func(server *ucall.Server, batch ucall.Batch) {
 	for index := range batch.Len() {
 		request := batch.Take(index)
-		body, err := request.Body()
+		body, err := server.RequestBody(request)
 		if err != nil {
-			_ = request.ReplyError(ucall.HTTPStatusBadRequest, err.Error())
+			_ = server.ReplyError(request, ucall.HTTPStatusBadRequest, err.Error())
 			continue
 		}
-		_ = request.Reply(ucall.HTTPStatusOK, nil, []byte(strconv.Itoa(len(body))))
+		_ = server.ReplyContent(request, ucall.HTTPStatusOK, nil, []byte(strconv.Itoa(len(body))))
 	}
 })
 if err != nil {
 	return err
 }
-go server.TakeCalls(0)
-go infer.TakeBatches()
+var polling sync.WaitGroup
+for _, poll := range []func() error{func() error { return server.TakeCalls(0) }, func() error { return server.TakePooledBatches(infer) }} {
+	polling.Add(1)
+	go func() {
+		defer polling.Done()
+		runtime.LockOSThread()
+		_ = poll()
+	}()
+}
 ```
 
 `Batching` dispatches as soon as `MinSize` requests wait, never more than `MaxSize` at once, and a smaller batch once its oldest request waited `MaxLatency`; zero fields mean 1, 32 and 10 milliseconds.
-The handler runs on the goroutine polling the endpoint through `TakeBatch` or `TakeBatches`, never on an event loop, so a slow batch never stalls the network.
-A `Batch` holds its requests in arrival order, and `Take` hands one over, to be replied to then or later from any goroutine; a request never taken stays unanswered until the server closes.
+The handler runs on the goroutine draining the endpoint through `Server.TakePooledBatch` or `Server.TakePooledBatches`, one more locked goroutine beside the loops', never on an event loop, so a slow batch never stalls the network.
+A `Batch` holds its requests in arrival order, and `Take` hands one over, to be replied to then or later from any goroutine; a request never taken is answered 504 at the reply deadline.
 The queue holds as many requests as the interfaces admit at once, connections times pipelined requests, and refuses more with 503.
-`PooledBatchEndpoint.Statistics` counts batches and requests, and whether each was dispatched on reaching `MaxSize`, on reaching `MinSize`, or once `MaxLatency` passed.
-`Server.LocalBatch` takes the same handler and `Batching`, but each event loop fires its own batches inside `TakeCall` or `TakeCalls`, so no goroutine drains them and the handler may reply there; its `LocalBatchEndpoint` offers only `Statistics`.
+`Server.BatchEndpointStatistics` counts an endpoint's batches and requests, and whether each was dispatched on reaching `MaxSize`, on reaching `MinSize`, or once `MaxLatency` passed.
+`Server.AddHTTPLocalBatchEndpoint` takes the same handler and `Batching`, but each event loop fires its own batches inside `TakeCall` or `TakeCalls`, so no goroutine drains them and the handler may reply there; its `BatchEndpoint` handle only counts.
 
 ## Calling
 
@@ -414,7 +437,7 @@ client, err := ucall.NewClient(&ucall.ClientOptions{
 Under Noise XX both sides learn each other's key during the handshake, so both need an authorizer; Noise IK has the client name the server's key in advance through `ClientCallOptions.NoisePeerKey`.
 Noise KK has both sides know each other in advance: the interface admits the one key `Interface.NoisePeerKey` names, and the call presents `ClientCallOptions.NoisePrivateKey` or the client's own key.
 Both sides may also hold a 32-byte `NoisePreSharedKey`, and must match their `KeyExchange`, whose zero value is the post-quantum `KeyExchangeX25519MLKEM768`.
-An `http+noise://` URL implies Noise XX, and a handler reads the client's authenticated key through `Request.Peer`.
+An `http+noise://` URL implies Noise XX, and a handler reads the client's authenticated key through `Server.RequestPeer`.
 
 ## Errors
 
@@ -450,11 +473,11 @@ A request or response lookup that finds nothing fails with `StatusNotFound` besi
 The package starts no goroutines: every callback runs on a goroutine the application gave to a polling call, which stays on one thread for that call.
 
 - A route handler runs on the goroutine inside `TakeCall` or `TakeCalls` for the event loop that received the request.
-- A `PooledBatch` handler runs on the goroutine inside `TakeBatch` or `TakeBatches` for its endpoint, never on an event loop, while a `LocalBatch` handler runs inside `TakeCall` or `TakeCalls` for the loop whose requests it holds.
+- A pooled batch handler runs on the goroutine inside `TakePooledBatch` or `TakePooledBatches` for its endpoint, never on an event loop, while a local batch handler runs inside `TakeCall` or `TakeCalls` for the loop whose requests it holds.
 - A server's peer authorizer runs on the polling goroutine completing the handshake, and a client's on the goroutine inside `TakeCompleted` or a blocking call.
 
-Each event loop and each batch endpoint has one polling owner at a time.
-`TakeCalls` and `TakeBatches` run until `Server.Stop`, while `TakeCall` and `TakeBatch` return after one round, waiting up to their timeout, so a loop of them interleaves polling with other work; `TakeCall` answers `PollingRetired` once the loop drained after a stop.
+Each event loop and each pooled batch endpoint has one polling owner at a time: one goroutine each, locked to its thread with `runtime.LockOSThread` as a ForkUnion worker owns one, joined by a `sync.WaitGroup`.
+`TakeCalls` and `TakePooledBatches` run until `Server.Stop`, while `TakeCall` and `TakePooledBatch` return after one round, waiting up to their timeout, so a loop of them interleaves polling with other work; `TakeCall` answers `PollingRetired` once the loop drained after a stop.
 `Server.Stop` works from any goroutine, handlers included, and wakes every polling goroutine; `Server.Close` frees the server once they returned.
 The first stop drains, answering every request already held before its connection closes, and a second one cuts the replies still in flight.
 A `Request` and a `Response` move between goroutines, while a `Client` is used by one goroutine at a time.
@@ -465,11 +488,11 @@ Every thread that polls, replies or reads must run on a CPU supporting the CPU c
 The package is a thin layer over UCall's native library, and every rule below follows from that.
 
 - __Verbs share one name across languages.__
-  `TakeCall`, `TakeCalls`, `TakeBatch`, `TakeBatches`, `Submit` and `TakeCompleted` name the same calls as `take_call` and its siblings in C++, Python and Rust.
+  Reads, replies and polls are `Server` verbs named after their C verbs, like `TakeCall`, `TakePooledBatches`, `RequestPathParameter` and `ReplyContent`, as `take_call` and its siblings are in C++, Python and Rust.
 - __Blocking stays simple, deferring stays symmetric.__
   A reply that is final on return answers an `error`, and one that may finish later answers `(*Deferred[T], error)`, as Rust's `Deferring::answer` hands back its refusal before submitting anything.
-- __Ownership is a type, not a flag.__
-  A reply takes its `Request`, which the library clears once taken, only a `DetachedRequest` hands back a `Deferred`, and a `Response` is freed by `Close` or the collector.
+- __Requests are handles.__
+  A `Request` carries its C handle, its server's identity and a reference keeping that server unfreed, and no release logic: a reply takes it, which the library clears once taken, its loop answers a forgotten one 504 at the deadline, and a `Response` is freed by `Close` or the collector.
 - __Callbacks cross as handles.__
   Routes, batch endpoints, log sinks and authorizers reach C as `cgo.Handle`s the server or client deletes when closed, never as Go pointers; a route's handle holds its handler alone, as each callback receives its server from the library.
 - __One pinned frame per call.__

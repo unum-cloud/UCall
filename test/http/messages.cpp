@@ -64,10 +64,40 @@ static void test_url_and_redirect(split_mix_generator_t& generator) {
 }
 #endif // UCALL_OS_POSIX_
 
+static void test_content_length_overflow() {
+    using message_t = property_http_t::http_message_t;
+    auto parse_copy = [](std::string_view wire, http_role_t role, message_t& message) {
+        std::string scratch {wire};
+        return property_http_t::http_parse({reinterpret_cast<byte_t*>(scratch.data()), scratch.size()}, message, role);
+    };
+    message_t request {};
+    expect_true(parse_copy("POST /stream HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\n",
+                           http_role_t::request_k, request) == http_parse_t::overflow_k &&
+                    request.headers_length == 0,
+                "unrepresentable request length must refuse before recording headers_length");
+    message_t response {};
+    expect_true(parse_copy("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n", http_role_t::response_k,
+                           response) == http_parse_t::overflow_k &&
+                    response.headers_length == 0,
+                "unrepresentable response length must refuse before recording headers_length");
+    message_t head_response {};
+    expect_true(parse_copy("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n",
+                           http_role_t::head_response_k, head_response) == http_parse_t::complete_k &&
+                    head_response.content_length == 0,
+                "HEAD response with large content-length must still parse as bodiless");
+    message_t smuggled {};
+    expect_true(parse_copy("POST /stream HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n" //
+                           "Transfer-Encoding: chunked\r\n\r\n",
+                           http_role_t::request_k, smuggled) == http_parse_t::malformed_k &&
+                    smuggled.headers_length == 0,
+                "overflow length beside chunked must stay malformed");
+}
+
 void run_http_messages_cases() {
     run_test_case("run_http_messages_cases", [] {
         split_mix_generator_t generator {case_stream_key()};
         test_framing_fragmentation(generator);
+        test_content_length_overflow();
 #if UCALL_OS_POSIX_
         test_url_and_redirect(generator);
 #endif

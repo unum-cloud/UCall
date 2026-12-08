@@ -116,7 +116,7 @@ int main(void) {
 
 ## Serving
 
-Initialize the server and register routes before polling.
+Initialize the server, then register routes from any thread until the first loop opens or the first stop; later registrations answer `ucall_status_contended_k`.
 `ucall_server_take_call()` drives one loop with a bounded wait; zero timeout performs one nonblocking progress round.
 `ucall_server_take_calls()` drives it continuously until `ucall_server_stop()` or failure.
 An interface's `listen_descriptor` accepts on a listening socket the caller opened, such as one systemd passed in, instead of binding `address`; UCall accepts on duplicates and never closes it.
@@ -129,14 +129,26 @@ A server interface's `max_pipelined_requests` bounds the requests one connection
 Replies shorter than a page and ready together leave in one gathered send, up to what the socket's send buffer takes, on every POSIX backend; IOCP and Registered I/O send them one at a time.
 Servers support immutable routes, size and latency based application batching, retained request views, and content, error, vectored and streamed replies.
 The `metrics_*` configuration reports StatsD counters.
-The first `ucall_server_stop()` drains: listeners and idle connections close, and every held request gets its reply before its connection closes; a second stop cuts what is still in flight.
+The first `ucall_server_stop()` drains: listeners and idle connections close, and every held request gets its reply before its connection closes, its handler's own or the loop's 504 once the reply deadline passed; a second stop cuts what is still in flight.
+`ucall_server_close()` stops accepting requests and drains as that first stop does.
+Each loop retires on the thread that polled it, whose takes keep polling it until one answers `ucall_status_connection_closed_k`, or in the close when no thread did.
+Backends other than io_uring also let the close poll a loop once the take polling it on another thread returned, while an io_uring ring admits only the thread that first entered it, so there the close waits for that thread's next take, unless a second stop cut the server first, as every free does.
+The requests it already handed out stay answerable until the drain ends, while a later stop still cuts.
+Once every loop retired, the close releases their sockets and listeners, queues and buffers, then the routes, reply directories and batch buffers, at once, leaving a shell whose later takes answer `ucall_status_uninitialized_k`.
+A close never runs from a callback of a call it holds, such as an endpoint or batch callback of its server, as the drain waits for that call.
+Statistics reads, endpoint registrations and binds on a closed server, every verb on a request it handed out, and every call and take on its bound clients, answer `ucall_status_uninitialized_k`.
+`ucall_client_close()` cancels the client's calls in flight and releases its connections and buffers, and its later calls, takes and streamed body pulls answer the same way; a bound client's loop cancels its calls on its next round.
+The responses it already returned stay readable, as they live in a pool that outlives the client.
+Both closes return nothing, do nothing for `NULL` or a repeat, and leave the free to delete the handle.
+They exist for languages whose handles are shared references; C, C++ and Rust may call the free alone, which does the close's work first.
 Stop the server, join its polling threads, and finish application use of retained requests before freeing it.
 Native I/O retirement during teardown can block.
 
 ## Requests
 
-Request handles own immutable received bytes and can outlive their callback until a reply consumes them or the server is freed.
+Request handles own immutable received bytes and can outlive their callback until a reply or `ucall_server_release()` consumes them or the server is freed.
 Each request can be replied to independently, including after the callback returns.
+A request no reply claims within the server's `reply_timeout_microseconds`, 30 seconds unless set, is answered 504 by its loop, a drain included; the holder's later reply then answers `ucall_status_already_exists_k`, and a reply or a release gives the handle back, so a forgotten request costs its peer a timeout and never hangs a stop.
 `ucall_server_request_path()` answers the request target without its query, still percent-encoded, beside the segment and parameter accessors, and `ucall_server_request_query()` answers the raw query after the first `?`.
 `ucall_decode_percent()` decodes the `%XX` escapes of either, and `+` as a space in a query.
 `ucall_server_request_fields_count()` and `ucall_server_request_field()` walk the header fields in arrival order, names lowercased and values trimmed, beside the by-name `ucall_server_request_header()`; responses offer the same pair.
@@ -150,13 +162,16 @@ All byte views have an explicit length, including empty and binary values.
 A streamed reply opens with `ucall_server_reply_begin()`, takes any number of `ucall_server_reply_append()` calls, and closes with exactly one `ucall_server_reply_end()`:
 
 ```c
+/** The stream's outcome, which lives until the loop makes it final, as a request's context may. */
+static ucall_outcome_t streamed;
+
 static void rows(ucall_server_t server, ucall_received_http_request_t request, void* context) {
-    ucall_outcome_t outcome = {0};
     ucall_bytes_view_t headers[1] = {{(ucall_byte_t const*)"content-type: text/csv", 22}};
     ucall_server_reply_begin_t begin = {
-        .server = server, .outcome = &outcome, .request = &request, .headers = headers, .headers_count = 1};
+        .server = server, .outcome = &streamed, .request = &request, .headers = headers, .headers_count = 1};
     ucall_server_reply_begin(&begin);
-    if (outcome.status != ucall_status_success_k) return; // a closed connection already ended the reply
+    if (ucall_outcome_status(&streamed) != ucall_status_deferred_k) return; // refused, or the peer left
+    ucall_outcome_t outcome = {0};
     for (int row = 0; row != 3 && outcome.status == ucall_status_success_k; ++row) {
         char line[32];
         int length = snprintf(line, sizeof line, "%d,%d\n", row, row * row);
@@ -166,11 +181,13 @@ static void rows(ucall_server_t server, ucall_received_http_request_t request, v
             .server = server, .outcome = &outcome, .request = request, .parts = &part, .parts_count = 1};
         ucall_server_reply_append(&append);
     }
-    ucall_server_reply_end_t end = {.server = server, .outcome = &outcome, .request = &request};
-    ucall_server_reply_end(&end);
+    ucall_server_reply_end_t end = {.server = server, .request = &request};
+    ucall_status_t ended = ucall_server_reply_end(&end); // `streamed` turns final once every part is sent
 }
 ```
 
+The begin's outcome stays `ucall_status_deferred_k` for the stream's whole life, so the memory and files appended stay the caller's until it is final: success once the end and every part were sent, or the failure that cut the stream.
+A lost connection cuts a stream, and so does a reply deadline passing without a part, which closes its connection after what was sent, so a stream its holder abandons still becomes final.
 The stream is chunked for HTTP/1.1 peers, keeps identity framing when its headers declare `Content-Length`, and is delimited by the close for HTTP/1.0 peers.
 An append reports `ucall_status_would_block_k`, queueing nothing, while the socket lags too far behind; retry once the peer catches up.
 
@@ -190,7 +207,7 @@ if (ucall_outcome_wait(&sent) != ucall_status_success_k)
     fprintf(stderr, "%s: %s\n", ucall_status_name(sent.status), sent.message);
 ```
 
-The event loop opens files with `O_DIRECT`, refusing caller descriptors without it, and reads aligned extents itself before sending the requested slice.
+The event loop opens path parts unbuffered and switches a caller's descriptor to unbuffered, blocking reads when its part is queued, `O_DIRECT` on Linux and FreeBSD and `F_NOCACHE` on macOS, refusing one that cannot switch, while Windows reopens the file unbuffered; it reads aligned extents itself before sending the requested slice.
 Paths are copied before the call returns, and empty or absolute paths, `..` components and any resolution leaving the directory are refused.
 A reply with file or path parts publishes its outcome as `ucall_status_deferred_k`, then success once they are sent, or the cause; a refusal before the head becomes `404` or `416`, and a failure after it resets the connection.
 Windows and reply segments of a page or more leave through zero-copy sends where the backend has them, so a connection closes only once the kernel let go of what it sent, and resets a peer that stops acknowledging by the linger deadline.
@@ -214,7 +231,7 @@ read.completion = ustore_completion_deferred_k;     // every document of the bat
 ustore_docs_read(&read);
 while (usearch_outcome_status(search.outcome) == usearch_status_deferred_k ||
        ustore_outcome_status(read.outcome) == ustore_status_deferred_k)
-    ucall_server_take_calls(&calls);                // keep serving the plain endpoints meanwhile
+    ucall_server_take_call(&call);                  // a round of the plain endpoints, up to its timeout
 reply_to_each(requests, &search, &read);            // ucall_server_reply_content per request
 ```
 

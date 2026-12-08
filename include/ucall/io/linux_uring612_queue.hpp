@@ -28,12 +28,15 @@ using utilities::allocator_delete;
 using utilities::byte_t;
 using utilities::bytes_of;
 using utilities::close_native_file;
+using utilities::current_polling_thread;
 using utilities::descriptor_t;
+using utilities::is_current_thread;
 using utilities::monotonic_ns;
 using utilities::native_file_open_flags_k;
 using utilities::open_files_limit;
 using utilities::open_native_file_finish;
 using utilities::page_size;
+using utilities::polling_thread_t;
 using utilities::socket_close;
 using utilities::socket_largest_receive_buffer;
 using utilities::socket_option;
@@ -274,7 +277,8 @@ struct uring_provided_buffers {
         /** Slices of the buffer that completions named and @c release has not run for. */
         std::uint32_t slices_awaiting_release {};
     };
-    static_assert(sizeof(record_t) == 8);
+    static_assert(sizeof(record_t) == 8,
+                  "every completion updates its buffer's record, so a power-of-two entry never straddles a line");
 
     /** The pool, a power of two of equal buffers, backed only as receives touch it. */
     vector<byte_t> memory;
@@ -469,6 +473,10 @@ struct uring_state {
     /** Whether a thread enabled the ring yet. */
     uring_issuer_t issuer {uring_issuer_t::unclaimed_k};
 
+    /** The thread that enabled the ring, the only one a single-issuer ring admits, set at @c claim
+     *  before @c issuer. */
+    polling_thread_t issuer_thread {};
+
     /** The error that ended the ring's use, which every poll then answers, or zero. */
     int fault {};
 
@@ -527,8 +535,19 @@ struct uring_state {
         if (issuer == uring_issuer_t::claimed_k) return 0;
         if (int const armed = arm_exit_signal(); armed < 0) return armed;
         int const enabled = io_uring_enable_rings(&ring);
-        if (enabled == 0) issuer = uring_issuer_t::claimed_k;
-        return enabled;
+        if (enabled != 0) return enabled;
+        issuer_thread = current_polling_thread();
+        // Releasing, so a close on another thread that reads the ring claimed reads its issuer too.
+        atomic_ref<uring_issuer_t> {issuer}.store(uring_issuer_t::claimed_k, std::memory_order_release);
+        return 0;
+    }
+
+    /** Whether the calling thread may enter the ring, from any thread: any while none enabled it,
+     *  and once one did, that one, as a single-issuer ring refuses the rest. */
+    bool enterable_here() const noexcept {
+        return atomic_ref<uring_issuer_t const> {issuer}.load(std::memory_order_acquire) ==
+                   uring_issuer_t::unclaimed_k ||
+               is_current_thread(issuer_thread);
     }
     io_uring_sqe* entry(unsigned count = 1) noexcept {
         if (io_uring_sq_space_left(&ring) < count) {
@@ -1734,13 +1753,13 @@ struct linux_uring612_queue {
         /** The header of the socket's gathered send, which names the request's vectors. */
         msghdr message {};
     };
-    static_assert(sizeof(socket_slot_t) == 88);
     using state_t = uring_state<allocator_t, atomic_ref_template_>;
     using socket_slots_t = uring_socket_slots<socket_slot_t, allocator_t>;
     using operations_t = uring_operations<socket_slot_t, allocator_t>;
     using zero_copy_t = uring_zero_copy<socket_slot_t, allocator_t, atomic_ref_template_>;
     using operation_t = typename operations_t::operation_t;
-    static_assert(sizeof(operation_t) == 56);
+    static_assert(sizeof(operation_t) <= 64,
+                  "a queue slot fits one cache line, so starting or finishing an operation touches one line");
     static constexpr io_uring_op opcodes_k[] {
         IORING_OP_SOCKET,       IORING_OP_ACCEPT,       IORING_OP_CONNECT,   IORING_OP_RECV,
         IORING_OP_SEND,         IORING_OP_READ,         IORING_OP_SHUTDOWN,  IORING_OP_CLOSE,

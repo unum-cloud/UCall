@@ -19,7 +19,7 @@
 #include <stringzilla/hash.hpp>            // `sz::hash_t`
 #include <stringzilla/string.hpp>          // `sz::string_view_t`, `sz::equal_to_t`
 
-#include "ucall/ucall.hpp" // `uc::request_t`, `uc::batch_t`, `uc::status_t`, `uc::bytes_view`
+#include "ucall/ucall.hpp" // `uc::server_t`, `uc::request_t`, `uc::batch_t`, `uc::status_t`, `uc::bytes_view`
 #include "server.hpp"
 
 namespace st = ashvardanian::smashtable;
@@ -53,28 +53,31 @@ static bool parse_pair_key(std::string_view text, pair_key_t& key) noexcept {
 }
 
 /** Answers @p request with an error @p status and a plain-text @p message. */
-static void reply_error(uc::request_t request, ucall_http_status_t status, std::string_view message) noexcept {
-    [[maybe_unused]] uc::status_t const replied = std::move(request).reply_error(status, message);
+static void reply_error(uc::server_t const& server, uc::request_t request, ucall_http_status_t status,
+                        std::string_view message) noexcept {
+    [[maybe_unused]] uc::status_t const replied = server.reply_error(std::move(request), status, message);
 }
 
 struct service_t {
     std::mutex mutex;
     pair_table_t pending;
 
-    void echo(uc::request_t request) noexcept {
-        auto [body, body_status] = request.body();
+    void echo(uc::server_t const& server, uc::request_t request) noexcept {
+        auto [body, body_status] = server.request_body(request);
         if (body_status.failed())
-            return reply_error(std::move(request), ucall_http_status_bad_request_k, "Expected a buffered body\n");
-        [[maybe_unused]] uc::status_t const replied = std::move(request).reply(ucall_http_status_ok_k, {}, body);
+            return reply_error(server, std::move(request), ucall_http_status_bad_request_k,
+                               "Expected a buffered body\n");
+        [[maybe_unused]] uc::status_t const replied = server.reply_content(std::move(request), ucall_http_status_ok_k,
+                                                                           {}, body);
     }
 
-    void reordered(uc::request_t request) noexcept {
-        auto [key_text, key_status] = request.header("x-ucall-pair");
-        auto [member_text, member_status] = request.header("x-ucall-member");
+    void reordered(uc::server_t const& server, uc::request_t request) noexcept {
+        auto [key_text, key_status] = server.request_header(request, "x-ucall-pair");
+        auto [member_text, member_status] = server.request_header(request, "x-ucall-member");
         pair_key_t key {};
         if (key_status.failed() || !parse_pair_key(key_text, key) || member_status.failed() ||
             (member_text != "0" && member_text != "1"))
-            return reply_error(std::move(request), ucall_http_status_bad_request_k,
+            return reply_error(server, std::move(request), ucall_http_status_bad_request_k,
                                "Expected pair ID and member 0 or 1\n");
         std::size_t const member = static_cast<std::size_t>(member_text.front() - '0');
         std::array<uc::request_t, 2> pair {};
@@ -85,14 +88,14 @@ struct service_t {
                 pair_table_t::insert_result_t const inserted =
                     pending.emplace<pair_table_t::emplace_report_t::insert_result_k>(key, held_member_t {});
                 if (inserted.failed())
-                    return reply_error(std::move(request), ucall_http_status_service_unavailable_k,
+                    return reply_error(server, std::move(request), ucall_http_status_service_unavailable_k,
                                        "Allocation failed\n");
                 (*inserted.position).mapped = {std::move(request), member};
                 return;
             }
             held_member_t& held = (*found).mapped;
             if (held.member == member)
-                return reply_error(std::move(request), ucall_http_status_conflict_k, "Duplicate pair member\n");
+                return reply_error(server, std::move(request), ucall_http_status_conflict_k, "Duplicate pair member\n");
             pair[held.member] = std::move(held.request);
             pending.erase(found);
         }
@@ -103,33 +106,33 @@ struct service_t {
                                          static_cast<unsigned long long>(key.words[1]),
                                          static_cast<unsigned long long>(key.words[2]));
         for (std::size_t const replied_member : {std::size_t {1}, std::size_t {0}}) {
-            auto [body, body_status] = pair[replied_member].body();
+            auto [body, body_status] = server.request_body(pair[replied_member]);
             if (body_status.failed()) {
-                reply_error(std::move(pair[replied_member]), ucall_http_status_bad_request_k,
+                reply_error(server, std::move(pair[replied_member]), ucall_http_status_bad_request_k,
                             "Expected a buffered body\n");
                 continue;
             }
             ucall_bytes_view_t const headers[] {
                 uc::bytes_view({pair_header, static_cast<std::size_t>(length)}),
                 uc::bytes_view(replied_member ? "x-ucall-member: 1" : "x-ucall-member: 0")};
-            [[maybe_unused]] uc::status_t const replied =
-                std::move(pair[replied_member]).reply(ucall_http_status_ok_k, headers, body);
+            [[maybe_unused]] uc::status_t const replied = server.reply_content(std::move(pair[replied_member]),
+                                                                               ucall_http_status_ok_k, headers, body);
         }
     }
 
-    void echo_batch(uc::batch_t batch) noexcept {
-        for (uc::request_t request : batch) echo(std::move(request));
+    void echo_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
+        for (uc::request_t request : batch) echo(server, std::move(request));
     }
 };
 
 int main(int argc, char** argv) {
     uc::tools::server_t application {};
     if (int const result = application.init(argc, argv)) return result < 0 ? 1 : 0;
-    // Declared after the server, so the requests it still holds answer before the server is freed.
+    // A pair member whose partner never arrives is answered at the reply deadline, or at the stop.
     service_t service;
     uc::server_t& server = application.server;
-    auto [batch, batch_status] = server.pooled_batch<&service_t::echo_batch>("/echo/batch", ucall_verb_post_k,
-                                                                             application.batching, service);
+    auto [batch, batch_status] = server.add_http_pooled_batch_endpoint<&service_t::echo_batch>(
+        "/echo/batch", ucall_verb_post_k, application.batching, service);
     if (server.post<&service_t::echo>("/echo", service).failed() ||
         server.post<&service_t::reordered>("/echo/reordered", service).failed() || batch_status.failed())
         return 1;

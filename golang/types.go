@@ -150,11 +150,11 @@ func check(outcome C.ucall_outcome_t) error {
 
 // region: Calls
 
-// slots is what the library reads and writes for every verb: the outcome, and the handles its
-// callbacks reach Go through.
+// slots is what the library reads and writes for every verb: the outcome, and the request handle a
+// reply clears once it took the request.
 type slots struct {
 	outcome C.ucall_outcome_t
-	handles [2]cgo.Handle
+	request C.ucall_received_http_request_t
 }
 
 // frame is one call's slots, argument structure and result in a single pinned allocation, whose
@@ -172,9 +172,9 @@ type frame[Arguments, Result any] struct {
 type call struct {
 	pinner runtime.Pinner
 	slots  *slots
-	// arguments is the frame's argument structure, cleared once the call is final, so a settled
-	// frame holds no Go pointer and its outcome may still cross to C unpinned.
-	arguments []byte
+	// settled marks a call final and unpinned, whose outcome Go reads in place, as its frame keeps
+	// pointers to objects it does not pin and must not cross to C.
+	settled bool
 }
 
 // callWithResult is a call and the slot its result lands in, which the library writes in place.
@@ -190,7 +190,6 @@ func open[Arguments, Result any](opened *callWithResult[Result]) *Arguments {
 	frame := new(frame[Arguments, Result])
 	opened.pinner.Pin(frame)
 	opened.slots, opened.result = &frame.slots, &frame.result
-	opened.arguments = unsafe.Slice((*byte)(unsafe.Pointer(&frame.arguments)), unsafe.Sizeof(frame.arguments))
 	return &frame.arguments
 }
 
@@ -199,23 +198,22 @@ func (call *call) outcome() *C.ucall_outcome_t { return &call.slots.outcome }
 
 // status reads the outcome word without waiting.
 func (call *call) status() Status {
+	if call.settled {
+		return Status(call.slots.outcome.status)
+	}
 	return Status(C.ucall_outcome_status(call.outcome()))
 }
 
 // settle waits until the call is final, releases everything it pinned, and reports its failure, the
 // same every time it is asked.
 func (call *call) settle() error {
-	if call.status() == StatusDeferred {
-		C.ucall_outcome_wait(call.outcome())
-	}
-	for slot, handle := range call.slots.handles {
-		if handle != 0 {
-			handle.Delete()
-			call.slots.handles[slot] = 0
+	if !call.settled {
+		if call.status() == StatusDeferred {
+			C.ucall_outcome_wait(call.outcome())
 		}
+		call.pinner.Unpin()
+		call.settled = true
 	}
-	clear(call.arguments)
-	call.pinner.Unpin()
 	return check(call.slots.outcome)
 }
 
@@ -296,7 +294,11 @@ func release(call call) {
 }
 
 // Status reports StatusDeferred until the call is final, then its final status, without blocking.
-func (deferred *Deferred[Result]) Status() Status { return deferred.call.status() }
+func (deferred *Deferred[Result]) Status() Status {
+	status := deferred.call.status()
+	runtime.KeepAlive(deferred)
+	return status
+}
 
 // Wait blocks until the call is final, releases its pins, then hands back its result, the same
 // every time it is asked.
@@ -701,30 +703,38 @@ func ucallLogs(level C.ucall_log_level_t, line C.ucall_bytes_view_t, context uns
 	handled[func(LogLevel, []byte)](context)(LogLevel(level), viewed(line))
 }
 
-// lowered keeps a log's callback behind a handle its owner deletes, as the library calls it until
-// that owner is freed.
-func (log *Log) lowered(handles *[]cgo.Handle) C.ucall_log_t {
+// lowered keeps a log's callback behind the handle it answers, which its owner deletes, as the
+// library calls it until that owner is freed; zero for no callback.
+func (log *Log) lowered() (C.ucall_log_t, cgo.Handle) {
 	if log == nil || log.Callback == nil {
-		return C.ucall_log_t{}
+		return C.ucall_log_t{}, 0
 	}
 	handle := cgo.NewHandle(log.Callback)
-	*handles = append(*handles, handle)
 	return C.ucall_log_t{
 		callback: C.ucall_go_logs(),
 		context:  contextOf(handle),
 		format:   C.ucall_log_format_t(log.Format),
 		level:    C.ucall_log_level_t(log.Level),
-	}
+	}, handle
 }
 
-// authorizer keeps an optional authorizer behind a handle its owner deletes.
-func authorizer(authorize PeerAuthorizer, handles *[]cgo.Handle) (C.ucall_peer_authorizer_t, unsafe.Pointer) {
+// authorizer keeps an optional authorizer behind the handle it answers, which its owner deletes;
+// zero for none.
+func authorizer(authorize PeerAuthorizer) (C.ucall_peer_authorizer_t, unsafe.Pointer, cgo.Handle) {
 	if authorize == nil {
-		return nil, nil
+		return nil, nil, 0
 	}
 	handle := cgo.NewHandle(authorize)
-	*handles = append(*handles, handle)
-	return C.ucall_go_authorizes(), contextOf(handle)
+	return C.ucall_go_authorizes(), contextOf(handle), handle
+}
+
+// deleteHandles deletes every nonzero handle of handles.
+func deleteHandles(handles ...cgo.Handle) {
+	for _, handle := range handles {
+		if handle != 0 {
+			handle.Delete()
+		}
+	}
 }
 
 // endregion: Logs

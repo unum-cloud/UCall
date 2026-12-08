@@ -12,10 +12,10 @@ Date: November 8, 2026
 """
 
 from std.ffi import c_int, c_size_t
-from std.memory import ArcPointer, stack_allocation
+from std.memory import stack_allocation
 
 from ucall.library import Library
-from ucall.server import Server, _ServerCore, _array, _outcome_in, _pointer_in, _view_in
+from ucall.server import Server, _array, _outcome_in, _pointer_in, _view_in
 from ucall.types import (
     Address,
     Backend,
@@ -341,18 +341,22 @@ struct Completed(Movable):
 # region Client
 
 
-struct Client(Movable):
+struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
     """An HTTP client, created, submitted to, polled, and dropped on one thread.
 
-    Dropping it cancels the calls in flight, while retrieved responses stay readable.
+    Dropping it cancels the calls in flight, while retrieved responses stay readable. A bound client
+    carries its server's origin, which keeps the server alive until the client is gone.
+
+    Parameters:
+        origin: The origin of the server a bound client borrows.
     """
 
     var library: Library
     """The loaded library, held so the release can still reach `ucall_client_free`."""
     var handle: Address
     """The `ucall_client_t`."""
-    var server: Optional[ArcPointer[_ServerCore]]
-    """The server whose event loop drives a bound client, kept alive while the client is."""
+    var server: Optional[Pointer[Server, Self.origin]]
+    """The server whose event loop drives a bound client, borrowed while the client lives."""
     var slots: List[_CallSlot]
     """One per admitted call, sized once, so the inputs the library reads never move."""
     var free: List[Int]
@@ -378,24 +382,35 @@ struct Client(Movable):
         """
         self = Self(library, options, None, 0)
 
-    def __init__(out self, server: Server, options: ClientOptions, *, event_loop: Int = 0) raises Error:
+    def __init__(
+        out self: Client[ImmOrigin(origin_of(server))],
+        ref server: Server,
+        options: ClientOptions,
+        *,
+        event_loop: Int = 0,
+    ) raises Error:
         """Starts a client driven by one of `server`'s event loops, sharing its queue. Calls `ucall_client_init`.
 
         Bind it before the loop first polls, and use it only on that loop's polling thread, whose
         `take_call` advances it; its `take_completed` only hands out what the loop finished.
 
         Args:
-            server: The server whose loop drives it, kept alive while the client is.
+            server: The server whose loop drives it, borrowed while the client lives.
             options: The budgets, timeouts and identity.
             event_loop: Which of the server's loops.
 
         Raises:
             `Error` as the unbound constructor does.
         """
-        self = Self(server.shared[].library, options, server.shared, event_loop)
+        var driving = Pointer[Server, ImmOrigin(origin_of(server))](to=server)
+        self = Client[ImmOrigin(origin_of(server))](server.core.library, options, driving, event_loop)
 
     def __init__(
-        out self, library: Library, options: ClientOptions, server: Optional[ArcPointer[_ServerCore]], event_loop: Int
+        out self,
+        library: Library,
+        options: ClientOptions,
+        server: Optional[Pointer[Server, Self.origin]],
+        event_loop: Int,
     ) raises Error:
         var config = stack_allocation[2, ClientOptionsArguments]().unsafe_origin_cast[MutAnyOrigin]()
         config[unsafe_offset=0] = ClientOptionsArguments(
@@ -411,7 +426,7 @@ struct Client(Movable):
             options.backend,
             options.cpu_class_ceiling,
             c_size_t(options.max_response_bytes),
-            server.value()[].handle if server else NULL_ADDRESS,
+            server.value()[].core.handle if server else NULL_ADDRESS,
             c_size_t(event_loop),
         )
         config[unsafe_offset=1] = config[unsafe_offset=0]
@@ -571,8 +586,14 @@ struct Client(Movable):
             The response, whatever its HTTP status.
 
         Raises:
-            `Error` if the call is refused or its exchange fails.
+            `Error` if the call is refused or its exchange fails, or with `WOULD_BLOCK`, submitting
+            nothing, on a bound client, which only its server's loop advances.
         """
+        if self.server:
+            raise Error(
+                Status.WOULD_BLOCK,
+                "a client bound to a server advances only as its loop polls; use submit and take_completed",
+            )
         var index = self._admit(request^, 0)
         while True:
             var count = self._retrieve(len(self.retrieved), self.call_timeout_microseconds)

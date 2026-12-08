@@ -4,6 +4,7 @@
  *  @date January 30, 2023
  *  @brief The serving half of @c ucall.lib: interfaces, servers, requests and batch endpoints.
  */
+
 #include "lib.h"
 
 char const ucall_py_default_address_k[] = "127.0.0.1:8545";
@@ -100,8 +101,7 @@ static char const doc_Interface[] =                                             
     "\n"                                                                                            //
     "Raises:\n"                                                                                     //
     "  TypeError: An argument of the wrong type.\n"                                                 //
-    "  ValueError: A key other than 32 bytes long, or an unknown `security`, `key_exchange` or\n"   //
-    "    `send_policy`.\n"                                                                          //
+    "  ValueError: A key other than 32 bytes long.\n"                                               //
     "\n"                                                                                            //
     "Example:\n"                                                                                    //
     "  >>> interface = ucall.Interface(\"127.0.0.1:0\", max_concurrent_connections=64,\n"           //
@@ -112,16 +112,20 @@ static char const doc_Interface[] =                                             
 /** The reply directories as a tuple of @c os.fspath results, each a @c str or a @c bytes. */
 static PyObject* interface_directories(PyObject* object) {
     if (!object || object == Py_None) return PyTuple_New(0);
-    if (PyUnicode_Check(object) || PyBytes_Check(object))
-        return PyErr_Format(PyExc_TypeError, "'reply_directories' takes a sequence of paths, got one %s",
-                            Py_TYPE(object)->tp_name);
+    if (PyUnicode_Check(object) || PyBytes_Check(object)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(object));
+        if (type_name)
+            PyErr_Format(PyExc_TypeError, "'reply_directories' takes a sequence of paths, got one %U", type_name);
+        Py_XDECREF(type_name);
+        return NULL;
+    }
     PyObject* const listed = PySequence_Tuple(object);
     if (!listed) return NULL;
-    Py_ssize_t const count = PyTuple_GET_SIZE(listed);
+    Py_ssize_t const count = PyTuple_Size(listed);
     PyObject* paths = PyTuple_New(count);
     for (Py_ssize_t index = 0; paths && index != count; ++index) {
-        PyObject* const path = PyOS_FSPath(PyTuple_GET_ITEM(listed, index));
-        if (path) PyTuple_SET_ITEM(paths, index, path);
+        PyObject* const path = PyOS_FSPath(PyTuple_GetItem(listed, index));
+        if (path) PyTuple_SetItem(paths, index, path);
         else Py_CLEAR(paths);
     }
     Py_DECREF(listed);
@@ -153,12 +157,11 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
     if (ucall_py_parse_tuple("Interface", positional, keywords, 0, 1, arguments,
                              sizeof(arguments) / sizeof(arguments[0])) != 0)
         return NULL;
-    PyObject* const empty = PyUnicode_FromString("");
-    if (!empty) return NULL;
-    if (!address) address = empty;
-    if (!PyUnicode_Check(address)) {
-        Py_DECREF(empty);
-        return PyErr_Format(PyExc_TypeError, "'address' must be str, got %s", Py_TYPE(address)->tp_name);
+    if (address && !PyUnicode_Check(address)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(address));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'address' must be str, got %U", type_name);
+        Py_XDECREF(type_name);
+        return NULL;
     }
     long long listening = -1;
     if (descriptor && descriptor != Py_None) {
@@ -168,19 +171,19 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
         listening = number ? PyLong_AsLongLong(number) : -1;
         Py_XDECREF(number);
         if (PyErr_Occurred() || listening < 0) {
-            Py_DECREF(empty);
             if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "'descriptor' must name an open socket");
             return NULL;
         }
     }
-    else if (PyUnicode_GetLength(address) == 0) {
-        Py_DECREF(empty);
+    else if (!address || PyUnicode_GetLength(address) == 0)
         return PyErr_Format(PyExc_TypeError, "Interface() needs an 'address' or a 'descriptor'");
-    }
     if (device_name == Py_None) device_name = NULL;
-    if (device_name && !PyUnicode_Check(device_name))
-        return PyErr_Format(PyExc_TypeError, "'device_name' must be str or None, got %s",
-                            Py_TYPE(device_name)->tp_name);
+    if (device_name && !PyUnicode_Check(device_name)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(device_name));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'device_name' must be str or None, got %U", type_name);
+        Py_XDECREF(type_name);
+        return NULL;
+    }
     if (noise_private_key == Py_None) noise_private_key = NULL;
     ucall_noise_key_t key_check;
     if (noise_private_key && ucall_py_key_from_object(noise_private_key, "noise_private_key", key_check) != 0)
@@ -191,9 +194,12 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
     if (noise_pre_shared_key && ucall_py_key_from_object(noise_pre_shared_key, "noise_pre_shared_key", key_check) != 0)
         return NULL;
     if (peer_authorizer == Py_None) peer_authorizer = NULL;
-    if (peer_authorizer && !PyCallable_Check(peer_authorizer))
-        return PyErr_Format(PyExc_TypeError, "'peer_authorizer' must be callable, got %s",
-                            Py_TYPE(peer_authorizer)->tp_name);
+    if (peer_authorizer && !PyCallable_Check(peer_authorizer)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(peer_authorizer));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'peer_authorizer' must be callable, got %U", type_name);
+        Py_XDECREF(type_name);
+        return NULL;
+    }
     int security_value = ucall_security_none_k, key_exchange_value = ucall_key_exchange_x25519_mlkem768_k,
         send_policy_value = ucall_send_policy_automatic_k;
     size_t loops = 0, budget = 1024, pipelined = 0, request_bytes = 0;
@@ -207,19 +213,16 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
         ucall_py_size_from_object(max_request_bytes, "max_request_bytes", &request_bytes) != 0)
         return NULL;
     PyObject* const directories = interface_directories(reply_directories);
-    if (!directories) {
-        Py_DECREF(empty);
-        return NULL;
-    }
+    if (!directories) return NULL;
 
-    Interface* const self = (Interface*)type->tp_alloc(type, 0);
+    PyObject* const named = address ? Py_NewRef(address) : PyUnicode_FromString("");
+    Interface* const self = named ? (Interface*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0) : NULL;
     if (!self) {
         Py_DECREF(directories);
-        Py_DECREF(empty);
+        Py_XDECREF(named);
         return NULL;
     }
-    self->address = Py_NewRef(address);
-    Py_DECREF(empty);
+    self->address = named;
     self->descriptor = (intptr_t)listening;
     self->device_name = Py_XNewRef(device_name);
     self->noise_private_key = Py_XNewRef(noise_private_key);
@@ -238,6 +241,7 @@ static PyObject* Interface_new(PyTypeObject* type, PyObject* positional, PyObjec
 }
 
 static int Interface_traverse(Interface* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE((PyObject*)self));
     Py_VISIT(self->peer_authorizer);
     return 0;
 }
@@ -248,6 +252,7 @@ static int Interface_clear(Interface* self) {
 }
 
 static void Interface_dealloc(Interface* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     PyObject_GC_UnTrack(self);
     Interface_clear(self);
     Py_CLEAR(self->address);
@@ -256,7 +261,8 @@ static void Interface_dealloc(Interface* self) {
     Py_CLEAR(self->noise_peer_key);
     Py_CLEAR(self->noise_pre_shared_key);
     Py_CLEAR(self->reply_directories);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static PyObject* Interface_get_security(Interface* self, [[maybe_unused]] void* closure) {
@@ -300,18 +306,25 @@ static PyGetSetDef Interface_getset[] = {
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-PyTypeObject InterfaceType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Interface",
-    .tp_basicsize = sizeof(Interface),
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_doc = doc_Interface,
-    .tp_new = Interface_new,
-    .tp_traverse = (traverseproc)Interface_traverse,
-    .tp_clear = (inquiry)Interface_clear,
-    .tp_dealloc = (destructor)Interface_dealloc,
-    .tp_members = Interface_members,
-    .tp_getset = Interface_getset,
+static PyType_Slot Interface_slots[] = {
+    {Py_tp_doc, (void*)doc_Interface},
+    {Py_tp_new, (void*)Interface_new},
+    {Py_tp_traverse, (void*)Interface_traverse},
+    {Py_tp_clear, (void*)Interface_clear},
+    {Py_tp_dealloc, (void*)Interface_dealloc},
+    {Py_tp_members, Interface_members},
+    {Py_tp_getset, Interface_getset},
+    {0, NULL},
 };
+
+PyType_Spec InterfaceSpec = {
+    .name = "ucall.Interface",
+    .basicsize = sizeof(Interface),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Interface_slots,
+};
+
+PyTypeObject* InterfaceType = NULL;
 
 #pragma endregion Interface
 
@@ -372,12 +385,12 @@ static PyObject* Metrics_new(PyTypeObject* type, PyObject* positional, PyObject*
         ucall_py_size_from_object(interval_microseconds, "interval_microseconds", &interval) != 0)
         return NULL;
     PyObject* const tagged = tags ? PySequence_Tuple(tags) : PyTuple_New(0);
-    for (Py_ssize_t index = 0; tagged && index != PyTuple_GET_SIZE(tagged); ++index)
-        if (ucall_py_text_from_object(PyTuple_GET_ITEM(tagged, index), "tags", &view) != 0) {
+    for (Py_ssize_t index = 0; tagged && index != PyTuple_Size(tagged); ++index)
+        if (ucall_py_text_from_object(PyTuple_GetItem(tagged, index), "tags", &view) != 0) {
             Py_DECREF(tagged);
             return NULL;
         }
-    Metrics* const self = tagged ? (Metrics*)type->tp_alloc(type, 0) : NULL;
+    Metrics* const self = tagged ? (Metrics*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0) : NULL;
     if (!self) {
         Py_XDECREF(tagged);
         return NULL;
@@ -391,10 +404,12 @@ static PyObject* Metrics_new(PyTypeObject* type, PyObject* positional, PyObject*
 }
 
 static void Metrics_dealloc(Metrics* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     Py_CLEAR(self->address);
     Py_CLEAR(self->prefix);
     Py_CLEAR(self->tags);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static PyMemberDef Metrics_members[] = {
@@ -412,16 +427,19 @@ static PyGetSetDef Metrics_getset[] = {
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-PyTypeObject MetricsType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Metrics",
-    .tp_basicsize = sizeof(Metrics),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_Metrics,
-    .tp_new = Metrics_new,
-    .tp_dealloc = (destructor)Metrics_dealloc,
-    .tp_members = Metrics_members,
-    .tp_getset = Metrics_getset,
+static PyType_Slot Metrics_slots[] = {
+    {Py_tp_doc, (void*)doc_Metrics},  {Py_tp_new, (void*)Metrics_new}, {Py_tp_dealloc, (void*)Metrics_dealloc},
+    {Py_tp_members, Metrics_members}, {Py_tp_getset, Metrics_getset},  {0, NULL},
 };
+
+PyType_Spec MetricsSpec = {
+    .name = "ucall.Metrics",
+    .basicsize = sizeof(Metrics),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Metrics_slots,
+};
+
+PyTypeObject* MetricsType = NULL;
 
 #pragma endregion Metrics
 
@@ -435,13 +453,11 @@ typedef enum server_stage_t {
 
 typedef struct Server {
     PyObject ob_base;
+
     ucall_server_t handle;
 
-    /** Every default filled in; the arrays it points at belong to @c handle. */
-    ucall_server_options_t resolved;
-
-    /** The largest resolved @c event_loops among the interfaces: the server's parallelism. */
-    size_t event_loops;
+    /** The process-unique number of @c handle, which every @c Request it hands out carries. */
+    uint64_t identity;
 
     /** The @c Interface tuple, keeping each authorizer the C interface reads alive. */
     PyObject* interfaces;
@@ -457,26 +473,34 @@ typedef struct Server {
     server_stage_t stage;
 } Server;
 
-/** A @c Request, or a @c DetachedRequest taken from one, sharing every read accessor. */
+/** A received request: a plain handle the server's verbs read and answer, kept anywhere. */
 typedef struct Request {
     PyObject ob_base;
 
-    /** The retained C request, NULL once a reply consumed it or a detached request took it. */
+    /** The retained C request, NULL once a reply or a release consumed it. */
     ucall_received_http_request_t handle;
 
-    /** The server that received it, kept alive as long as the request. */
-    Server* server;
+    /** The identity of the server that received it, which every verb compares with its own. */
+    uint64_t identity;
 
     /** Live buffer exports over its bytes, each of which a reply or a pull would leave dangling. */
     Py_ssize_t exports;
+
+    /** The parts list of the @c Deferred its begun reply answered, which keeps every @c Memory
+     *  and @c File part appended alive until that reply is final, or NULL. */
+    PyObject* appended;
 } Request;
 
-/** The exporter behind a part's or a chunk's memoryview, counted among its request's exports. */
+/** The exporter behind a body's, a part's or a chunk's memoryview, counted among its request's
+ *  exports. */
 typedef struct RequestBytes {
     PyObject ob_base;
 
     /** The request owning the bytes, kept alive and refusing replies while the view is. */
     Request* request;
+
+    /** The server holding the bytes, kept alive while the view is. */
+    Server* server;
 
     /** The bytes exported. */
     ucall_bytes_view_t bytes;
@@ -530,32 +554,18 @@ typedef struct Deferred {
     /** The outcome the event loop publishes, at an address outliving the reply call. */
     ucall_outcome_t outcome;
 
-    /** The @c File parts whose descriptors the reply reads until final, a list. */
+    /** The @c File and @c Memory parts the reply reads until final, a list. */
     PyObject* files;
 } Deferred;
-
-typedef struct ReplyStream {
-    PyObject ob_base;
-
-    /** The request whose reply is open, NULL once it ended. */
-    ucall_received_http_request_t handle;
-
-    /** The server that received it, kept alive as long as the stream. */
-    Server* server;
-
-    /** The @c File parts appended so far, whose descriptors the reply reads until final,
-     *  a list. */
-    PyObject* files;
-
-    /** Memory, file and path parts appended so far, which make the end defer. */
-    size_t deferring_count;
-} ReplyStream;
 
 typedef struct BodyChunks {
     PyObject ob_base;
 
-    /** The detached request whose body it pulls. */
+    /** The request whose body it pulls. */
     Request* request;
+
+    /** The server that received it. */
+    Server* server;
 
     /** The memoryview the last pull yielded, which the next pull releases, or NULL. */
     PyObject* chunk;
@@ -567,7 +577,6 @@ typedef struct BodyChunks {
     ucall_bytes_view_t data;
 } BodyChunks;
 
-static char const reply_dropped_k[] = "The endpoint released the request without a reply";
 static char const reply_failed_k[] = "The endpoint handler raised an exception";
 
 /** The content type of a reply, chosen by what the handler returned. */
@@ -582,13 +591,13 @@ static ucall_bytes_view_t const text_header_k = {(ucall_byte_t const*)text_heade
 static ucall_bytes_view_t const json_header_k = {(ucall_byte_t const*)json_header_text_k,
                                                  sizeof(json_header_text_k) - 1};
 
-/** Answers @p request with an error and @p message where no Python caller is left to raise to. */
-static ucall_status_t reply_failure(ucall_server_t server, ucall_received_http_request_t request,
-                                    ucall_http_status_t status, char const* message, size_t length) {
+/** Answers @p request with an error and @p message where no Python caller is left to raise to,
+ *  clearing it once the reply took it. */
+static void reply_failure(ucall_server_t server, ucall_received_http_request_t* request, ucall_http_status_t status,
+                          char const* message, size_t length) {
     ucall_outcome_t outcome = {0};
-    ucall_server_reply_error_t reply = {server, &outcome, &request, status, {(ucall_byte_t const*)message, length}};
+    ucall_server_reply_error_t reply = {server, &outcome, request, status, {(ucall_byte_t const*)message, length}};
     ucall_server_reply_error(&reply);
-    return outcome.status;
 }
 
 /** Answers @p request with @p body: 0 when sent or its peer left, -1 with an error raised. */
@@ -607,11 +616,11 @@ static int reply_content(ucall_server_t server, ucall_received_http_request_t re
  *  @return 0 on success, -1 with an exception set otherwise.
  */
 static int serialize_result(PyObject* result, PyObject** body, ucall_bytes_view_t const** header) {
-    if (Py_IS_TYPE(result, &FileType) || Py_IS_TYPE(result, &PathType)) {
+    if (Py_IS_TYPE(result, FileType) || Py_IS_TYPE(result, PathType)) {
         PyErr_Format(PyExc_TypeError,
-                     "a handler returned a %s, which may defer, so send it with DetachedRequest.reply_parts " //
-                     "on another thread",
-                     Py_TYPE(result)->tp_name);
+                     "a handler returned a %s, which may defer, so send it with Server.reply_vectored " //
+                     "and await its Deferred off the polling call",
+                     Py_IS_TYPE(result, FileType) ? FileSpec.name : PathSpec.name);
         return -1;
     }
     if (PyBytes_Check(result) || PyByteArray_Check(result) || PyMemoryView_Check(result)) {
@@ -625,12 +634,13 @@ static int serialize_result(PyObject* result, PyObject** body, ucall_bytes_view_
     return *body ? 0 : -1;
 }
 
-static PyObject* request_new(Server* server, ucall_received_http_request_t handle, PyTypeObject* type) {
-    Request* const request = PyObject_New(Request, type);
+static PyObject* request_new(Server* server, ucall_received_http_request_t handle) {
+    Request* const request = PyObject_New(Request, RequestType);
     if (!request) return NULL;
     request->handle = handle;
-    request->server = (Server*)Py_NewRef(server);
+    request->identity = server->identity;
     request->exports = 0;
+    request->appended = NULL;
     return (PyObject*)request;
 }
 
@@ -658,70 +668,165 @@ static PyObject* request_raise_replied(void) {
 }
 
 /** Answers @p request with an error unless it was replied to or views over its body are alive. */
-static void request_fail(Request* request, ucall_http_status_t status, char const* message) {
+static void request_fail(Server* server, Request* request, ucall_http_status_t status, char const* message) {
     if (request->exports) return;
-    ucall_received_http_request_t const handle = request_take(request);
+    ucall_received_http_request_t handle = request_take(request);
     if (!handle) return;
-    ucall_status_t const replied = reply_failure(request->server->handle, handle, status, message, strlen(message));
-    if (replied != ucall_status_success_k && replied != ucall_status_connection_closed_k)
-        request_restore(request, handle);
+    reply_failure(server->handle, &handle, status, message, strlen(message));
+    if (handle) request_restore(request, handle);
 }
 
-static int request_live(Request* self) {
-    if (self->handle) return 0;
+/** The request @p object names, refusing any other object and another server's request before
+ *  its handle is read. */
+static Request* server_request(Server* self, PyObject* object) {
+    if (!Py_IS_TYPE(object, RequestType)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(object));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'request' must be a ucall.Request, got %U", type_name);
+        Py_XDECREF(type_name);
+        return NULL;
+    }
+    Request* const request = (Request*)object;
+    if (request->identity == self->identity) return request;
+    ucall_py_raise_status(ucall_status_invalid_argument_k, "the request was received by another server");
+    return NULL;
+}
+
+/** The request @p object names, as @c server_request finds it, refusing one already answered. */
+static Request* server_live_request(Server* self, PyObject* object) {
+    Request* const request = server_request(self, object);
+    if (!request || request->handle) return request;
     ucall_py_raise_status(ucall_status_uninitialized_k, "the request was already replied to");
-    return -1;
+    return NULL;
 }
 
-static void Request_dealloc(Request* self) {
-    request_fail(self, ucall_http_status_internal_error_k, reply_dropped_k);
-    Py_CLEAR(self->server);
-    PyObject_Free(self);
-}
-
-static int Request_getbuffer(Request* self, Py_buffer* view, int flags) {
-    if (!self->handle) {
-        view->obj = NULL;
-        PyErr_SetString(PyExc_BufferError, "the request was already replied to");
-        return -1;
-    }
+static int RequestBytes_getbuffer(RequestBytes* self, Py_buffer* view, int flags) {
     static ucall_byte_t const empty_k[1] = {0};
-    ucall_outcome_t outcome = {0};
-    ucall_bytes_view_t body = {0};
-    ucall_server_request_body_t extract = {self->server->handle, &outcome, self->handle, &body};
-    ucall_server_request_body(&extract);
-    if (ucall_py_raise_outcome(&outcome) != 0) {
-        view->obj = NULL;
-        return -1;
-    }
-    if (PyBuffer_FillInfo(view, (PyObject*)self, (void*)(body.data ? body.data : empty_k), (Py_ssize_t)body.length, 1,
-                          flags) != 0)
-        return -1;
-    ++self->exports;
+    void* const data = (void*)(self->bytes.data ? self->bytes.data : empty_k);
+    if (PyBuffer_FillInfo(view, (PyObject*)self, data, (Py_ssize_t)self->bytes.length, 1, flags) != 0) return -1;
+    ++self->request->exports;
     return 0;
 }
 
-static void Request_releasebuffer(Request* self, [[maybe_unused]] Py_buffer* view) { --self->exports; }
-
-static PyBufferProcs Request_buffer = {(getbufferproc)Request_getbuffer, (releasebufferproc)Request_releasebuffer};
-
-static PyObject* Request_get_body(Request* self, [[maybe_unused]] void* closure) {
-    return PyMemoryView_FromObject((PyObject*)self);
+static void RequestBytes_releasebuffer(RequestBytes* self, [[maybe_unused]] Py_buffer* view) {
+    --self->request->exports;
 }
 
-static PyObject* Request_get_verb(Request* self, [[maybe_unused]] void* closure) {
-    if (request_live(self) != 0) return NULL;
-    return ucall_py_enum_to_object(&ucall_py_verb_enum, ucall_server_request_verb(self->server->handle, self->handle));
+static void RequestBytes_dealloc(RequestBytes* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    Py_CLEAR(self->request);
+    Py_CLEAR(self->server);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
-static PyObject* Request_get_path(Request* self, [[maybe_unused]] void* closure) {
-    if (request_live(self) != 0) return NULL;
+static PyType_Slot RequestBytes_slots[] = {
+    {Py_tp_doc, (void*)"Bytes a request owns, behind a memoryview that refuses the request's reply while alive."},
+    {Py_tp_dealloc, (void*)RequestBytes_dealloc},
+    {Py_bf_getbuffer, (void*)RequestBytes_getbuffer},
+    {Py_bf_releasebuffer, (void*)RequestBytes_releasebuffer},
+    {0, NULL},
+};
+
+PyType_Spec RequestBytesSpec = {
+    .name = "ucall.RequestBytes",
+    .basicsize = sizeof(RequestBytes),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = RequestBytes_slots,
+};
+
+PyTypeObject* RequestBytesType = NULL;
+
+/** A read-only memoryview of @p bytes inside @p request, counted among its exports while alive. */
+static PyObject* request_bytes_view(Server* server, Request* request, ucall_bytes_view_t bytes) {
+    RequestBytes* const exporter = PyObject_New(RequestBytes, RequestBytesType);
+    if (!exporter) return NULL;
+    exporter->request = (Request*)Py_NewRef((PyObject*)request);
+    exporter->server = (Server*)Py_NewRef((PyObject*)server);
+    exporter->bytes = bytes;
+    PyObject* const view = PyMemoryView_FromObject((PyObject*)exporter);
+    Py_DECREF(exporter);
+    return view;
+}
+
+static char const doc_Server_request_verb[] =                             //
+    "request_verb(request, /) -> Verb\n"                                  //
+    "\n"                                                                  //
+    "The `Verb` the request arrived with, never `Verb.ANY`.\n"            //
+    "\n"                                                                  //
+    "Example:\n"                                                          //
+    "  >>> @server.add_http_endpoint(\"/anything\", ucall.Verb.ANY)\n"    //
+    "  ... def anything(server: ucall.Server, request: ucall.Request):\n" //
+    "  ...     return server.request_verb(request).name";
+
+static PyObject* Server_request_verb(Server* self, PyObject* object) {
+    Request* const request = server_live_request(self, object);
+    if (!request) return NULL;
+    return ucall_py_enum_to_object(&ucall_py_verb_enum, ucall_server_request_verb(self->handle, request->handle));
+}
+
+static char const doc_Server_request_path[] =                       //
+    "request_path(request, /) -> str\n"                             //
+    "\n"                                                            //
+    "The path as sent, still percent-encoded, without the query.\n" //
+    "\n"                                                            //
+    "Example:\n"                                                    //
+    "  >>> server.request_path(request)\n"                          //
+    "  '/files/a%20b'";
+
+static PyObject* Server_request_path(Server* self, PyObject* object) {
+    Request* const request = server_live_request(self, object);
+    if (!request) return NULL;
     ucall_outcome_t outcome = {0};
     ucall_bytes_view_t path = {0};
-    ucall_server_request_path_t extract = {self->server->handle, &outcome, self->handle, &path};
+    ucall_server_request_path_t extract = {self->handle, &outcome, request->handle, &path};
     ucall_server_request_path(&extract);
     if (ucall_py_raise_outcome(&outcome) != 0) return NULL;
     return ucall_py_text_to_object(path);
+}
+
+static char const doc_Server_request_query[] =                                     //
+    "request_query(request, /) -> str\n"                                           //
+    "\n"                                                                           //
+    "The query after the first `?`, still percent-encoded, or \"\" without one.\n" //
+    "\n"                                                                           //
+    "Example:\n"                                                                   //
+    "  >>> server.request_query(request)\n"                                        //
+    "  'q=a+b&page=2'";
+
+static PyObject* Server_request_query(Server* self, PyObject* object) {
+    Request* const request = server_live_request(self, object);
+    if (!request) return NULL;
+    ucall_outcome_t outcome = {0};
+    ucall_bytes_view_t query = {0};
+    ucall_server_request_query_t extract = {self->handle, &outcome, request->handle, &query};
+    ucall_server_request_query(&extract);
+    if (ucall_py_raise_outcome(&outcome) != 0) return NULL;
+    return ucall_py_text_to_object(query);
+}
+
+static char const doc_Server_request_body[] =                                                  //
+    "request_body(request, /) -> memoryview\n"                                                 //
+    "\n"                                                                                       //
+    "A read-only view of the body without a copy, decoded from chunked framing.\n"             //
+    "\n"                                                                                       //
+    "While the view is alive the request refuses every reply but one passing this very view\n" //
+    "as its body, which the reply releases; a streamed endpoint refuses it, as its body is\n"  //
+    "pulled through `request_body_chunks`.\n"                                                  //
+    "\n"                                                                                       //
+    "Example:\n"                                                                               //
+    "  >>> @server.post(\"/echo\")\n"                                                          //
+    "  ... def echo(server: ucall.Server, request: ucall.Request):\n"                          //
+    "  ...     server.reply_content(request, server.request_body(request))";
+
+static PyObject* Server_request_body(Server* self, PyObject* object) {
+    Request* const request = server_live_request(self, object);
+    if (!request) return NULL;
+    ucall_outcome_t outcome = {0};
+    ucall_bytes_view_t body = {0};
+    ucall_server_request_body_t extract = {self->handle, &outcome, request->handle, &body};
+    ucall_server_request_body(&extract);
+    if (ucall_py_raise_outcome(&outcome) != 0) return NULL;
+    return request_bytes_view(self, request, body);
 }
 
 /** The shape every named accessor of a request shares. */
@@ -756,21 +861,29 @@ static int find_text(request_lookup_t lookup, ucall_server_t server, ucall_recei
     return ucall_py_raise_outcome(&outcome) == 0 ? 1 : -1;
 }
 
-static PyObject* request_lookup(Request* self, PyObject* name, request_lookup_t lookup) {
-    if (request_live(self) != 0) return NULL;
+/** Parses @c request_header and its siblings, taking a request and a name, which differ only in
+ *  @p lookup. */
+static PyObject* server_request_lookup(Server* self, char const* verb, PyObject* const* values, Py_ssize_t count,
+                                       PyObject* names, request_lookup_t lookup) {
+    PyObject *object = NULL, *name = NULL;
+    ucall_py_argument_t const arguments[] = {{"request", &object}, {"name", &name}};
+    if (ucall_py_parse_fast(verb, values, count, names, 2, 2, arguments, 2) != 0) return NULL;
+    Request* const request = server_live_request(self, object);
+    if (!request) return NULL;
     ucall_bytes_view_t name_view, value = {0};
     if (ucall_py_text_from_object(name, "name", &name_view) != 0) return NULL;
-    int const found = find_text(lookup, self->server->handle, self->handle, name_view, &value);
+    int const found = find_text(lookup, self->handle, request->handle, name_view, &value);
     if (found < 0) return NULL;
     return found ? ucall_py_text_to_object(value) : Py_NewRef(Py_None);
 }
 
-static char const doc_Request_header[] =                                              //
-    "header(name, /) -> str | None\n"                                                 //
+static char const doc_Server_request_header[] =                                       //
+    "request_header(request, name, /) -> str | None\n"                                //
     "\n"                                                                              //
     "Looks up a header of the request by its case-insensitive name.\n"                //
     "\n"                                                                              //
     "Args:\n"                                                                         //
+    "  request (Request): The request to read.\n"                                     //
     "  name (str | bytes): The header name, such as \"Content-Type\".\n"              //
     "\n"                                                                              //
     "Returns:\n"                                                                      //
@@ -778,13 +891,61 @@ static char const doc_Request_header[] =                                        
     "\n"                                                                              //
     "Example:\n"                                                                      //
     "  >>> @server.get(\"/agent\")\n"                                                 //
-    "  ... def agent(request: ucall.Request):\n"                                      //
-    "  ...     return request.header(\"user-agent\") or \"unknown\"";
+    "  ... def agent(server: ucall.Server, request: ucall.Request):\n"                //
+    "  ...     return server.request_header(request, \"user-agent\") or \"unknown\"";
 
-static PyObject* Request_header(Request* self, PyObject* name) { return request_lookup(self, name, lookup_header); }
+static PyObject* Server_request_header(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+    return server_request_lookup(self, "request_header", values, count, names, lookup_header);
+}
 
-static char const doc_Request_fields[] =                                                            //
-    "fields() -> list[tuple[bytes, bytes]]\n"                                                       //
+static char const doc_Server_request_query_parameter[] =                                 //
+    "request_query_parameter(request, name, /) -> str | None\n"                          //
+    "\n"                                                                                 //
+    "Looks up a query parameter of the request by its case-sensitive name.\n"            //
+    "\n"                                                                                 //
+    "Args:\n"                                                                            //
+    "  request (Request): The request to read.\n"                                        //
+    "  name (str | bytes): The parameter name.\n"                                        //
+    "\n"                                                                                 //
+    "Returns:\n"                                                                         //
+    "  str | None: The value still percent-encoded, which `urllib.parse.unquote_plus`\n" //
+    "    decodes, or None when the query has no such parameter.\n"                       //
+    "\n"                                                                                 //
+    "Example:\n"                                                                         //
+    "  >>> @server.get(\"/search\")\n"                                                   //
+    "  ... def search(server: ucall.Server, request: ucall.Request):\n"                  //
+    "  ...     return urllib.parse.unquote_plus(server.request_query_parameter(request, \"q\") or \"\")";
+
+static PyObject* Server_request_query_parameter(Server* self, PyObject* const* values, Py_ssize_t count,
+                                                PyObject* names) {
+    return server_request_lookup(self, "request_query_parameter", values, count, names, lookup_query);
+}
+
+static char const doc_Server_request_path_parameter[] =                                    //
+    "request_path_parameter(request, name, /) -> str | None\n"                             //
+    "\n"                                                                                   //
+    "Looks up a placeholder the endpoint's URI template captured.\n"                       //
+    "\n"                                                                                   //
+    "Args:\n"                                                                              //
+    "  request (Request): The request to read.\n"                                          //
+    "  name (str | bytes): The placeholder name without braces, \"path\" for `{*path}`.\n" //
+    "\n"                                                                                   //
+    "Returns:\n"                                                                           //
+    "  str | None: The captured text as sent, or None when the template has no such\n"     //
+    "    placeholder.\n"                                                                   //
+    "\n"                                                                                   //
+    "Example:\n"                                                                           //
+    "  >>> @server.get(\"/files/{*path}\")\n"                                              //
+    "  ... def files(server: ucall.Server, request: ucall.Request):\n"                     //
+    "  ...     return server.request_path_parameter(request, \"path\")";
+
+static PyObject* Server_request_path_parameter(Server* self, PyObject* const* values, Py_ssize_t count,
+                                               PyObject* names) {
+    return server_request_lookup(self, "request_path_parameter", values, count, names, lookup_path_parameter);
+}
+
+static char const doc_Server_request_fields[] =                                                     //
+    "request_fields(request, /) -> list[tuple[bytes, bytes]]\n"                                     //
     "\n"                                                                                            //
     "Every header field line in arrival order, repeated names apart, as a proxy forwards a head.\n" //
     "\n"                                                                                            //
@@ -793,17 +954,18 @@ static char const doc_Request_fields[] =                                        
     "    trimmed.\n"                                                                                //
     "\n"                                                                                            //
     "Example:\n"                                                                                    //
-    "  >>> [name for name, _ in request.fields()]\n"                                                //
+    "  >>> [name for name, _ in server.request_fields(request)]\n"                                  //
     "  [b'host', b'accept']";
 
-static PyObject* Request_fields(Request* self, [[maybe_unused]] PyObject* unused) {
-    if (request_live(self) != 0) return NULL;
+static PyObject* Server_request_fields(Server* self, PyObject* object) {
+    Request* const request = server_live_request(self, object);
+    if (!request) return NULL;
     ucall_outcome_t outcome = {0};
-    size_t const count = ucall_server_request_fields_count(self->server->handle, self->handle);
+    size_t const count = ucall_server_request_fields_count(self->handle, request->handle);
     PyObject* const fields = PyList_New((Py_ssize_t)count);
     for (size_t index = 0; fields && index != count; ++index) {
         ucall_bytes_view_t name = {0}, value = {0};
-        ucall_server_request_field_t extract = {self->server->handle, &outcome, self->handle, index, &name, &value};
+        ucall_server_request_field_t extract = {self->handle, &outcome, request->handle, index, &name, &value};
         ucall_server_request_field(&extract);
         PyObject* const field = ucall_py_raise_outcome(&outcome) == 0
                                     ? Py_BuildValue("(y#y#)", (char const*)name.data, (Py_ssize_t)name.length,
@@ -813,59 +975,9 @@ static PyObject* Request_fields(Request* self, [[maybe_unused]] PyObject* unused
             Py_DECREF(fields);
             return NULL;
         }
-        PyList_SET_ITEM(fields, (Py_ssize_t)index, field);
+        PyList_SetItem(fields, (Py_ssize_t)index, field);
     }
     return fields;
-}
-
-static PyObject* Request_get_query_string(Request* self, [[maybe_unused]] void* closure) {
-    if (request_live(self) != 0) return NULL;
-    ucall_outcome_t outcome = {0};
-    ucall_bytes_view_t query = {0};
-    ucall_server_request_query_t extract = {self->server->handle, &outcome, self->handle, &query};
-    ucall_server_request_query(&extract);
-    if (ucall_py_raise_outcome(&outcome) != 0) return NULL;
-    return ucall_py_text_to_object(query);
-}
-
-static char const doc_Request_query[] =                                                  //
-    "query(name, /) -> str | None\n"                                                     //
-    "\n"                                                                                 //
-    "Looks up a query parameter of the request by its case-sensitive name.\n"            //
-    "\n"                                                                                 //
-    "Args:\n"                                                                            //
-    "  name (str | bytes): The parameter name.\n"                                        //
-    "\n"                                                                                 //
-    "Returns:\n"                                                                         //
-    "  str | None: The value still percent-encoded, which `urllib.parse.unquote_plus`\n" //
-    "    decodes, or None when the query has no such parameter.\n"                       //
-    "\n"                                                                                 //
-    "Example:\n"                                                                         //
-    "  >>> @server.get(\"/search\")\n"                                                   //
-    "  ... def search(request: ucall.Request):\n"                                        //
-    "  ...     return urllib.parse.unquote_plus(request.query(\"q\") or \"\")";
-
-static PyObject* Request_query(Request* self, PyObject* name) { return request_lookup(self, name, lookup_query); }
-
-static char const doc_Request_path_parameter[] =                                           //
-    "path_parameter(name, /) -> str | None\n"                                              //
-    "\n"                                                                                   //
-    "Looks up a placeholder the endpoint's URI template captured.\n"                       //
-    "\n"                                                                                   //
-    "Args:\n"                                                                              //
-    "  name (str | bytes): The placeholder name without braces, \"path\" for `{*path}`.\n" //
-    "\n"                                                                                   //
-    "Returns:\n"                                                                           //
-    "  str | None: The captured text as sent, or None when the template has no such\n"     //
-    "    placeholder.\n"                                                                   //
-    "\n"                                                                                   //
-    "Example:\n"                                                                           //
-    "  >>> @server.get(\"/files/{*path}\")\n"                                              //
-    "  ... def files(request: ucall.Request):\n"                                           //
-    "  ...     return request.path_parameter(\"path\")";
-
-static PyObject* Request_path_parameter(Request* self, PyObject* name) {
-    return request_lookup(self, name, lookup_path_parameter);
 }
 
 /** A peer's socket address as Python's @c socket spells one: an address and port pair, an empty
@@ -883,14 +995,25 @@ static PyObject* peer_address_object(ucall_peer_address_t const* address) {
     return Py_BuildValue("(Ni)", ip, (int)address->port);
 }
 
-static PyObject* Request_get_peer(Request* self, [[maybe_unused]] void* closure) {
-    if (request_live(self) != 0) return NULL;
+static char const doc_Server_request_peer[] =                                                              //
+    "request_peer(request, /) -> tuple[int, bytes, tuple[ipaddress.IPv4Address | ipaddress.IPv6Address,\n" //
+    "    int] | str | None]\n"                                                                             //
+    "\n"                                                                                                   //
+    "Who sent the request: the index of the interface it arrived on, the peer's 32-byte Noise key,\n"      //
+    "zeros on plaintext, and its address: (ipaddress, port), \"\" for AF_UNIX, or None.\n"                 //
+    "\n"                                                                                                   //
+    "Example:\n"                                                                                           //
+    "  >>> interface_index, static_key, address = server.request_peer(request)";
+
+static PyObject* Server_request_peer(Server* self, PyObject* object) {
+    Request* const request = server_live_request(self, object);
+    if (!request) return NULL;
     ucall_outcome_t outcome = {0};
     size_t interface_index = 0;
     ucall_noise_key_t static_key = {0};
     ucall_peer_address_t address = {0};
-    ucall_server_request_peer_t query = {self->server->handle, &outcome,    self->handle,
-                                         &interface_index,     &static_key, &address};
+    ucall_server_request_peer_t query = {self->handle,     &outcome,    request->handle,
+                                         &interface_index, &static_key, &address};
     ucall_server_request_peer(&query);
     if (ucall_py_raise_outcome(&outcome) != 0) return NULL;
     PyObject* const peer = peer_address_object(&address);
@@ -899,9 +1022,129 @@ static PyObject* Request_get_peer(Request* self, [[maybe_unused]] void* closure)
                          PyBytes_FromStringAndSize((char const*)static_key, sizeof(ucall_noise_key_t)), peer);
 }
 
+static char const doc_Server_request_path_segments[] =         //
+    "request_path_segments(request, /) -> tuple[bytes, ...]\n" //
+    "\n"                                                       //
+    "The path's components between slashes, as sent.\n"        //
+    "\n"                                                       //
+    "Example:\n"                                               //
+    "  >>> server.request_path_segments(request)\n"            //
+    "  (b'files', b'a%20b')";
+
+static PyObject* Server_request_path_segments(Server* self, PyObject* object) {
+    Request* const request = server_live_request(self, object);
+    if (!request) return NULL;
+    size_t const count = ucall_server_request_path_segments_count(self->handle, request->handle);
+    PyObject* const segments = PyTuple_New((Py_ssize_t)count);
+    for (size_t index = 0; segments && index != count; ++index) {
+        ucall_outcome_t outcome = {0};
+        ucall_bytes_view_t segment = {0};
+        ucall_server_request_path_segment_t extract = {self->handle, &outcome, request->handle, index, &segment};
+        ucall_server_request_path_segment(&extract);
+        PyObject* const bytes = ucall_py_raise_outcome(&outcome) == 0
+                                    ? PyBytes_FromStringAndSize((char const*)segment.data, (Py_ssize_t)segment.length)
+                                    : NULL;
+        if (!bytes) {
+            Py_DECREF(segments);
+            return NULL;
+        }
+        PyTuple_SetItem(segments, (Py_ssize_t)index, bytes);
+    }
+    return segments;
+}
+
+static void RequestPart_dealloc(RequestPart* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    Py_CLEAR(self->name);
+    Py_CLEAR(self->content_type);
+    Py_CLEAR(self->data);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
+}
+
+static PyMemberDef RequestPart_members[] = {
+    {"name", Py_T_OBJECT_EX, offsetof(RequestPart, name), Py_READONLY, "The name from Content-Disposition."},
+    {"content_type", Py_T_OBJECT_EX, offsetof(RequestPart, content_type), Py_READONLY,
+     "The part's Content-Type, empty if absent."},
+    {"data", Py_T_OBJECT_EX, offsetof(RequestPart, data), Py_READONLY,
+     "A read-only memoryview of the payload, which refuses the request's reply while alive."},
+    {NULL, 0, 0, 0, NULL},
+};
+
+static char const doc_RequestPart[] =                                                                //
+    "One part of a `multipart/form-data` request body, from `Server.request_parts`.\n"               //
+    "\n"                                                                                             //
+    "`data` views the received bytes without a copy, so the request refuses its reply until every\n" //
+    "such view is gone, as it does for views over its body.\n"                                       //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> @server.post(\"/upload\")\n"                                                              //
+    "  ... def upload(server: ucall.Server, request: ucall.Request):\n"                              //
+    "  ...     return {part.name: len(part.data) for part in server.request_parts(request)}";
+
+static PyType_Slot RequestPart_slots[] = {
+    {Py_tp_doc, (void*)doc_RequestPart},
+    {Py_tp_dealloc, (void*)RequestPart_dealloc},
+    {Py_tp_members, RequestPart_members},
+    {0, NULL},
+};
+
+PyType_Spec RequestPartSpec = {
+    .name = "ucall.RequestPart",
+    .basicsize = sizeof(RequestPart),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = RequestPart_slots,
+};
+
+PyTypeObject* RequestPartType = NULL;
+
+static PyObject* request_part_new(Server* server, Request* request, ucall_bytes_view_t name,
+                                  ucall_bytes_view_t content_type, ucall_bytes_view_t data) {
+    RequestPart* const part = PyObject_New(RequestPart, RequestPartType);
+    if (!part) return NULL;
+    part->name = ucall_py_text_to_object(name);
+    part->content_type = part->name ? ucall_py_text_to_object(content_type) : NULL;
+    part->data = part->content_type ? request_bytes_view(server, request, data) : NULL;
+    if (part->data) return (PyObject*)part;
+    Py_DECREF(part);
+    return NULL;
+}
+
+static char const doc_Server_request_parts[] =                                                //
+    "request_parts(request, /) -> tuple[RequestPart, ...]\n"                                  //
+    "\n"                                                                                      //
+    "The parts of a multipart/form-data body, each viewing the received bytes, else empty.\n" //
+    "\n"                                                                                      //
+    "Example:\n"                                                                              //
+    "  >>> [part.name for part in server.request_parts(request)]\n"                           //
+    "  ['caption', 'image']";
+
+static PyObject* Server_request_parts(Server* self, PyObject* object) {
+    Request* const request = server_live_request(self, object);
+    if (!request) return NULL;
+    size_t const count = ucall_server_request_parts_count(self->handle, request->handle);
+    PyObject* const parts = PyTuple_New((Py_ssize_t)count);
+    for (size_t index = 0; parts && index != count; ++index) {
+        ucall_outcome_t outcome = {0};
+        ucall_bytes_view_t name = {0}, content_type = {0}, data = {0};
+        ucall_server_request_part_t extract = {self->handle,  &outcome, request->handle, index, &name,
+                                               &content_type, &data};
+        ucall_server_request_part(&extract);
+        PyObject* const part = ucall_py_raise_outcome(&outcome) == 0
+                                   ? request_part_new(self, request, name, content_type, data)
+                                   : NULL;
+        if (!part) {
+            Py_DECREF(parts);
+            return NULL;
+        }
+        PyTuple_SetItem(parts, (Py_ssize_t)index, part);
+    }
+    return parts;
+}
+
 /**
- *  @brief Claims the reply: refuses a consumed request, releases @p body when it is this request's
- *      own memoryview, and refuses while any other view over the body would outlive the reply.
+ *  @brief Claims the reply: refuses a consumed request, releases @p body when it is a view of this
+ *      request's own bytes, and refuses while any other view over them would outlive the reply.
  *  @param[out] own Receives the body bytes when @p body was the request's own view, else empty.
  */
 static int request_claim_reply(Request* self, PyObject* body, ucall_bytes_view_t* own) {
@@ -911,21 +1154,30 @@ static int request_claim_reply(Request* self, PyObject* body, ucall_bytes_view_t
         request_raise_replied();
         return -1;
     }
-    if (body && PyMemoryView_Check(body) && PyMemoryView_GET_BASE(body) == (PyObject*)self) {
-        Py_buffer const* const view = PyMemoryView_GET_BUFFER(body);
-        if (!PyBuffer_IsContiguous(view, 'C')) {
-            PyErr_SetString(PyExc_BufferError, "a strided view of the request body must be copied before replying");
-            return -1;
+    if (body && PyMemoryView_Check(body)) {
+        PyObject* const base = PyObject_GetAttrString(body, "obj");
+        if (!base) return -1;
+        // The view keeps its base alive, so the borrowed pointer stays valid.
+        Py_DECREF(base);
+        if (Py_IS_TYPE(base, RequestBytesType) && ((RequestBytes*)base)->request == self) {
+            // A buffer taken through the view is among its exports, so it goes before `release`.
+            Py_buffer view;
+            if (PyObject_GetBuffer(body, &view, PyBUF_STRIDED_RO) != 0) return -1;
+            int const contiguous = PyBuffer_IsContiguous(&view, 'C');
+            if (contiguous) *own = (ucall_bytes_view_t) {(ucall_byte_t const*)view.buf, (size_t)view.len};
+            PyBuffer_Release(&view);
+            if (!contiguous) {
+                PyErr_SetString(PyExc_BufferError, "a strided view of the request body must be copied before replying");
+                return -1;
+            }
+            PyObject* const released = PyObject_CallMethod(body, "release", NULL);
+            if (!released) return -1;
+            Py_DECREF(released);
         }
-        own->data = (ucall_byte_t const*)view->buf;
-        own->length = (size_t)view->len;
-        PyObject* const released = PyObject_CallMethod(body, "release", NULL);
-        if (!released) return -1;
-        Py_DECREF(released);
     }
     if (self->exports) {
         PyErr_Format(PyExc_BufferError,
-                     "%zd views over the request body are alive, and the reply would free their bytes; " //
+                     "%zd views over the request's bytes are alive, and the reply would free them; " //
                      "drop them or copy with bytes() first",
                      self->exports);
         return -1;
@@ -934,25 +1186,26 @@ static int request_claim_reply(Request* self, PyObject* body, ucall_bytes_view_t
 }
 
 /** Keeps the request consumed after a reply that took @p handle, which the library then cleared,
- *  and gives it back, raising the refusal, otherwise. */
+ *  and gives it back otherwise, raising every outcome but a sent reply or a peer that left. */
 static PyObject* request_finish_reply(Request* self, ucall_received_http_request_t handle, ucall_outcome_t* outcome) {
-    if (!handle) Py_RETURN_NONE;
-    request_restore(self, handle);
+    if (handle) request_restore(self, handle);
+    if (outcome->status == ucall_status_success_k || outcome->status == ucall_status_connection_closed_k)
+        Py_RETURN_NONE;
     ucall_py_raise_outcome(outcome);
     return NULL;
 }
 
-/** Hands @p deferred back once its reply took @p handle, or gives it back and raises the refusal
- *  that queued nothing. */
-static PyObject* request_defer_reply(Request* self, ucall_received_http_request_t handle, Deferred* deferred) {
-    if (!handle) return Py_NewRef((PyObject*)deferred);
-    request_restore(self, handle);
-    ucall_py_raise_outcome(&deferred->outcome);
-    return NULL;
+/** Reads an HTTP status, saturating past its 32-bit field so the library refuses it rather than a
+ *  truncated one passing. */
+static int http_status_from_object(PyObject* object, ucall_http_status_t* status) {
+    size_t value = *status;
+    if (ucall_py_size_from_object(object, "status", &value) != 0) return -1;
+    *status = value > UINT32_MAX ? UINT32_MAX : (ucall_http_status_t)value;
+    return 0;
 }
 
 /** Answers @p self with @p body, any bytes-like object or NULL for none, and consumes it. */
-static PyObject* request_send(Request* self, PyObject* body, ucall_http_status_t status,
+static PyObject* request_send(Server* server, Request* self, PyObject* body, ucall_http_status_t status,
                               ucall_bytes_view_t const* headers, size_t headers_count) {
     ucall_bytes_view_t own;
     if (request_claim_reply(self, body, &own) != 0) return NULL;
@@ -965,252 +1218,134 @@ static PyObject* request_send(Request* self, PyObject* body, ucall_http_status_t
         return request_raise_replied();
     }
     ucall_outcome_t outcome = {0};
-    ucall_server_reply_content_t reply = {self->server->handle, &outcome, &handle, status, headers,
-                                          headers_count,        content};
+    ucall_server_reply_content_t reply = {server->handle, &outcome, &handle, status, headers, headers_count, content};
     ucall_server_reply_content(&reply);
     if (buffer.obj) PyBuffer_Release(&buffer);
     return request_finish_reply(self, handle, &outcome);
 }
 
 /** Answers @p self with what a handler returned, serialized by @c serialize_result. */
-static int request_send_result(Request* self, PyObject* result) {
+static int request_send_result(Server* server, Request* self, PyObject* result) {
     PyObject* body = NULL;
     ucall_bytes_view_t const* header = NULL;
     if (serialize_result(result, &body, &header) != 0) return -1;
-    PyObject* const sent = request_send(self, body, ucall_http_status_ok_k, header, 1);
+    PyObject* const sent = request_send(server, self, body, ucall_http_status_ok_k, header, 1);
     Py_DECREF(body);
     Py_XDECREF(sent);
     return sent ? 0 : -1;
 }
 
-static char const doc_Request_reply[] =                                                            //
-    "reply(body=b\"\", status=200, headers=()) -> None\n"                                          //
+static char const doc_Server_reply_content[] =                                                     //
+    "reply_content(request, body=b\"\", status=200, headers=()) -> None\n"                         //
     "\n"                                                                                           //
     "Answers the request, once, from any thread; a peer that disconnected consumes it silently.\n" //
     "\n"                                                                                           //
     "Args:\n"                                                                                      //
+    "  request (Request): The request to answer.\n"                                                //
     "  body (Buffer, optional): Any bytes-like object, copied before the call returns; the\n"      //
-    "    request's own `body` passes without a copy and is released by the reply.\n"               //
+    "    request's own `request_body` view passes without a copy and is released by the reply.\n"  //
     "  status (int, optional): The HTTP status. Defaults to 200.\n"                                //
     "  headers (Sequence[str | bytes], optional): \"name: value\" lines; the server adds\n"        //
     "    Content-Length, Date and Server itself.\n"                                                //
     "\n"                                                                                           //
     "Raises:\n"                                                                                    //
-    "  BufferError: A view over `body`, other than the one passed, is still alive.\n"              //
-    "  Error: The request was already answered, with `Status.ALREADY_EXISTS`.\n"                   //
+    "  BufferError: A view over the request's bytes, other than the one passed, is still alive.\n" //
+    "  Error: The request was already answered, with `Status.ALREADY_EXISTS`, or another server\n" //
+    "    received it, with `Status.INVALID_ARGUMENT`.\n"                                           //
     "\n"                                                                                           //
     "Example:\n"                                                                                   //
     "  >>> @server.post(\"/echo\")\n"                                                              //
-    "  ... def echo(request: ucall.Request):\n"                                                    //
-    "  ...     request.reply(request.body, headers=(\"content-type: application/octet-stream\",))";
+    "  ... def echo(server: ucall.Server, request: ucall.Request):\n"                              //
+    "  ...     server.reply_content(request, server.request_body(request),\n"                      //
+    "  ...                          headers=(\"content-type: application/octet-stream\",))";
 
-static PyObject* Request_reply(Request* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
-    PyObject *body = NULL, *status = NULL, *headers = NULL;
-    ucall_py_argument_t const arguments[] = {{"body", &body}, {"status", &status}, {"headers", &headers}};
-    if (ucall_py_parse_fast("reply", values, count, names, 0, 3, arguments, 3) != 0) return NULL;
-    size_t http_status = ucall_http_status_ok_k;
-    if (ucall_py_size_from_object(status, "status", &http_status) != 0) return NULL;
+static PyObject* Server_reply_content(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+    PyObject *object = NULL, *body = NULL, *status = NULL, *headers = NULL;
+    ucall_py_argument_t const arguments[] = {{"request", &object},
+                                             {"body", &body},
+                                             {"status", &status},
+                                             {"headers", &headers}};
+    if (ucall_py_parse_fast("reply_content", values, count, names, 1, 4, arguments, 4) != 0) return NULL;
+    Request* const request = server_request(self, object);
+    ucall_http_status_t http_status = ucall_http_status_ok_k;
+    if (!request || http_status_from_object(status, &http_status) != 0) return NULL;
     ucall_py_header_lines_t lines;
     if (ucall_py_header_lines_from_object(headers, &lines) != 0) return NULL;
-    PyObject* const sent = request_send(self, body, (ucall_http_status_t)http_status, lines.views, lines.count);
+    PyObject* const sent = request_send(self, request, body, http_status, lines.views, lines.count);
     ucall_py_header_lines_release(&lines);
     return sent;
 }
 
-static char const doc_Request_reply_error[] =                                    //
-    "reply_error(status, message) -> None\n"                                     //
+static char const doc_Server_reply_error[] =                                     //
+    "reply_error(request, status, message) -> None\n"                            //
     "\n"                                                                         //
     "Answers the request with an error status and a plain-text message, once.\n" //
     "\n"                                                                         //
     "Args:\n"                                                                    //
+    "  request (Request): The request to answer.\n"                              //
     "  status (int): The HTTP status, 400 or above.\n"                           //
     "  message (str | bytes): The body, sent as text/plain.\n"                   //
     "\n"                                                                         //
     "Raises:\n"                                                                  //
-    "  BufferError: A view over `body` is still alive.\n"                        //
+    "  BufferError: A view over the request's bytes is still alive.\n"           //
     "  Error: The request was already answered, with `Status.ALREADY_EXISTS`.\n" //
     "\n"                                                                         //
     "Example:\n"                                                                 //
     "  >>> @server.get(\"/teapot\")\n"                                           //
-    "  ... def teapot(request: ucall.Request):\n"                                //
-    "  ...     request.reply_error(418, \"short and stout\\n\")";
+    "  ... def teapot(server: ucall.Server, request: ucall.Request):\n"          //
+    "  ...     server.reply_error(request, 418, \"short and stout\\n\")";
 
-static PyObject* Request_reply_error(Request* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
-    PyObject *status = NULL, *message = NULL;
-    ucall_py_argument_t const arguments[] = {{"status", &status}, {"message", &message}};
-    if (ucall_py_parse_fast("reply_error", values, count, names, 2, 2, arguments, 2) != 0) return NULL;
-    size_t http_status = 0;
+static PyObject* Server_reply_error(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+    PyObject *object = NULL, *status = NULL, *message = NULL;
+    ucall_py_argument_t const arguments[] = {{"request", &object}, {"status", &status}, {"message", &message}};
+    if (ucall_py_parse_fast("reply_error", values, count, names, 1, 3, arguments, 3) != 0) return NULL;
+    if (!status || !message) {
+        PyErr_SetString(PyExc_TypeError, "reply_error() takes a request, a status and a message");
+        return NULL;
+    }
+    Request* const request = server_request(self, object);
+    ucall_http_status_t http_status = 0;
     ucall_bytes_view_t text;
-    if (ucall_py_size_from_object(status, "status", &http_status) != 0 ||
+    if (!request || http_status_from_object(status, &http_status) != 0 ||
         ucall_py_text_from_object(message, "message", &text) != 0)
         return NULL;
     ucall_bytes_view_t own;
-    if (request_claim_reply(self, NULL, &own) != 0) return NULL;
-    ucall_received_http_request_t handle = request_take(self);
+    if (request_claim_reply(request, NULL, &own) != 0) return NULL;
+    ucall_received_http_request_t handle = request_take(request);
     if (!handle) return request_raise_replied();
     ucall_outcome_t outcome = {0};
-    ucall_server_reply_error_t reply = {self->server->handle, &outcome, &handle, (ucall_http_status_t)http_status,
-                                        text};
+    ucall_server_reply_error_t reply = {self->handle, &outcome, &handle, http_status, text};
     ucall_server_reply_error(&reply);
-    return request_finish_reply(self, handle, &outcome);
+    return request_finish_reply(request, handle, &outcome);
 }
 
-static int RequestBytes_getbuffer(RequestBytes* self, Py_buffer* view, int flags) {
-    static ucall_byte_t const empty_k[1] = {0};
-    void* const data = (void*)(self->bytes.data ? self->bytes.data : empty_k);
-    if (PyBuffer_FillInfo(view, (PyObject*)self, data, (Py_ssize_t)self->bytes.length, 1, flags) != 0) return -1;
-    ++self->request->exports;
-    return 0;
-}
+static char const doc_Server_release[] =                                                       //
+    "release(request, /) -> None\n"                                                            //
+    "\n"                                                                                       //
+    "Answers 500 at once for a request never replied to, rather than at its reply deadline.\n" //
+    "\n"                                                                                       //
+    "A reply `reply_begin` opened stays open, and `reply_end` still ends it.\n"                //
+    "\n"                                                                                       //
+    "Raises:\n"                                                                                //
+    "  BufferError: A view over the request's bytes is still alive.\n"                         //
+    "  Error: The request was already answered, with `Status.ALREADY_EXISTS`.\n"               //
+    "\n"                                                                                       //
+    "Example:\n"                                                                               //
+    "  >>> server.release(request)";
 
-static void RequestBytes_releasebuffer(RequestBytes* self, [[maybe_unused]] Py_buffer* view) {
-    --self->request->exports;
-}
-
-static void RequestBytes_dealloc(RequestBytes* self) {
-    Py_CLEAR(self->request);
-    PyObject_Free(self);
-}
-
-static PyBufferProcs RequestBytes_buffer = {(getbufferproc)RequestBytes_getbuffer,
-                                            (releasebufferproc)RequestBytes_releasebuffer};
-
-PyTypeObject RequestBytesType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.RequestBytes",
-    .tp_basicsize = sizeof(RequestBytes),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = "Bytes a request owns, behind a memoryview that refuses the request's reply while alive.",
-    .tp_dealloc = (destructor)RequestBytes_dealloc,
-    .tp_as_buffer = &RequestBytes_buffer,
-};
-
-/** A read-only memoryview of @p bytes inside @p request, counted among its exports while alive. */
-static PyObject* request_bytes_view(Request* request, ucall_bytes_view_t bytes) {
-    RequestBytes* const exporter = PyObject_New(RequestBytes, &RequestBytesType);
-    if (!exporter) return NULL;
-    exporter->request = (Request*)Py_NewRef(request);
-    exporter->bytes = bytes;
-    PyObject* const view = PyMemoryView_FromObject((PyObject*)exporter);
-    Py_DECREF(exporter);
-    return view;
-}
-
-static void RequestPart_dealloc(RequestPart* self) {
-    Py_CLEAR(self->name);
-    Py_CLEAR(self->content_type);
-    Py_CLEAR(self->data);
-    PyObject_Free(self);
-}
-
-static PyMemberDef RequestPart_members[] = {
-    {"name", Py_T_OBJECT_EX, offsetof(RequestPart, name), Py_READONLY, "The name from Content-Disposition."},
-    {"content_type", Py_T_OBJECT_EX, offsetof(RequestPart, content_type), Py_READONLY,
-     "The part's Content-Type, empty if absent."},
-    {"data", Py_T_OBJECT_EX, offsetof(RequestPart, data), Py_READONLY,
-     "A read-only memoryview of the payload, which refuses the request's reply while alive."},
-    {NULL, 0, 0, 0, NULL},
-};
-
-static char const doc_RequestPart[] =                                                              //
-    "One part of a `multipart/form-data` request body, from `Request.parts`.\n"                    //
-    "\n"                                                                                           //
-    "`data` views the received bytes without a copy and keeps the request alive, so the request\n" //
-    "refuses its reply until every such view is gone, as it does for views over `body`.\n"         //
-    "\n"                                                                                           //
-    "Example:\n"                                                                                   //
-    "  >>> @server.post(\"/upload\")\n"                                                            //
-    "  ... def upload(request: ucall.Request):\n"                                                  //
-    "  ...     return {part.name: len(part.data) for part in request.parts}";
-
-PyTypeObject RequestPartType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.RequestPart",
-    .tp_basicsize = sizeof(RequestPart),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_RequestPart,
-    .tp_dealloc = (destructor)RequestPart_dealloc,
-    .tp_members = RequestPart_members,
-};
-
-static PyObject* request_part_new(Request* request, ucall_bytes_view_t name, ucall_bytes_view_t content_type,
-                                  ucall_bytes_view_t data) {
-    RequestPart* const part = PyObject_New(RequestPart, &RequestPartType);
-    if (!part) return NULL;
-    part->name = ucall_py_text_to_object(name);
-    part->content_type = part->name ? ucall_py_text_to_object(content_type) : NULL;
-    part->data = part->content_type ? request_bytes_view(request, data) : NULL;
-    if (part->data) return (PyObject*)part;
-    Py_DECREF(part);
-    return NULL;
-}
-
-static PyObject* Request_get_parts(Request* self, [[maybe_unused]] void* closure) {
-    if (request_live(self) != 0) return NULL;
-    size_t const count = ucall_server_request_parts_count(self->server->handle, self->handle);
-    PyObject* const parts = PyTuple_New((Py_ssize_t)count);
-    for (size_t index = 0; parts && index != count; ++index) {
-        ucall_outcome_t outcome = {0};
-        ucall_bytes_view_t name = {0}, content_type = {0}, data = {0};
-        ucall_server_request_part_t extract = {self->server->handle, &outcome, self->handle, index, &name,
-                                               &content_type,        &data};
-        ucall_server_request_part(&extract);
-        PyObject* const part = ucall_py_raise_outcome(&outcome) == 0 ? request_part_new(self, name, content_type, data)
-                                                                     : NULL;
-        if (!part) {
-            Py_DECREF(parts);
-            return NULL;
-        }
-        PyTuple_SET_ITEM(parts, (Py_ssize_t)index, part);
-    }
-    return parts;
-}
-
-static PyObject* Request_get_path_segments(Request* self, [[maybe_unused]] void* closure) {
-    if (request_live(self) != 0) return NULL;
-    size_t const count = ucall_server_request_path_segments_count(self->server->handle, self->handle);
-    PyObject* const segments = PyTuple_New((Py_ssize_t)count);
-    for (size_t index = 0; segments && index != count; ++index) {
-        ucall_outcome_t outcome = {0};
-        ucall_bytes_view_t segment = {0};
-        ucall_server_request_path_segment_t extract = {self->server->handle, &outcome, self->handle, index, &segment};
-        ucall_server_request_path_segment(&extract);
-        PyObject* const bytes = ucall_py_raise_outcome(&outcome) == 0
-                                    ? PyBytes_FromStringAndSize((char const*)segment.data, (Py_ssize_t)segment.length)
-                                    : NULL;
-        if (!bytes) {
-            Py_DECREF(segments);
-            return NULL;
-        }
-        PyTuple_SET_ITEM(segments, (Py_ssize_t)index, bytes);
-    }
-    return segments;
-}
-
-static char const doc_Request_detach[] =                                                         //
-    "detach() -> DetachedRequest\n"                                                              //
-    "\n"                                                                                         //
-    "Hands the request to another thread, the one way to the verbs whose replies may defer.\n"   //
-    "\n"                                                                                         //
-    "The `DetachedRequest` owns the request from then on, and this object answers nothing. A\n"  //
-    "`Deferred` waits when released, and a wait on the polling thread would wait for the loop\n" //
-    "running it, so pass the detached request to a worker rather than replying here.\n"          //
-    "\n"                                                                                         //
-    "Raises:\n"                                                                                  //
-    "  BufferError: A view over `body` or a part is still alive.\n"                              //
-    "  Error: The request was already answered or detached, with `Status.ALREADY_EXISTS`.\n"     //
-    "\n"                                                                                         //
-    "Example:\n"                                                                                 //
-    "  >>> @server.get(\"/videos/{name}\")\n"                                                    //
-    "  ... def video(request: ucall.Request):\n"                                                 //
-    "  ...     workers.submit(send_video, request.detach(), request.path_parameter(\"name\"))";
-
-static PyObject* Request_detach(Request* self, [[maybe_unused]] PyObject* unused) {
+static PyObject* Server_release(Server* self, PyObject* object) {
+    Request* const request = server_request(self, object);
+    if (!request) return NULL;
+    // The library leaves a begun stream to its end, which needs the handle kept.
+    if (request->appended) Py_RETURN_NONE;
     ucall_bytes_view_t own;
-    if (request_claim_reply(self, NULL, &own) != 0) return NULL;
-    ucall_received_http_request_t const handle = request_take(self);
+    if (request_claim_reply(request, NULL, &own) != 0) return NULL;
+    ucall_received_http_request_t const handle = request_take(request);
     if (!handle) return request_raise_replied();
-    PyObject* const detached = request_new(self->server, handle, &DetachedRequestType);
-    if (!detached) request_restore(self, handle);
-    return detached;
+    ucall_status_t const released = ucall_server_release(self->handle, handle);
+    if (released == ucall_status_success_k || released == ucall_status_connection_closed_k) Py_RETURN_NONE;
+    if (released == ucall_status_uninitialized_k) request_restore(request, handle);
+    return ucall_py_raise_status(released, "the request could not be released");
 }
 
 #pragma endregion Requests
@@ -1221,7 +1356,9 @@ static PyObject* Request_detach(Request* self, [[maybe_unused]] PyObject* unused
 static int range_field_from_object(PyObject* object, char const* field, uint64_t* output) {
     if (!object) return 0;
     if (!PyLong_Check(object)) {
-        PyErr_Format(PyExc_TypeError, "'%s' must be a non-negative int, got %s", field, Py_TYPE(object)->tp_name);
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(object));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'%s' must be a non-negative int, got %U", field, type_name);
+        Py_XDECREF(type_name);
         return -1;
     }
     unsigned long long const value = PyLong_AsUnsignedLongLong(object);
@@ -1230,23 +1367,24 @@ static int range_field_from_object(PyObject* object, char const* field, uint64_t
     return 0;
 }
 
-static char const doc_File[] =                                                                   //
-    "File(descriptor, offset=0, length=0)\n"                                                     //
-    "\n"                                                                                         //
-    "A byte range of a file the caller opened, as one part of `DetachedRequest.reply_parts`.\n"  //
-    "\n"                                                                                         //
-    "The event loop reads it unbuffered after the call returns, so the reply defers, and the\n"  //
-    "`Deferred` keeps this part, and through it a file object, alive until it is final. UCall\n" //
-    "never closes the descriptor.\n"                                                             //
-    "\n"                                                                                         //
-    "Args:\n"                                                                                    //
-    "  descriptor (int | HasFileno): A regular file opened with `os.O_DIRECT`, or an object\n"   //
-    "    whose `fileno()` answers one.\n"                                                        //
-    "  offset (int, optional): The range's first byte. Defaults to 0.\n"                         //
-    "  length (int, optional): The range's byte count; 0 sends through the end of the file.\n"   //
-    "\n"                                                                                         //
-    "Example:\n"                                                                                 //
-    "  >>> part = ucall.File(os.open(\"/srv/videos/intro.mp4\", os.O_RDONLY | os.O_DIRECT))";
+static char const doc_File[] =                                                                     //
+    "File(descriptor, offset=0, length=0)\n"                                                       //
+    "\n"                                                                                           //
+    "A byte range of a file the caller opened, as one part of `Server.reply_vectored`.\n"          //
+    "\n"                                                                                           //
+    "The event loop reads it unbuffered after the call returns, so the reply defers, and the\n"    //
+    "`Deferred` keeps this part, and through it a file object, alive until it is final. UCall\n"   //
+    "never closes the descriptor.\n"                                                               //
+    "\n"                                                                                           //
+    "Args:\n"                                                                                      //
+    "  descriptor (int | HasFileno): A regular file, or an object whose `fileno()` answers one.\n" //
+    "    Queuing the part switches the shared open file description to unbuffered, blocking\n"     //
+    "    reads: `O_DIRECT` on Linux and FreeBSD, `F_NOCACHE` on macOS; Windows reopens it.\n"      //
+    "  offset (int, optional): The range's first byte. Defaults to 0.\n"                           //
+    "  length (int, optional): The range's byte count; 0 sends through the end of the file.\n"     //
+    "\n"                                                                                           //
+    "Example:\n"                                                                                   //
+    "  >>> part = ucall.File(os.open(\"/srv/videos/intro.mp4\", os.O_RDONLY))";
 
 static PyObject* File_new(PyTypeObject* type, PyObject* positional, PyObject* keywords) {
     PyObject *descriptor = NULL, *offset = NULL, *length = NULL;
@@ -1257,7 +1395,7 @@ static PyObject* File_new(PyTypeObject* type, PyObject* positional, PyObject* ke
     if (range.file_descriptor < 0 || range_field_from_object(offset, "offset", &range.offset) != 0 ||
         range_field_from_object(length, "length", &range.length) != 0)
         return NULL;
-    File* const self = (File*)type->tp_alloc(type, 0);
+    File* const self = (File*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!self) return NULL;
     self->descriptor = Py_NewRef(descriptor);
     self->range = range;
@@ -1265,8 +1403,10 @@ static PyObject* File_new(PyTypeObject* type, PyObject* positional, PyObject* ke
 }
 
 static void File_dealloc(File* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     Py_CLEAR(self->descriptor);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static PyMemberDef File_members[] = {
@@ -1276,20 +1416,27 @@ static PyMemberDef File_members[] = {
     {NULL, 0, 0, 0, NULL},
 };
 
-PyTypeObject FileType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.File",
-    .tp_basicsize = sizeof(File),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_File,
-    .tp_new = File_new,
-    .tp_dealloc = (destructor)File_dealloc,
-    .tp_members = File_members,
+static PyType_Slot File_slots[] = {
+    {Py_tp_doc, (void*)doc_File},
+    {Py_tp_new, (void*)File_new},
+    {Py_tp_dealloc, (void*)File_dealloc},
+    {Py_tp_members, File_members},
+    {0, NULL},
 };
+
+PyType_Spec FileSpec = {
+    .name = "ucall.File",
+    .basicsize = sizeof(File),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = File_slots,
+};
+
+PyTypeObject* FileType = NULL;
 
 static char const doc_Path[] =                                                                     //
     "Path(directory, path, offset=0, length=0)\n"                                                  //
     "\n"                                                                                           //
-    "A byte range of a file beneath a reply directory, as one part of `reply_parts`.\n"            //
+    "A byte range of a file beneath a reply directory, as one part of `reply_vectored`.\n"         //
     "\n"                                                                                           //
     "The event loop opens it unbuffered beneath the directory and closes it once sent, so the\n"   //
     "reply defers. Absolute paths, \"..\" and any resolution leaving the directory are refused.\n" //
@@ -1319,7 +1466,7 @@ static PyObject* Path_new(PyTypeObject* type, PyObject* positional, PyObject* ke
     PyObject* const name = PyOS_FSPath(path);
     if (!name) return NULL;
     Path* const self = ucall_py_text_from_object(name, "path", &range.relative_path) == 0
-                           ? (Path*)type->tp_alloc(type, 0)
+                           ? (Path*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0)
                            : NULL;
     if (!self) {
         Py_DECREF(name);
@@ -1331,8 +1478,10 @@ static PyObject* Path_new(PyTypeObject* type, PyObject* positional, PyObject* ke
 }
 
 static void Path_dealloc(Path* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     Py_CLEAR(self->path);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static PyMemberDef Path_members[] = {
@@ -1344,21 +1493,28 @@ static PyMemberDef Path_members[] = {
     {NULL, 0, 0, 0, NULL},
 };
 
-PyTypeObject PathType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Path",
-    .tp_basicsize = sizeof(Path),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_Path,
-    .tp_new = Path_new,
-    .tp_dealloc = (destructor)Path_dealloc,
-    .tp_members = Path_members,
+static PyType_Slot Path_slots[] = {
+    {Py_tp_doc, (void*)doc_Path},
+    {Py_tp_new, (void*)Path_new},
+    {Py_tp_dealloc, (void*)Path_dealloc},
+    {Py_tp_members, Path_members},
+    {0, NULL},
 };
+
+PyType_Spec PathSpec = {
+    .name = "ucall.Path",
+    .basicsize = sizeof(Path),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Path_slots,
+};
+
+PyTypeObject* PathType = NULL;
 
 static char const doc_Memory[] =                                                                   //
     "Memory(buffer)\n"                                                                             //
     "\n"                                                                                           //
-    "A buffer the event loop sends in place, as one part of `DetachedRequest.reply_parts` or\n"    //
-    "`ReplyStream.append`.\n"                                                                      //
+    "A buffer the event loop sends in place, as one part of `Server.reply_vectored` or\n"          //
+    "`Server.reply_append`.\n"                                                                     //
     "\n"                                                                                           //
     "In plaintext the loop sends from the buffer after the call returns, without copying where\n"  //
     "the kernel allows, so the reply defers, and the `Deferred` keeps this part, and through it\n" //
@@ -1375,7 +1531,7 @@ static PyObject* Memory_new(PyTypeObject* type, PyObject* positional, PyObject* 
     PyObject* buffer = NULL;
     ucall_py_argument_t const arguments[] = {{"buffer", &buffer}};
     if (ucall_py_parse_tuple("Memory", positional, keywords, 1, 1, arguments, 1) != 0) return NULL;
-    Memory* const self = (Memory*)type->tp_alloc(type, 0);
+    Memory* const self = (Memory*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!self) return NULL;
     if (PyObject_GetBuffer(buffer, &self->view, PyBUF_SIMPLE) != 0) {
         self->view.obj = NULL;
@@ -1386,8 +1542,10 @@ static PyObject* Memory_new(PyTypeObject* type, PyObject* positional, PyObject* 
 }
 
 static void Memory_dealloc(Memory* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     if (self->view.obj) PyBuffer_Release(&self->view);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static PyMemberDef Memory_members[] = {
@@ -1396,15 +1554,22 @@ static PyMemberDef Memory_members[] = {
     {NULL, 0, 0, 0, NULL},
 };
 
-PyTypeObject MemoryType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Memory",
-    .tp_basicsize = sizeof(Memory),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_Memory,
-    .tp_new = Memory_new,
-    .tp_dealloc = (destructor)Memory_dealloc,
-    .tp_members = Memory_members,
+static PyType_Slot Memory_slots[] = {
+    {Py_tp_doc, (void*)doc_Memory},
+    {Py_tp_new, (void*)Memory_new},
+    {Py_tp_dealloc, (void*)Memory_dealloc},
+    {Py_tp_members, Memory_members},
+    {0, NULL},
 };
+
+PyType_Spec MemorySpec = {
+    .name = "ucall.Memory",
+    .basicsize = sizeof(Memory),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Memory_slots,
+};
+
+PyTypeObject* MemoryType = NULL;
 
 /** The parts one reply call lays out on the stack, past which it takes them from the heap. */
 enum { inline_reply_parts_k = 16 };
@@ -1412,7 +1577,7 @@ enum { inline_reply_parts_k = 16 };
 /** The parts one reply call reads: the C array, and the buffer of each bytes part. */
 typedef struct reply_parts_t {
 
-    /** The fast sequence of parts, keeping each alive for the call. */
+    /** The tuple of parts, keeping each alive for the call. */
     PyObject* sequence;
 
     /** One part per entry of @c sequence, @c inline_parts or on the heap. */
@@ -1447,9 +1612,10 @@ static int reply_parts_from_object(PyObject* object, reply_parts_t* source) {
     source->parts = source->inline_parts;
     source->buffers = source->inline_buffers;
     source->count = source->deferring_count = 0;
-    source->sequence = PySequence_Fast(object, "'parts' must be a sequence of bytes-like objects, Files and Paths");
+    // A snapshot, so a list mutated meanwhile, even by a part's buffer export, cannot free a part.
+    source->sequence = PySequence_Tuple(object);
     if (!source->sequence) return -1;
-    size_t const count = (size_t)PySequence_Fast_GET_SIZE(source->sequence);
+    size_t const count = (size_t)PyTuple_Size(source->sequence);
     if (count > inline_reply_parts_k) {
         source->parts = PyMem_Calloc(count, sizeof(ucall_reply_part_t));
         source->buffers = PyMem_Calloc(count, sizeof(Py_buffer));
@@ -1460,21 +1626,21 @@ static int reply_parts_from_object(PyObject* object, reply_parts_t* source) {
         }
     }
     for (; source->count != count; ++source->count) {
-        PyObject* const item = PySequence_Fast_GET_ITEM(source->sequence, (Py_ssize_t)source->count);
+        PyObject* const item = PyTuple_GetItem(source->sequence, (Py_ssize_t)source->count);
         ucall_reply_part_t* const part = &source->parts[source->count];
         Py_buffer* const buffer = &source->buffers[source->count];
         buffer->obj = NULL;
-        if (Py_IS_TYPE(item, &FileType)) {
+        if (Py_IS_TYPE(item, FileType)) {
             part->kind = ucall_reply_part_file_k;
             part->data.file = ((File*)item)->range;
             ++source->deferring_count;
         }
-        else if (Py_IS_TYPE(item, &PathType)) {
+        else if (Py_IS_TYPE(item, PathType)) {
             part->kind = ucall_reply_part_path_k;
             part->data.path = ((Path*)item)->range;
             ++source->deferring_count;
         }
-        else if (Py_IS_TYPE(item, &MemoryType)) {
+        else if (Py_IS_TYPE(item, MemoryType)) {
             Py_buffer const* const view = &((Memory*)item)->view;
             part->kind = ucall_reply_part_memory_k;
             part->data.memory = (ucall_bytes_view_t) {view->buf, (size_t)view->len};
@@ -1496,9 +1662,9 @@ static int reply_parts_from_object(PyObject* object, reply_parts_t* source) {
 /** Appends every @c File and @c Memory part of @p source to @p files, which keeps them until the
  *  reply is final. */
 static int reply_parts_keep_files(reply_parts_t const* source, PyObject* files) {
-    for (size_t index = 0; index != source->count; ++index) {
-        PyObject* const item = PySequence_Fast_GET_ITEM(source->sequence, (Py_ssize_t)index);
-        bool const kept = Py_IS_TYPE(item, &FileType) || Py_IS_TYPE(item, &MemoryType);
+    for (Py_ssize_t index = 0; index != (Py_ssize_t)source->count; ++index) {
+        PyObject* const item = PyTuple_GetItem(source->sequence, index);
+        bool const kept = Py_IS_TYPE(item, FileType) || Py_IS_TYPE(item, MemoryType);
         if (kept && PyList_Append(files, item) != 0) return -1;
     }
     return 0;
@@ -1510,7 +1676,7 @@ static int reply_parts_keep_files(reply_parts_t const* source, PyObject* files) 
 
 /** A @c Deferred keeping @p files, its outcome final until a reply call takes its address. */
 static Deferred* deferred_new(PyObject* files) {
-    Deferred* const deferred = PyObject_New(Deferred, &DeferredType);
+    Deferred* const deferred = PyObject_New(Deferred, DeferredType);
     if (!deferred) return NULL;
     deferred->outcome = (ucall_outcome_t) {0};
     deferred->files = Py_NewRef(files);
@@ -1518,12 +1684,14 @@ static Deferred* deferred_new(PyObject* files) {
 }
 
 static void Deferred_dealloc(Deferred* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     // The event loop writes the outcome and reads the files until final, so both outlive that.
     Py_BEGIN_ALLOW_THREADS;
     ucall_outcome_wait(&self->outcome);
     Py_END_ALLOW_THREADS;
     Py_CLEAR(self->files);
-    PyObject_Free(self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static char const doc_Deferred_status[] =                                      //
@@ -1588,8 +1756,6 @@ static PyObject* Deferred_await(Deferred* self) {
     return awaiting;
 }
 
-static PyAsyncMethods Deferred_async = {.am_await = (unaryfunc)Deferred_await};
-
 static PyGetSetDef Deferred_getset[] = {
     {"status", (getter)Deferred_status, NULL, doc_Deferred_status, NULL},
     {NULL, NULL, NULL, NULL, NULL},
@@ -1600,71 +1766,95 @@ static PyMethodDef Deferred_methods[] = {
     {NULL, NULL, 0, NULL},
 };
 
-static char const doc_Deferred[] =                                                                    //
-    "A reply still sending file or path parts, from `reply_parts` or `ReplyStream.end`.\n"            //
-    "\n"                                                                                              //
-    "It owns the reply's outcome and keeps the `File` parts it reads alive until the outcome is\n"    //
-    "final. `await` it in a coroutine, or call `wait()`; released unfinished, it waits, so keep it\n" //
-    "off the polling thread, as `Request.detach` does.\n"                                             //
-    "\n"                                                                                              //
-    "Example:\n"                                                                                      //
-    "  >>> deferred = detached.reply_parts([b\"--frame\\r\\n\", ucall.Path(0, \"intro.mp4\")])\n"     //
-    "  >>> deferred.wait()  # or: await deferred";
+static char const doc_Deferred[] =                                                                      //
+    "A reply's outcome, from `Server.reply_vectored` or `Server.reply_begin`.\n"                        //
+    "\n"                                                                                                //
+    "It keeps the `Memory` and `File` parts the loop reads alive until the outcome is final.\n"         //
+    "`await` it in a coroutine running between polling rounds, or call `wait()` off the polling\n"      //
+    "thread; released unfinished, it waits, so never drop a pending one inside a handler.\n"            //
+    "\n"                                                                                                //
+    "Example:\n"                                                                                        //
+    "  >>> sent = server.reply_vectored(request, [b\"--frame\\r\\n\", ucall.Path(0, \"intro.mp4\")])\n" //
+    "  >>> await sent  # or, off the polling thread: sent.wait()";
 
-PyTypeObject DeferredType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Deferred",
-    .tp_basicsize = sizeof(Deferred),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_Deferred,
-    .tp_dealloc = (destructor)Deferred_dealloc,
-    .tp_as_async = &Deferred_async,
-    .tp_methods = Deferred_methods,
-    .tp_getset = Deferred_getset,
+static PyType_Slot Deferred_slots[] = {
+    {Py_tp_doc, (void*)doc_Deferred},  {Py_tp_dealloc, (void*)Deferred_dealloc}, {Py_am_await, (void*)Deferred_await},
+    {Py_tp_methods, Deferred_methods}, {Py_tp_getset, Deferred_getset},          {0, NULL},
 };
+
+PyType_Spec DeferredSpec = {
+    .name = "ucall.Deferred",
+    .basicsize = sizeof(Deferred),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = Deferred_slots,
+};
+
+PyTypeObject* DeferredType = NULL;
 
 #pragma endregion Deferred Replies
 
-#pragma region Detached Requests
+#pragma region Vectored Replies
 
-static char const doc_DetachedRequest_reply_parts[] =                                                  //
-    "reply_parts(parts, status=200, headers=()) -> Deferred | None\n"                                  //
-    "\n"                                                                                               //
-    "Answers the request, once, with `parts` concatenated into the body.\n"                            //
-    "\n"                                                                                               //
-    "Bytes-like parts are copied before the call returns, and the reply is then final. A `Memory`\n"   //
-    "part is sent in place afterwards, and its reply defers until the kernel let go of it. A `File`\n" //
-    "or `Path` part is read by the event loop afterwards, sized first so Content-Length is\n"          //
-    "measured, and its reply defers: one failing before the head replaces the reply with 404 or\n"     //
-    "416, and one failing after it resets the connection.\n"                                           //
-    "\n"                                                                                               //
-    "Args:\n"                                                                                          //
-    "  parts (Sequence[Buffer | Memory | File | Path]): The body, in order.\n"                         //
-    "  status (int, optional): The HTTP status. Defaults to 200.\n"                                    //
-    "  headers (Sequence[str | bytes], optional): \"name: value\" lines; the server adds\n"            //
-    "    Content-Length, Date and Server itself.\n"                                                    //
-    "\n"                                                                                               //
-    "Returns:\n"                                                                                       //
-    "  Deferred | None: The `Deferred` of a reply with file or path parts, which may already be\n"     //
-    "    final, or None for bytes alone, final on return.\n"                                           //
-    "\n"                                                                                               //
-    "Raises:\n"                                                                                        //
-    "  BufferError: A view over the request's bytes is still alive.\n"                                 //
-    "  Error: A refused part, such as a socket for a file, or a request already\n"                     //
-    "    answered, with `Status.ALREADY_EXISTS`.\n"                                                    //
-    "\n"                                                                                               //
-    "Example:\n"                                                                                       //
-    "  >>> deferred = detached.reply_parts([b\"--frame\\r\\n\", ucall.Path(0, \"intro.mp4\")])\n"      //
-    "  >>> deferred.wait()  # or: await deferred";
+/** Hands @p deferred back once its reply took @p handle, or raises the refusal that queued
+ *  nothing, giving the handle back, or the answer its loop already sent past the deadline. */
+static PyObject* request_defer_reply(Request* self, ucall_received_http_request_t handle, Deferred* deferred) {
+    if (handle) request_restore(self, handle);
+    else if (ucall_outcome_status(&deferred->outcome) != ucall_status_already_exists_k)
+        return Py_NewRef((PyObject*)deferred);
+    ucall_py_raise_outcome(&deferred->outcome);
+    return NULL;
+}
 
-static PyObject* DetachedRequest_reply_parts(Request* self, PyObject* const* values, Py_ssize_t count,
-                                             PyObject* names) {
-    PyObject *parts = NULL, *status = NULL, *headers = NULL;
-    ucall_py_argument_t const arguments[] = {{"parts", &parts}, {"status", &status}, {"headers", &headers}};
-    if (ucall_py_parse_fast("reply_parts", values, count, names, 1, 3, arguments, 3) != 0) return NULL;
-    size_t http_status = ucall_http_status_ok_k;
+/** The request a reply verb answers with @p status, refusing one it may not answer yet. */
+static Request* server_reply_head(Server* self, PyObject* object, PyObject* status, ucall_http_status_t* http_status) {
+    Request* const request = server_request(self, object);
     ucall_bytes_view_t own;
-    if (ucall_py_size_from_object(status, "status", &http_status) != 0 || request_claim_reply(self, NULL, &own) != 0)
+    if (!request || http_status_from_object(status, http_status) != 0 || request_claim_reply(request, NULL, &own) != 0)
         return NULL;
+    return request;
+}
+
+static char const doc_Server_reply_vectored[] =                                                         //
+    "reply_vectored(request, parts, status=200, headers=()) -> Deferred\n"                              //
+    "\n"                                                                                                //
+    "Answers the request, once, with `parts` concatenated into the body.\n"                             //
+    "\n"                                                                                                //
+    "Bytes-like parts are copied before the call returns, and the reply is then final. A `Memory`\n"    //
+    "part is sent in place afterwards, and its reply defers until the kernel let go of it. A `File`\n"  //
+    "or `Path` part is read by the event loop afterwards, sized first so Content-Length is\n"           //
+    "measured, and its reply defers: one failing before the head replaces the reply with 404 or\n"      //
+    "416, and one failing after it resets the connection.\n"                                            //
+    "\n"                                                                                                //
+    "Args:\n"                                                                                           //
+    "  request (Request): The request to answer.\n"                                                     //
+    "  parts (Sequence[Buffer | Memory | File | Path]): The body, in order.\n"                          //
+    "  status (int, optional): The HTTP status. Defaults to 200.\n"                                     //
+    "  headers (Sequence[str | bytes], optional): \"name: value\" lines; the server adds\n"             //
+    "    Content-Length, Date and Server itself.\n"                                                     //
+    "\n"                                                                                                //
+    "Returns:\n"                                                                                        //
+    "  Deferred: The reply's outcome, final at once for bytes alone, which keeps the `Memory` and\n"    //
+    "    `File` parts alive until it is final.\n"                                                       //
+    "\n"                                                                                                //
+    "Raises:\n"                                                                                         //
+    "  BufferError: A view over the request's bytes is still alive.\n"                                  //
+    "  Error: A refused part, such as a socket for a file, or a request already\n"                      //
+    "    answered, with `Status.ALREADY_EXISTS`.\n"                                                     //
+    "\n"                                                                                                //
+    "Example:\n"                                                                                        //
+    "  >>> sent = server.reply_vectored(request, [b\"--frame\\r\\n\", ucall.Path(0, \"intro.mp4\")])\n" //
+    "  >>> await sent  # or, off the polling thread: sent.wait()";
+
+static PyObject* Server_reply_vectored(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+    PyObject *object = NULL, *parts = NULL, *status = NULL, *headers = NULL;
+    ucall_py_argument_t const arguments[] = {{"request", &object},
+                                             {"parts", &parts},
+                                             {"status", &status},
+                                             {"headers", &headers}};
+    if (ucall_py_parse_fast("reply_vectored", values, count, names, 2, 4, arguments, 4) != 0) return NULL;
+    ucall_http_status_t http_status = ucall_http_status_ok_k;
+    Request* const request = server_reply_head(self, object, status, &http_status);
+    if (!request) return NULL;
     ucall_py_header_lines_t lines;
     if (ucall_py_header_lines_from_object(headers, &lines) != 0) return NULL;
     reply_parts_t source;
@@ -1672,255 +1862,159 @@ static PyObject* DetachedRequest_reply_parts(Request* self, PyObject* const* val
         ucall_py_header_lines_release(&lines);
         return NULL;
     }
-    // Memory-only replies are final on return, so only file and path parts need an outcome
-    // on the heap.
-    PyObject* const files = source.deferring_count ? PyList_New(0) : NULL;
+    PyObject* const files = PyList_New(0);
     Deferred* const deferred = files && reply_parts_keep_files(&source, files) == 0 ? deferred_new(files) : NULL;
     Py_XDECREF(files);
     PyObject* answer = NULL;
-    ucall_received_http_request_t handle = deferred || !source.deferring_count ? request_take(self) : NULL;
+    ucall_received_http_request_t handle = deferred ? request_take(request) : NULL;
     if (handle) {
-        ucall_outcome_t final = {0};
-        ucall_outcome_t* const outcome = deferred ? &deferred->outcome : &final;
         ucall_server_reply_vectored_t reply = {
-            self->server->handle, outcome,     &handle,      (ucall_http_status_t)http_status,
-            lines.views,          lines.count, source.parts, source.count,
+            self->handle, &deferred->outcome, &handle,      http_status,
+            lines.views,  lines.count,        source.parts, source.count,
         };
         ucall_server_reply_vectored(&reply);
-        answer = deferred ? request_defer_reply(self, handle, deferred) : request_finish_reply(self, handle, &final);
+        answer = request_defer_reply(request, handle, deferred);
     }
-    else if (deferred || !source.deferring_count) request_raise_replied();
+    else if (deferred) request_raise_replied();
     reply_parts_release(&source);
     ucall_py_header_lines_release(&lines);
-    Py_XDECREF(deferred);
+    Py_XDECREF((PyObject*)deferred);
     return answer;
 }
 
-static char const doc_DetachedRequest_reply_stream[] =                                             //
-    "reply_stream(status=200, headers=()) -> ReplyStream\n"                                        //
-    "\n"                                                                                           //
-    "Answers the request with a body sent in parts, emitting the status line and headers now.\n"   //
-    "\n"                                                                                           //
-    "The body is chunked for HTTP/1.1 peers, unless `headers` declare Content-Length, which the\n" //
-    "parts must then sum to. A peer that left already ends the reply and raises it.\n"             //
-    "\n"                                                                                           //
-    "Args:\n"                                                                                      //
-    "  status (int, optional): The HTTP status. Defaults to 200.\n"                                //
-    "  headers (Sequence[str | bytes], optional): \"name: value\" lines.\n"                        //
-    "\n"                                                                                           //
-    "Returns:\n"                                                                                   //
-    "  ReplyStream: The open reply, which owns the request from then on.\n"                        //
-    "\n"                                                                                           //
-    "Raises:\n"                                                                                    //
-    "  BufferError: A view over the request's bytes is still alive.\n"                             //
-    "  Error: A malformed header, or a request already answered, with `Status.ALREADY_EXISTS`.\n"  //
-    "\n"                                                                                           //
-    "Example:\n"                                                                                   //
-    "  >>> stream = detached.reply_stream(headers=(\"content-type: text/event-stream\",))\n"       //
-    "  >>> stream.append([b\"data: 1\\n\\n\"])\n"                                                  //
-    "  >>> stream.end()";
+static char const doc_Server_reply_begin[] =                                                         //
+    "reply_begin(request, status=200, headers=()) -> Deferred\n"                                     //
+    "\n"                                                                                             //
+    "Answers the request with a body sent in parts, emitting the status line and headers now.\n"     //
+    "\n"                                                                                             //
+    "The body is chunked for HTTP/1.1 peers, unless `headers` declare Content-Length, which the\n"   //
+    "parts must then sum to. `reply_append` queues the parts, and `reply_end` completes it.\n"       //
+    "\n"                                                                                             //
+    "Args:\n"                                                                                        //
+    "  request (Request): The request to answer.\n"                                                  //
+    "  status (int, optional): The HTTP status. Defaults to 200.\n"                                  //
+    "  headers (Sequence[str | bytes], optional): \"name: value\" lines.\n"                          //
+    "\n"                                                                                             //
+    "Returns:\n"                                                                                     //
+    "  Deferred: The reply's outcome, final once its last part is sent after `reply_end`, or once\n" //
+    "    a cut, the reply deadline or a stop ended it; it keeps the appended `Memory` and `File`\n"  //
+    "    parts alive until then.\n"                                                                  //
+    "\n"                                                                                             //
+    "Raises:\n"                                                                                      //
+    "  BufferError: A view over the request's bytes is still alive.\n"                               //
+    "  Error: A malformed header, a peer that left, which consumes the request, or a request\n"      //
+    "    already answered, with `Status.ALREADY_EXISTS`.\n"                                          //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> sent = server.reply_begin(request, headers=(\"content-type: text/event-stream\",))\n"     //
+    "  >>> server.reply_append(request, [b\"data: 1\\n\\n\"])\n"                                     //
+    "  >>> server.reply_end(request)\n"                                                              //
+    "  >>> await sent";
 
-static PyObject* DetachedRequest_reply_stream(Request* self, PyObject* const* values, Py_ssize_t count,
-                                              PyObject* names) {
-    PyObject *status = NULL, *headers = NULL;
-    ucall_py_argument_t const arguments[] = {{"status", &status}, {"headers", &headers}};
-    if (ucall_py_parse_fast("reply_stream", values, count, names, 0, 2, arguments, 2) != 0) return NULL;
-    size_t http_status = ucall_http_status_ok_k;
-    ucall_bytes_view_t own;
-    if (ucall_py_size_from_object(status, "status", &http_status) != 0 || request_claim_reply(self, NULL, &own) != 0)
-        return NULL;
+static PyObject* Server_reply_begin(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+    PyObject *object = NULL, *status = NULL, *headers = NULL;
+    ucall_py_argument_t const arguments[] = {{"request", &object}, {"status", &status}, {"headers", &headers}};
+    if (ucall_py_parse_fast("reply_begin", values, count, names, 1, 3, arguments, 3) != 0) return NULL;
+    ucall_http_status_t http_status = ucall_http_status_ok_k;
+    Request* const request = server_reply_head(self, object, status, &http_status);
+    if (!request) return NULL;
     ucall_py_header_lines_t lines;
     if (ucall_py_header_lines_from_object(headers, &lines) != 0) return NULL;
-    ReplyStream* const stream = PyObject_New(ReplyStream, &ReplyStreamType);
-    if (stream) {
-        stream->handle = NULL;
-        stream->server = (Server*)Py_NewRef(self->server);
-        stream->files = PyList_New(0);
-        stream->deferring_count = 0;
-    }
-    PyObject* opened = NULL;
-    ucall_received_http_request_t handle = stream && stream->files ? request_take(self) : NULL;
+    PyObject* const files = PyList_New(0);
+    Deferred* const deferred = files ? deferred_new(files) : NULL;
+    ucall_received_http_request_t handle = deferred ? request_take(request) : NULL;
+    PyObject* answer = NULL;
     if (handle) {
-        ucall_outcome_t outcome = {0};
         ucall_server_reply_begin_t begin = {
-            self->server->handle, &outcome, &handle, (ucall_http_status_t)http_status, lines.views, lines.count,
+            self->handle, &deferred->outcome, &handle, http_status, lines.views, lines.count,
         };
         ucall_server_reply_begin(&begin);
-        // A closed connection ended the reply and took the request, which a refusal leaves.
-        if (ucall_outcome_status(&outcome) == ucall_status_success_k) {
-            stream->handle = handle;
-            opened = Py_NewRef((PyObject*)stream);
+        // A begun reply keeps its handle for the appends and the end; a closed connection took it.
+        if (handle) request_restore(request, handle);
+        ucall_status_t const begun = ucall_outcome_status(&deferred->outcome);
+        if (begun == ucall_status_success_k || begun == ucall_status_deferred_k) {
+            Py_XDECREF(request->appended);
+            request->appended = Py_NewRef(files);
+            answer = Py_NewRef((PyObject*)deferred);
         }
-        else {
-            if (handle) request_restore(self, handle);
-            ucall_py_raise_outcome(&outcome);
-        }
+        else ucall_py_raise_outcome(&deferred->outcome);
     }
-    else if (stream && stream->files) request_raise_replied();
+    else if (deferred) request_raise_replied();
     ucall_py_header_lines_release(&lines);
-    Py_XDECREF(stream);
-    return opened;
+    Py_XDECREF((PyObject*)deferred);
+    Py_XDECREF(files);
+    return answer;
 }
 
-static char const doc_DetachedRequest_body_chunks[] =                                               //
-    "body_chunks() -> BodyChunks\n"                                                                 //
+static char const doc_Server_reply_append[] =                                                       //
+    "reply_append(request, parts, /) -> None\n"                                                     //
     "\n"                                                                                            //
-    "Iterates the request body as it arrives, each chunk the bytes decoded since the last pull.\n"  //
+    "Queues `parts` on a reply `reply_begin` opened, after the ones before, all of them or none.\n" //
     "\n"                                                                                            //
-    "Each chunk is a read-only memoryview valid until the next pull, which releases it, and a\n"    //
-    "pull waits for bytes without the interpreter lock. On a buffered endpoint the first chunk\n"   //
-    "is the whole body.\n"                                                                          //
+    "Bytes-like parts are copied before the call returns; `Memory` and `File` parts stay alive\n"   //
+    "with the `Deferred` of `reply_begin` until it is final.\n"                                     //
     "\n"                                                                                            //
-    "Returns:\n"                                                                                    //
-    "  BodyChunks: The iterator, ending once the body did.\n"                                       //
+    "Args:\n"                                                                                       //
+    "  request (Request): The request whose reply began.\n"                                         //
+    "  parts (Sequence[Buffer | Memory | File | Path]): The next parts of the body.\n"              //
     "\n"                                                                                            //
     "Raises:\n"                                                                                     //
-    "  BufferError: From a pull, while a view derived from the last chunk is still alive.\n"        //
-    "  Error: From a pull, `Status.CONNECTION_CLOSED` or `Status.MALFORMED` for a body cut short\n" //
-    "    or badly framed, or `Status.WOULD_BLOCK` on the polling thread with nothing decoded.\n"    //
+    "  Error: `Status.WOULD_BLOCK` while the peer lags, to retry once it caught up, or\n"           //
+    "    `Status.CONNECTION_CLOSED` once it left; nothing was queued either way.\n"                 //
     "\n"                                                                                            //
     "Example:\n"                                                                                    //
-    "  >>> async for chunk in detached.body_chunks():  # or: for chunk in detached.body_chunks()\n" //
-    "  ...     digest.update(chunk)";
+    "  >>> server.reply_append(request, [b\"data: \", payload, b\"\\n\\n\"])";
 
-static PyObject* DetachedRequest_body_chunks(Request* self, [[maybe_unused]] PyObject* unused) {
-    if (request_live(self) != 0) return NULL;
-    BodyChunks* const chunks = PyObject_New(BodyChunks, &BodyChunksType);
-    if (!chunks) return NULL;
-    chunks->request = (Request*)Py_NewRef(self);
-    chunks->chunk = NULL;
-    chunks->outcome = (ucall_outcome_t) {0};
-    chunks->data = (ucall_bytes_view_t) {0};
-    return (PyObject*)chunks;
-}
-
-#pragma endregion Detached Requests
-
-#pragma region Reply Streams
-
-static void ReplyStream_dealloc(ReplyStream* self) {
-    if (self->handle) {
-        ucall_outcome_t outcome = {0};
-        ucall_server_reply_end_t end = {self->server->handle, &outcome, &self->handle};
-        ucall_server_reply_end(&end);
-        Py_BEGIN_ALLOW_THREADS;
-        ucall_outcome_wait(&outcome);
-        Py_END_ALLOW_THREADS;
-    }
-    Py_CLEAR(self->files);
-    Py_CLEAR(self->server);
-    PyObject_Free(self);
-}
-
-static int reply_stream_live(ReplyStream* self) {
-    if (self->handle) return 0;
-    ucall_py_raise_status(ucall_status_already_exists_k, "the stream already ended");
-    return -1;
-}
-
-static char const doc_ReplyStream_append[] =                                                //
-    "append(parts, /) -> None\n"                                                            //
-    "\n"                                                                                    //
-    "Queues `parts` after the ones before, all of them or none.\n"                          //
-    "\n"                                                                                    //
-    "Bytes-like parts are copied before the call returns; `Memory` and `File` parts stay\n" //
-    "alive with the stream until its end is final.\n"                                       //
-    "\n"                                                                                    //
-    "Args:\n"                                                                               //
-    "  parts (Sequence[Buffer | Memory | File | Path]): The next parts of the body.\n"      //
-    "\n"                                                                                    //
-    "Raises:\n"                                                                             //
-    "  Error: `Status.WOULD_BLOCK` while the peer lags, to retry once it caught up, or\n"   //
-    "    `Status.CONNECTION_CLOSED` once it left; nothing was queued either way.\n"         //
-    "\n"                                                                                    //
-    "Example:\n"                                                                            //
-    "  >>> stream.append([b\"data: \", payload, b\"\\n\\n\"])";
-
-static PyObject* ReplyStream_append(ReplyStream* self, PyObject* parts) {
-    if (reply_stream_live(self) != 0) return NULL;
+static PyObject* Server_reply_append(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+    PyObject *object = NULL, *parts = NULL;
+    ucall_py_argument_t const arguments[] = {{"request", &object}, {"parts", &parts}};
+    if (ucall_py_parse_fast("reply_append", values, count, names, 2, 2, arguments, 2) != 0) return NULL;
+    Request* const request = server_live_request(self, object);
     reply_parts_t source;
-    if (reply_parts_from_object(parts, &source) != 0) return NULL;
-    // Kept before the call, since a refused append queues nothing and the extra
-    // references are harmless.
-    int appended = reply_parts_keep_files(&source, self->files);
+    if (!request || reply_parts_from_object(parts, &source) != 0) return NULL;
+    // Kept before the call, since a refused append queues nothing and the extra references are
+    // harmless; a request whose reply never began has no list, and the library refuses the append.
+    int appended = source.deferring_count && request->appended ? reply_parts_keep_files(&source, request->appended) : 0;
     if (appended == 0) {
         ucall_outcome_t outcome = {0};
-        ucall_server_reply_append_t append = {self->server->handle, &outcome, self->handle, source.parts, source.count};
+        ucall_server_reply_append_t append = {self->handle, &outcome, request->handle, source.parts, source.count};
         ucall_server_reply_append(&append);
         appended = ucall_py_raise_outcome(&outcome);
     }
-    if (appended == 0) self->deferring_count += source.deferring_count;
     reply_parts_release(&source);
     if (appended != 0) return NULL;
     Py_RETURN_NONE;
 }
 
-static char const doc_ReplyStream_end[] =                                                       //
-    "end() -> Deferred | None\n"                                                                //
-    "\n"                                                                                        //
-    "Completes the reply, consuming the request whatever happens.\n"                            //
-    "\n"                                                                                        //
-    "Returns:\n"                                                                                //
-    "  Deferred | None: The `Deferred` of a stream that appended file or path parts, which\n"   //
-    "    may already be final, or None for bytes alone.\n"                                      //
-    "\n"                                                                                        //
-    "Raises:\n"                                                                                 //
-    "  Error: The parts fell short of a declared Content-Length, with `Status.MALFORMED`, or\n" //
-    "    the stream already ended, with `Status.ALREADY_EXISTS`.\n"                             //
-    "\n"                                                                                        //
-    "Example:\n"                                                                                //
-    "  >>> deferred = stream.end()";
+static char const doc_Server_reply_end[] =                                                   //
+    "reply_end(request, /) -> None\n"                                                        //
+    "\n"                                                                                     //
+    "Completes a reply `reply_begin` opened, consuming the request whatever happens.\n"      //
+    "\n"                                                                                     //
+    "The `Deferred` of `reply_begin` turns final once the last part is sent.\n"              //
+    "\n"                                                                                     //
+    "Raises:\n"                                                                              //
+    "  Error: The parts fell short of a declared Content-Length, with `Status.MALFORMED`,\n" //
+    "    or the request was already answered, with `Status.ALREADY_EXISTS`.\n"               //
+    "\n"                                                                                     //
+    "Example:\n"                                                                             //
+    "  >>> server.reply_end(request)";
 
-static PyObject* ReplyStream_end(ReplyStream* self, [[maybe_unused]] PyObject* unused) {
-    if (reply_stream_live(self) != 0) return NULL;
-    Deferred* const deferred = self->deferring_count ? deferred_new(self->files) : NULL;
-    if (self->deferring_count && !deferred) return NULL;
-    ucall_py_section_t section;
-    ucall_py_section_begin(&section, (PyObject*)self);
-    ucall_received_http_request_t handle = self->handle;
-    self->handle = NULL;
-    ucall_py_section_end(&section);
-    if (!handle) {
-        Py_XDECREF(deferred);
-        return ucall_py_raise_status(ucall_status_already_exists_k, "the stream already ended");
-    }
-    ucall_outcome_t final = {0};
-    ucall_server_reply_end_t end = {self->server->handle, deferred ? &deferred->outcome : &final, &handle};
-    ucall_server_reply_end(&end);
-    if (deferred) return (PyObject*)deferred;
-    ucall_status_t const status = ucall_outcome_status(&final);
-    if (status == ucall_status_success_k || status == ucall_status_connection_closed_k) Py_RETURN_NONE;
-    ucall_py_raise_outcome(&final);
-    return NULL;
+static PyObject* Server_reply_end(Server* self, PyObject* object) {
+    Request* const request = server_request(self, object);
+    if (!request) return NULL;
+    ucall_received_http_request_t handle = request_take(request);
+    if (!handle) return request_raise_replied();
+    ucall_server_reply_end_t end = {self->handle, &handle};
+    ucall_status_t const ended = ucall_server_reply_end(&end);
+    // The begin's Deferred keeps the appended parts from here on.
+    Py_CLEAR(request->appended);
+    if (handle) request_restore(request, handle);
+    if (ended == ucall_status_success_k || ended == ucall_status_connection_closed_k) Py_RETURN_NONE;
+    return ucall_py_raise_status(ended, "the streamed reply could not end");
 }
 
-static PyMethodDef ReplyStream_methods[] = {
-    {"append", (PyCFunction)ReplyStream_append, METH_O, doc_ReplyStream_append},
-    {"end", (PyCFunction)ReplyStream_end, METH_NOARGS, doc_ReplyStream_end},
-    {NULL, NULL, 0, NULL},
-};
-
-static char const doc_ReplyStream[] =                                                            //
-    "A reply sent in parts, from `DetachedRequest.reply_stream`, ended once.\n"                  //
-    "\n"                                                                                         //
-    "Released without `end()`, it ends the reply itself and waits for any file parts to send.\n" //
-    "\n"                                                                                         //
-    "Example:\n"                                                                                 //
-    "  >>> stream = detached.reply_stream(headers=(\"content-type: application/x-ndjson\",))\n"  //
-    "  >>> for row in rows:\n"                                                                   //
-    "  ...     stream.append([json.dumps(row).encode(), b\"\\n\"])\n"                            //
-    "  >>> stream.end()";
-
-PyTypeObject ReplyStreamType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.ReplyStream",
-    .tp_basicsize = sizeof(ReplyStream),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_ReplyStream,
-    .tp_dealloc = (destructor)ReplyStream_dealloc,
-    .tp_methods = ReplyStream_methods,
-};
-
-#pragma endregion Reply Streams
+#pragma endregion Vectored Replies
 
 #pragma region Body Chunks
 
@@ -1942,7 +2036,7 @@ static int body_chunks_pull(BodyChunks* self) {
         PyErr_SetString(PyExc_RuntimeError, "the previous pull of this body is still waiting");
         return -1;
     }
-    if (body_chunks_release(self) != 0 || request_live(request) != 0) return -1;
+    if (body_chunks_release(self) != 0 || !server_live_request(self->server, (PyObject*)request)) return -1;
     if (request->exports) {
         PyErr_Format(PyExc_BufferError,
                      "%zd views over the request's bytes are alive, and the next pull would free them; " //
@@ -1952,7 +2046,7 @@ static int body_chunks_pull(BodyChunks* self) {
     }
     self->outcome = (ucall_outcome_t) {0};
     self->data = (ucall_bytes_view_t) {0};
-    ucall_server_request_body_chunk_t pull = {request->server->handle, &self->outcome, request->handle, &self->data};
+    ucall_server_request_body_chunk_t pull = {self->server->handle, &self->outcome, request->handle, &self->data};
     ucall_server_request_body_chunk(&pull);
     return 0;
 }
@@ -1960,7 +2054,7 @@ static int body_chunks_pull(BodyChunks* self) {
 /** The chunk a final pull decoded, or NULL with an exception set or, at the body's end, without. */
 static PyObject* body_chunks_yield(BodyChunks* self) {
     if (ucall_py_raise_outcome(&self->outcome) != 0 || !self->data.length) return NULL;
-    self->chunk = request_bytes_view(self->request, self->data);
+    self->chunk = request_bytes_view(self->server, self->request, self->data);
     return Py_XNewRef(self->chunk);
 }
 
@@ -2033,137 +2127,130 @@ static PyObject* BodyChunks_anext(BodyChunks* self) {
     return future;
 }
 
-static PyAsyncMethods BodyChunks_async = {
-    .am_aiter = PyObject_SelfIter,
-    .am_anext = (unaryfunc)BodyChunks_anext,
-};
-
 static void BodyChunks_dealloc(BodyChunks* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    // The event loop writes the outcome and the data of a deferred pull until final.
+    Py_BEGIN_ALLOW_THREADS;
+    ucall_outcome_wait(&self->outcome);
+    Py_END_ALLOW_THREADS;
     // Releasing may run while an exception unwinds past the iterator, which must survive it.
     PyObject* const pending = PyErr_GetRaisedException();
     if (body_chunks_release(self) != 0) PyErr_Clear();
     PyErr_SetRaisedException(pending);
     Py_CLEAR(self->request);
-    PyObject_Free(self);
+    Py_CLEAR(self->server);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static char const doc_BodyChunks[] =                                                                 //
-    "The iterator `DetachedRequest.body_chunks` returns, yielding memoryviews of the body.\n"        //
+    "The iterator `Server.request_body_chunks` returns, yielding memoryviews of the body.\n"         //
     "\n"                                                                                             //
     "`async for` returns a chunk already decoded at once and polls for one still arriving between\n" //
     "the running loop's other tasks; `for` waits on the calling thread.\n"                           //
     "\n"                                                                                             //
     "Example:\n"                                                                                     //
-    "  >>> async for chunk in detached.body_chunks():  # or: for chunk in detached.body_chunks()\n"  //
+    "  >>> async for chunk in server.request_body_chunks(request):\n"                                //
     "  ...     digest.update(chunk)";
 
-PyTypeObject BodyChunksType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.BodyChunks",
-    .tp_basicsize = sizeof(BodyChunks),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_BodyChunks,
-    .tp_dealloc = (destructor)BodyChunks_dealloc,
-    .tp_as_async = &BodyChunks_async,
-    .tp_iter = PyObject_SelfIter,
-    .tp_iternext = (iternextfunc)BodyChunks_next,
+static PyType_Slot BodyChunks_slots[] = {
+    {Py_tp_doc, (void*)doc_BodyChunks},
+    {Py_tp_dealloc, (void*)BodyChunks_dealloc},
+    {Py_am_aiter, (void*)PyObject_SelfIter},
+    {Py_am_anext, (void*)BodyChunks_anext},
+    {Py_tp_iter, (void*)PyObject_SelfIter},
+    {Py_tp_iternext, (void*)BodyChunks_next},
+    {0, NULL},
 };
+
+PyType_Spec BodyChunksSpec = {
+    .name = "ucall.BodyChunks",
+    .basicsize = sizeof(BodyChunks),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = BodyChunks_slots,
+};
+
+PyTypeObject* BodyChunksType = NULL;
+
+static char const doc_Server_request_body_chunks[] =                                                //
+    "request_body_chunks(request, /) -> BodyChunks\n"                                               //
+    "\n"                                                                                            //
+    "Iterates the request body as it arrives, each chunk the bytes decoded since the last pull.\n"  //
+    "\n"                                                                                            //
+    "Each chunk is a read-only memoryview valid until the next pull, which releases it. `async\n"   //
+    "for` awaits each pull through the running loop, and `for` waits without the interpreter\n"     //
+    "lock. On a buffered endpoint the first chunk is the whole body.\n"                             //
+    "\n"                                                                                            //
+    "Returns:\n"                                                                                    //
+    "  BodyChunks: The iterator, ending once the body did.\n"                                       //
+    "\n"                                                                                            //
+    "Raises:\n"                                                                                     //
+    "  BufferError: From a pull, while a view derived from the last chunk is still alive.\n"        //
+    "  Error: From a pull, `Status.CONNECTION_CLOSED` or `Status.MALFORMED` for a body cut short\n" //
+    "    or badly framed, or `Status.WOULD_BLOCK` inside a handler with nothing decoded.\n"         //
+    "\n"                                                                                            //
+    "Example:\n"                                                                                    //
+    "  >>> async for chunk in server.request_body_chunks(request):\n"                               //
+    "  ...     digest.update(chunk)";
+
+static PyObject* Server_request_body_chunks(Server* self, PyObject* object) {
+    Request* const request = server_live_request(self, object);
+    if (!request) return NULL;
+    BodyChunks* const chunks = PyObject_New(BodyChunks, BodyChunksType);
+    if (!chunks) return NULL;
+    chunks->request = (Request*)Py_NewRef((PyObject*)request);
+    chunks->server = (Server*)Py_NewRef((PyObject*)self);
+    chunks->chunk = NULL;
+    chunks->outcome = (ucall_outcome_t) {0};
+    chunks->data = (ucall_bytes_view_t) {0};
+    return (PyObject*)chunks;
+}
 
 #pragma endregion Body Chunks
 
-#pragma region Request Types
+#pragma region Request Type
 
-static PyMethodDef Request_methods[] = {
-    {"header", (PyCFunction)Request_header, METH_O, doc_Request_header},
-    {"fields", (PyCFunction)Request_fields, METH_NOARGS, doc_Request_fields},
-    {"query", (PyCFunction)Request_query, METH_O, doc_Request_query},
-    {"path_parameter", (PyCFunction)Request_path_parameter, METH_O, doc_Request_path_parameter},
-    {"reply", (PyCFunction)(void (*)(void))Request_reply, ucall_py_method_flags_k, doc_Request_reply},
-    {"reply_error", (PyCFunction)(void (*)(void))Request_reply_error, ucall_py_method_flags_k, doc_Request_reply_error},
-    {"detach", (PyCFunction)Request_detach, METH_NOARGS, doc_Request_detach},
-    {NULL, NULL, 0, NULL},
+static void Request_dealloc(Request* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    Py_CLEAR(self->appended);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
+}
+
+static char const doc_Request[] =                                                                    //
+    "One received HTTP request: a handle the `Server` verbs read and answer.\n"                      //
+    "\n"                                                                                             //
+    "A handler taking `(server, request)`, the second annotated `Request`, receives it on the\n"     //
+    "polling thread, and may keep it anywhere to answer later from any thread, once. Every verb\n"   //
+    "checks that its server received the request first. Dropping one does nothing: its event loop\n" //
+    "answers it 504 once the server's `reply_timeout_microseconds` passed, and the server's stop\n"  //
+    "answers every one still held. A dropped request then holds its slot until the server is\n"      //
+    "freed, and a loop holding too many answers new requests 503.\n"                                 //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> @server.put(\"/echo/{name}\")\n"                                                          //
+    "  ... def echo(server: ucall.Server, request: ucall.Request):\n"                                //
+    "  ...     greeting = f\"{server.request_verb(request).name} \"\n"                               //
+    "  ...     greeting += server.request_path_parameter(request, \"name\")\n"                       //
+    "  ...     server.reply_content(request, server.request_body(request),\n"                        //
+    "  ...                          headers=(f\"x-greeting: {greeting}\",))";
+
+static PyType_Slot Request_slots[] = {
+    {Py_tp_doc, (void*)doc_Request},
+    {Py_tp_dealloc, (void*)Request_dealloc},
+    {0, NULL},
 };
 
-static PyMethodDef DetachedRequest_methods[] = {
-    {"header", (PyCFunction)Request_header, METH_O, doc_Request_header},
-    {"fields", (PyCFunction)Request_fields, METH_NOARGS, doc_Request_fields},
-    {"query", (PyCFunction)Request_query, METH_O, doc_Request_query},
-    {"path_parameter", (PyCFunction)Request_path_parameter, METH_O, doc_Request_path_parameter},
-    {"reply", (PyCFunction)(void (*)(void))Request_reply, ucall_py_method_flags_k, doc_Request_reply},
-    {"reply_error", (PyCFunction)(void (*)(void))Request_reply_error, ucall_py_method_flags_k, doc_Request_reply_error},
-    {"reply_parts", (PyCFunction)(void (*)(void))DetachedRequest_reply_parts, ucall_py_method_flags_k,
-     doc_DetachedRequest_reply_parts},
-    {"reply_stream", (PyCFunction)(void (*)(void))DetachedRequest_reply_stream, ucall_py_method_flags_k,
-     doc_DetachedRequest_reply_stream},
-    {"body_chunks", (PyCFunction)DetachedRequest_body_chunks, METH_NOARGS, doc_DetachedRequest_body_chunks},
-    {NULL, NULL, 0, NULL},
+PyType_Spec RequestSpec = {
+    .name = "ucall.Request",
+    .basicsize = sizeof(Request),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = Request_slots,
 };
 
-static PyGetSetDef Request_getset[] = {
-    {"verb", (getter)Request_get_verb, NULL, "The `Verb` it arrived with, never `Verb.ANY`.", NULL},
-    {"path", (getter)Request_get_path, NULL, "The path as sent, still percent-encoded, without the query.", NULL},
-    {"query_string", (getter)Request_get_query_string, NULL,
-     "The query after the first `?`, still percent-encoded, or \"\" without one.", NULL},
-    {"body", (getter)Request_get_body, NULL, "A read-only memoryview of the body, valid until the reply.", NULL},
-    {"peer", (getter)Request_get_peer, NULL,
-     "The index of the interface it arrived on, the peer's 32-byte Noise key, zeros on plaintext, " //
-     "and its address: (ipaddress, port), \"\" for AF_UNIX, or None.",
-     NULL},
-    {"parts", (getter)Request_get_parts, NULL, "The `RequestPart`s of a multipart/form-data body, else empty.", NULL},
-    {"path_segments", (getter)Request_get_path_segments, NULL, "The path's components between slashes, as sent.", NULL},
-    {NULL, NULL, NULL, NULL, NULL},
-};
+PyTypeObject* RequestType = NULL;
 
-static char const doc_Request[] =                                                                      //
-    "One received HTTP request, retained until a reply consumes it.\n"                                 //
-    "\n"                                                                                               //
-    "A handler taking one parameter annotated `Request` receives it on the polling thread, and may\n"  //
-    "keep it to answer later from any thread, once, or `detach` it to a worker for the replies that\n" //
-    "may defer. `body`, `parts` and the buffer protocol view the received bytes without a copy\n"      //
-    "until the reply, which is refused while such a view is alive, except the `body` passed as the\n"  //
-    "reply body itself. A request released without a reply answers 500.\n"                             //
-    "\n"                                                                                               //
-    "Example:\n"                                                                                       //
-    "  >>> @server.put(\"/echo/{name}\")\n"                                                            //
-    "  ... def echo(request: ucall.Request):\n"                                                        //
-    "  ...     interface_index, static_key = request.peer\n"                                           //
-    "  ...     greeting = f\"{request.verb.name} {request.path_parameter('name')}\"\n"                 //
-    "  ...     request.reply(request.body, headers=(f\"x-greeting: {greeting}\",))";
-
-PyTypeObject RequestType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Request",
-    .tp_basicsize = sizeof(Request),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_Request,
-    .tp_dealloc = (destructor)Request_dealloc,
-    .tp_as_buffer = &Request_buffer,
-    .tp_methods = Request_methods,
-    .tp_getset = Request_getset,
-};
-
-static char const doc_DetachedRequest[] =                                                              //
-    "A request taken off its polling thread by `Request.detach`, owning the replies that may defer.\n" //
-    "\n"                                                                                               //
-    "It reads and answers as `Request` does, and alone offers `reply_parts`, `reply_stream` and\n"     //
-    "`body_chunks`, whose `Deferred` replies and waiting pulls belong on a worker thread. Released\n"  //
-    "without a reply, it answers 500.\n"                                                               //
-    "\n"                                                                                               //
-    "Example:\n"                                                                                       //
-    "  >>> def send_video(detached: ucall.DetachedRequest, name: str):\n"                              //
-    "  ...     deferred = detached.reply_parts([b\"--frame\\r\\n\", ucall.Path(0, name)])\n"           //
-    "  ...     deferred.wait()  # or: await deferred";
-
-PyTypeObject DetachedRequestType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.DetachedRequest",
-    .tp_basicsize = sizeof(Request),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_doc = doc_DetachedRequest,
-    .tp_dealloc = (destructor)Request_dealloc,
-    .tp_as_buffer = &Request_buffer,
-    .tp_methods = DetachedRequest_methods,
-    .tp_getset = Request_getset,
-};
-
-#pragma endregion Request Types
+#pragma endregion Request Type
 
 #pragma region Typed Handlers
 
@@ -2205,7 +2292,8 @@ enum { max_parameters_k = 16 };
 typedef struct Endpoint {
     PyObject ob_base;
 
-    /** The server that registered the route, kept alive while its callbacks may run. */
+    /** The server that registered the route, borrowed: the server owns the endpoint, and its
+     *  callbacks run only inside a poll holding the server. */
     Server* server;
 
     /** The registered function. */
@@ -2262,7 +2350,7 @@ static PyObject* scalar_from_text(char const* data, size_t length, scalar_kind_t
     }
     PyObject* const text = PyUnicode_DecodeUTF8(data, (Py_ssize_t)length, errors);
     if (!text || kind == any_k || kind == text_k) return text;
-    PyObject* const value = kind == integer_k ? PyLong_FromUnicodeObject(text, 10)
+    PyObject* const value = kind == integer_k ? PyNumber_Long(text)
                             : kind == real_k  ? PyFloat_FromString(text)
                                               : PyErr_Format(PyExc_ValueError, "expected a boolean, got %R", text);
     Py_DECREF(text);
@@ -2289,8 +2377,14 @@ static PyObject* scalar_from_json(PyObject* value, scalar_kind_t kind) {
     if (!type) return Py_NewRef(value);
     if (kind == real_k && PyLong_Check(value) && !PyBool_Check(value)) return PyNumber_Float(value);
     if (kind == bytes_k && PyUnicode_Check(value)) return PyUnicode_AsUTF8String(value);
-    if (Py_TYPE(value) != type)
-        return PyErr_Format(PyExc_ValueError, "expected %s, got %s", type->tp_name, Py_TYPE(value)->tp_name);
+    if (Py_TYPE(value) != type) {
+        PyObject* const expected = ucall_py_type_name(type);
+        PyObject* const got = expected ? ucall_py_type_name(Py_TYPE(value)) : NULL;
+        if (got) PyErr_Format(PyExc_ValueError, "expected %U, got %U", expected, got);
+        Py_XDECREF(got);
+        Py_XDECREF(expected);
+        return NULL;
+    }
     return Py_NewRef(value);
 }
 
@@ -2332,7 +2426,7 @@ static PyObject* bind_parameter(Endpoint const* endpoint, size_t index, ucall_re
     found = find_text(lookup_query, server, request, parameter->name, &text);
     if (found) return found > 0 ? scalar_from_query(text, parameter->kind) : NULL;
     if (!*document && !(*document = request_document(server, request))) return NULL;
-    PyObject* const name = PyTuple_GET_ITEM(endpoint->names, (Py_ssize_t)index);
+    PyObject* const name = PyTuple_GetItem(endpoint->names, (Py_ssize_t)index);
     PyObject* const field = PyDict_GetItemWithError(*document, name);
     if (field) return scalar_from_json(field, parameter->kind);
     if (PyErr_Occurred()) return NULL;
@@ -2347,7 +2441,7 @@ static void reply_refusal(ucall_server_t server, ucall_received_http_request_t r
     Py_ssize_t length = 0;
     char const* const message = text ? PyUnicode_AsUTF8AndSize(text, &length) : NULL;
     if (!message) PyErr_Clear();
-    reply_failure(server, request, ucall_http_status_bad_request_k, message ? message : "", (size_t)length);
+    reply_failure(server, &request, ucall_http_status_bad_request_k, message ? message : "", (size_t)length);
     Py_XDECREF(text);
     Py_DECREF(error);
 }
@@ -2370,23 +2464,24 @@ static int reply_result(ucall_server_t server, ucall_received_http_request_t req
     return replied;
 }
 
-/** Runs a handler taking the `Request` itself on the polling thread. */
+/** Runs a handler taking the server and the request on the polling thread. */
 static void call_request_endpoint([[maybe_unused]] ucall_server_t server, ucall_received_http_request_t handle,
                                   void* context) {
     PyGILState_STATE const state = PyGILState_Ensure();
     Endpoint* const endpoint = (Endpoint*)context;
-    PyObject* const request = request_new(endpoint->server, handle, &RequestType);
+    PyObject* const request = request_new(endpoint->server, handle);
     if (!request) {
         ucall_py_report_handler_failure(endpoint->handler);
-        reply_failure(endpoint->server->handle, handle, ucall_http_status_service_unavailable_k, reply_failed_k,
+        reply_failure(endpoint->server->handle, &handle, ucall_http_status_service_unavailable_k, reply_failed_k,
                       strlen(reply_failed_k));
         PyGILState_Release(state);
         return;
     }
-    PyObject* const result = PyObject_CallOneArg(endpoint->handler, request);
-    if (!result || (result != Py_None && request_send_result((Request*)request, result) != 0)) {
+    PyObject* const arguments[] = {(PyObject*)endpoint->server, request};
+    PyObject* const result = PyObject_Vectorcall(endpoint->handler, arguments, 2, NULL);
+    if (!result || (result != Py_None && request_send_result(endpoint->server, (Request*)request, result) != 0)) {
         ucall_py_report_handler_failure(endpoint->handler);
-        request_fail((Request*)request, ucall_http_status_internal_error_k, reply_failed_k);
+        request_fail(endpoint->server, (Request*)request, ucall_http_status_internal_error_k, reply_failed_k);
     }
     Py_XDECREF(result);
     Py_DECREF(request);
@@ -2412,7 +2507,7 @@ static void call_typed_endpoint([[maybe_unused]] ucall_server_t server_handle, u
             reply_refusal(server, request);
         else {
             ucall_py_report_handler_failure(endpoint->handler);
-            reply_failure(server, request, ucall_http_status_internal_error_k, reply_failed_k, strlen(reply_failed_k));
+            reply_failure(server, &request, ucall_http_status_internal_error_k, reply_failed_k, strlen(reply_failed_k));
         }
     }
     else {
@@ -2420,7 +2515,7 @@ static void call_typed_endpoint([[maybe_unused]] ucall_server_t server_handle, u
             endpoint->handler, values, endpoint->positional_count | PY_VECTORCALL_ARGUMENTS_OFFSET, endpoint->keywords);
         if (!result || reply_result(server, request, result) != 0) {
             ucall_py_report_handler_failure(endpoint->handler);
-            reply_failure(server, request, ucall_http_status_internal_error_k, reply_failed_k, strlen(reply_failed_k));
+            reply_failure(server, &request, ucall_http_status_internal_error_k, reply_failed_k, strlen(reply_failed_k));
         }
         Py_XDECREF(result);
     }
@@ -2457,7 +2552,7 @@ static int endpoint_resolve_parameter(Endpoint* endpoint, PyObject* parameter, P
     PyObject* name = PyObject_GetAttrString(parameter, "name");
     if (!name) return -1;
     PyUnicode_InternInPlace(&name);
-    PyTuple_SET_ITEM(endpoint->names, (Py_ssize_t)index, name);
+    PyTuple_SetItem(endpoint->names, (Py_ssize_t)index, name);
     PyObject* const kind_object = PyObject_GetAttrString(parameter, "kind");
     long const kind = kind_object ? PyLong_AsLong(kind_object) : -1;
     Py_XDECREF(kind_object);
@@ -2471,7 +2566,9 @@ static int endpoint_resolve_parameter(Endpoint* endpoint, PyObject* parameter, P
     if (!annotation && PyErr_Occurred()) return -1;
     int const scalar = annotation ? scalar_from_annotation(annotation) : any_k;
     if (scalar < 0) {
-        PyErr_Format(PyExc_TypeError, "%S annotates %U as %S, not a scalar or Request", qualname, name, annotation);
+        PyErr_Format(PyExc_TypeError,
+                     "%S annotates %U as %S, not a scalar; a raw handler takes (server, request: Request)", qualname,
+                     name, annotation);
         return -1;
     }
     PyObject* const default_value = PyObject_GetAttrString(parameter, "default");
@@ -2511,8 +2608,8 @@ static int endpoint_resolve(Endpoint* endpoint, ucall_bytes_view_t path,
     Py_DECREF(coroutine);
     if (coroutine == Py_True) {
         PyErr_Format(PyExc_TypeError,
-                     "%R is a coroutine function: register a plain function, call request.detach(), " //
-                     "and reply from your own event loop",
+                     "%R is a coroutine function: register a plain function that hands its request " //
+                     "to a coroutine of your own, which replies through the server",
                      handler);
         goto finished;
     }
@@ -2536,12 +2633,12 @@ static int endpoint_resolve(Endpoint* endpoint, ucall_bytes_view_t path,
         if (!qualname) goto finished;
     }
 
-    Py_ssize_t const count = PyList_GET_SIZE(parameters);
-    if (count == 1) {
-        PyObject* const name = PyObject_GetAttrString(PyList_GET_ITEM(parameters, 0), "name");
+    Py_ssize_t const count = PyList_Size(parameters);
+    if (count == 2) {
+        PyObject* const name = PyObject_GetAttrString(PyList_GetItem(parameters, 1), "name");
         PyObject* const annotation = name ? PyDict_GetItemWithError(hints, name) : NULL;
         Py_XDECREF(name);
-        if (annotation == (PyObject*)&RequestType) {
+        if (annotation == (PyObject*)RequestType) {
             *callback = call_request_endpoint;
             resolved = 0;
             goto finished;
@@ -2556,7 +2653,7 @@ static int endpoint_resolve(Endpoint* endpoint, ucall_bytes_view_t path,
     endpoint->names = PyTuple_New(count);
     if (!endpoint->names) goto finished;
     for (Py_ssize_t index = 0; index != count; ++index)
-        if (endpoint_resolve_parameter(endpoint, PyList_GET_ITEM(parameters, index), hints, empty, qualname, path) != 0)
+        if (endpoint_resolve_parameter(endpoint, PyList_GetItem(parameters, index), hints, empty, qualname, path) != 0)
             goto finished;
     if (endpoint->positional_count != (size_t)count) {
         endpoint->keywords = PyTuple_GetSlice(endpoint->names, (Py_ssize_t)endpoint->positional_count, count);
@@ -2577,36 +2674,44 @@ finished:
 }
 
 static int Endpoint_traverse(Endpoint* self, visitproc visit, void* arg) {
-    Py_VISIT(self->server);
+    Py_VISIT(Py_TYPE((PyObject*)self));
     Py_VISIT(self->handler);
     for (size_t index = 0; index != self->parameters_count; ++index) Py_VISIT(self->parameters[index].default_value);
     return 0;
 }
 
 static int Endpoint_clear(Endpoint* self) {
-    Py_CLEAR(self->server);
     Py_CLEAR(self->handler);
     for (size_t index = 0; index != self->parameters_count; ++index) Py_CLEAR(self->parameters[index].default_value);
     return 0;
 }
 
 static void Endpoint_dealloc(Endpoint* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     PyObject_GC_UnTrack(self);
     Endpoint_clear(self);
     Py_CLEAR(self->keywords);
     Py_CLEAR(self->names);
-    PyObject_GC_Del(self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
-PyTypeObject EndpointType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Endpoint",
-    .tp_basicsize = sizeof(Endpoint),
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_doc = "One plain route: its handler and the parameters it binds from each request.",
-    .tp_traverse = (traverseproc)Endpoint_traverse,
-    .tp_clear = (inquiry)Endpoint_clear,
-    .tp_dealloc = (destructor)Endpoint_dealloc,
+static PyType_Slot Endpoint_slots[] = {
+    {Py_tp_doc, (void*)"One plain route: its handler and the parameters it binds from each request."},
+    {Py_tp_traverse, (void*)Endpoint_traverse},
+    {Py_tp_clear, (void*)Endpoint_clear},
+    {Py_tp_dealloc, (void*)Endpoint_dealloc},
+    {0, NULL},
 };
+
+PyType_Spec EndpointSpec = {
+    .name = "ucall.Endpoint",
+    .basicsize = sizeof(Endpoint),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = Endpoint_slots,
+};
+
+PyTypeObject* EndpointType = NULL;
 
 #pragma endregion Typed Handlers
 
@@ -2618,15 +2723,19 @@ typedef struct BatchEndpoint {
     /** The endpoint the polling verbs address. */
     ucall_http_batch_endpoint_t handle;
 
-    /** The server that registered it, NULL once a collection cleared it. */
+    /** The identity of the server that registered it, which every verb compares with its own. */
+    uint64_t identity;
+
+    /** The server that registered it, borrowed: its callbacks run only inside a poll holding the
+     *  server. */
     Server* server;
 
     /** The function handed each batch as a list of requests. */
     PyObject* handler;
 } BatchEndpoint;
 
-/** Runs a batch endpoint's Python handler with a list of its requests, on its polling owner's
- *  thread or, for a local one, on the thread polling the loop that collected them. */
+/** Runs a batch endpoint's Python handler with the server and a list of its requests, on its
+ *  draining thread or, for a local one, on the thread polling the loop that collected them. */
 static void call_batch_endpoint([[maybe_unused]] ucall_server_t server, ucall_received_http_request_t const* handles,
                                 size_t count, void* context) {
     PyGILState_STATE const state = PyGILState_Ensure();
@@ -2634,20 +2743,23 @@ static void call_batch_endpoint([[maybe_unused]] ucall_server_t server, ucall_re
     PyObject* const held = PyTuple_New((Py_ssize_t)count);
     size_t created = 0;
     for (; held && created != count; ++created) {
-        PyObject* const request = request_new(endpoint->server, handles[created], &RequestType);
+        PyObject* const request = request_new(endpoint->server, handles[created]);
         if (!request) break;
-        PyTuple_SET_ITEM(held, (Py_ssize_t)created, request);
+        PyTuple_SetItem(held, (Py_ssize_t)created, request);
     }
     PyObject* const requests = held && created == count ? PySequence_List(held) : NULL;
-    PyObject* const result = requests ? PyObject_CallOneArg(endpoint->handler, requests) : NULL;
+    PyObject* const arguments[] = {(PyObject*)endpoint->server, requests};
+    PyObject* const result = requests ? PyObject_Vectorcall(endpoint->handler, arguments, 2, NULL) : NULL;
     if (!result) {
         ucall_py_report_handler_failure(endpoint->handler);
         for (size_t index = 0; index != created; ++index)
-            request_fail((Request*)PyTuple_GET_ITEM(held, (Py_ssize_t)index), ucall_http_status_internal_error_k,
-                         reply_failed_k);
-        for (size_t index = created; index != count; ++index)
-            reply_failure(endpoint->server->handle, handles[index], ucall_http_status_service_unavailable_k,
-                          reply_failed_k, strlen(reply_failed_k));
+            request_fail(endpoint->server, (Request*)PyTuple_GetItem(held, (Py_ssize_t)index),
+                         ucall_http_status_internal_error_k, reply_failed_k);
+        for (size_t index = created; index != count; ++index) {
+            ucall_received_http_request_t handle = handles[index];
+            reply_failure(endpoint->server->handle, &handle, ucall_http_status_service_unavailable_k, reply_failed_k,
+                          strlen(reply_failed_k));
+        }
     }
     Py_XDECREF(result);
     Py_XDECREF(requests);
@@ -2656,56 +2768,68 @@ static void call_batch_endpoint([[maybe_unused]] ucall_server_t server, ucall_re
 }
 
 static int BatchEndpoint_traverse(BatchEndpoint* self, visitproc visit, void* arg) {
-    Py_VISIT(self->server);
+    Py_VISIT(Py_TYPE((PyObject*)self));
     Py_VISIT(self->handler);
     return 0;
 }
 
 static int BatchEndpoint_clear(BatchEndpoint* self) {
-    Py_CLEAR(self->server);
     Py_CLEAR(self->handler);
     return 0;
 }
 
 static void BatchEndpoint_dealloc(BatchEndpoint* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     PyObject_GC_UnTrack(self);
     BatchEndpoint_clear(self);
-    PyObject_GC_Del(self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
-static int batch_endpoint_live(BatchEndpoint* self) {
-    if (self->server) return 0;
-    ucall_py_raise_status(ucall_status_uninitialized_k, "the server was released");
-    return -1;
-}
-
-static char const doc_PooledBatchEndpoint_take_batch[] =                                                   //
-    "take_batch(timeout_microseconds=0) -> None\n"                                                         //
-    "\n"                                                                                                   //
-    "Runs the handler on this thread if a batch is due, waiting for one at most `timeout_microseconds`.\n" //
-    "\n"                                                                                                   //
-    "Each pooled batch endpoint has one polling owner, and the wait polls no event loop.\n"                //
-    "\n"                                                                                                   //
-    "Args:\n"                                                                                              //
-    "  timeout_microseconds (int, optional): The longest wait in microseconds; 0 checks once.\n"           //
-    "\n"                                                                                                   //
-    "Raises:\n"                                                                                            //
-    "  Error: The server failed, or was released.\n"                                                       //
-    "\n"                                                                                                   //
-    "Example:\n"                                                                                           //
-    "  >>> endpoint.take_batch(timeout_microseconds=1_000)";
-
-static PyObject* PooledBatchEndpoint_take_batch(BatchEndpoint* self, PyObject* const* values, Py_ssize_t count,
-                                                PyObject* names) {
-    PyObject* timeout = NULL;
-    ucall_py_argument_t const arguments[] = {{"timeout_microseconds", &timeout}};
-    if (ucall_py_parse_fast("take_batch", values, count, names, 0, 1, arguments, 1) != 0) return NULL;
-    size_t microseconds = 0;
-    if (ucall_py_size_from_object(timeout, "timeout_microseconds", &microseconds) != 0 ||
-        batch_endpoint_live(self) != 0)
+/** The batch endpoint @p object names, refusing any other object and another server's endpoint;
+ *  the library refuses a local one where only a pooled one polls. */
+static BatchEndpoint* server_batch_endpoint(Server* self, PyObject* object) {
+    if (!Py_IS_TYPE(object, PooledBatchEndpointType) && !Py_IS_TYPE(object, LocalBatchEndpointType)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(object));
+        if (type_name)
+            PyErr_Format(PyExc_TypeError,
+                         "'endpoint' must be a ucall.PooledBatchEndpoint or LocalBatchEndpoint, got %U", type_name);
+        Py_XDECREF(type_name);
         return NULL;
+    }
+    BatchEndpoint* const endpoint = (BatchEndpoint*)object;
+    if (endpoint->identity == self->identity) return endpoint;
+    ucall_py_raise_status(ucall_status_invalid_argument_k, "the endpoint was registered on another server");
+    return NULL;
+}
+
+static char const doc_Server_take_pooled_batch[] =                                               //
+    "take_pooled_batch(endpoint, timeout_microseconds=0) -> None\n"                              //
+    "\n"                                                                                         //
+    "Runs the endpoint's handler on this thread if a batch is due, waiting for one at most\n"    //
+    "`timeout_microseconds`.\n"                                                                  //
+    "\n"                                                                                         //
+    "Each pooled batch endpoint has one polling owner, and the wait polls no event loop.\n"      //
+    "\n"                                                                                         //
+    "Args:\n"                                                                                    //
+    "  endpoint (PooledBatchEndpoint): An endpoint this server registered.\n"                    //
+    "  timeout_microseconds (int, optional): The longest wait in microseconds; 0 checks once.\n" //
+    "\n"                                                                                         //
+    "Raises:\n"                                                                                  //
+    "  Error: The server failed, or another server registered the endpoint.\n"                   //
+    "\n"                                                                                         //
+    "Example:\n"                                                                                 //
+    "  >>> server.take_pooled_batch(endpoint, timeout_microseconds=1_000)";
+
+static PyObject* Server_take_pooled_batch(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+    PyObject *object = NULL, *timeout = NULL;
+    ucall_py_argument_t const arguments[] = {{"endpoint", &object}, {"timeout_microseconds", &timeout}};
+    if (ucall_py_parse_fast("take_pooled_batch", values, count, names, 1, 2, arguments, 2) != 0) return NULL;
+    BatchEndpoint* const endpoint = server_batch_endpoint(self, object);
+    size_t microseconds = 0;
+    if (!endpoint || ucall_py_size_from_object(timeout, "timeout_microseconds", &microseconds) != 0) return NULL;
     ucall_outcome_t outcome = {0};
-    ucall_server_take_pooled_batch_t take = {self->server->handle, &outcome, self->handle, microseconds};
+    ucall_server_take_pooled_batch_t take = {self->handle, &outcome, endpoint->handle, microseconds};
     Py_BEGIN_ALLOW_THREADS;
     ucall_server_take_pooled_batch(&take);
     Py_END_ALLOW_THREADS;
@@ -2713,24 +2837,25 @@ static PyObject* PooledBatchEndpoint_take_batch(BatchEndpoint* self, PyObject* c
     Py_RETURN_NONE;
 }
 
-static char const doc_PooledBatchEndpoint_take_batches[] =                               //
-    "take_batches() -> None\n"                                                           //
-    "\n"                                                                                 //
-    "Runs every due batch on this thread, sleeping in between, until `Server.stop()`.\n" //
-    "\n"                                                                                 //
-    "Requests still queued at the stop are released without a call to the handler.\n"    //
-    "\n"                                                                                 //
-    "Raises:\n"                                                                          //
-    "  Error: The server failed, or was released.\n"                                     //
-    "\n"                                                                                 //
-    "Example:\n"                                                                         //
-    "  >>> poller = threading.Thread(target=endpoint.take_batches)\n"                    //
-    "  >>> poller.start()";
+static char const doc_Server_take_pooled_batches[] =                                  //
+    "take_pooled_batches(endpoint, /) -> None\n"                                      //
+    "\n"                                                                              //
+    "Runs every due batch on this thread, sleeping in between, until `stop()`.\n"     //
+    "\n"                                                                              //
+    "Requests still queued at the stop are answered without a call to the handler.\n" //
+    "\n"                                                                              //
+    "Raises:\n"                                                                       //
+    "  Error: The server failed, or another server registered the endpoint.\n"        //
+    "\n"                                                                              //
+    "Example:\n"                                                                      //
+    "  >>> with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:\n"      //
+    "  ...     draining = pool.submit(server.take_pooled_batches, endpoint)";
 
-static PyObject* PooledBatchEndpoint_take_batches(BatchEndpoint* self, [[maybe_unused]] PyObject* unused) {
-    if (batch_endpoint_live(self) != 0) return NULL;
+static PyObject* Server_take_pooled_batches(Server* self, PyObject* object) {
+    BatchEndpoint* const endpoint = server_batch_endpoint(self, object);
+    if (!endpoint) return NULL;
     ucall_outcome_t outcome = {0};
-    ucall_server_take_pooled_batches_t take = {self->server->handle, &outcome, self->handle};
+    ucall_server_take_pooled_batches_t take = {self->handle, &outcome, endpoint->handle};
     Py_BEGIN_ALLOW_THREADS;
     ucall_server_take_pooled_batches(&take);
     Py_END_ALLOW_THREADS;
@@ -2738,8 +2863,8 @@ static PyObject* PooledBatchEndpoint_take_batches(BatchEndpoint* self, [[maybe_u
     Py_RETURN_NONE;
 }
 
-static char const doc_BatchEndpoint_statistics[] =                                                 //
-    "statistics() -> dict[str, int]\n"                                                             //
+static char const doc_Server_batch_endpoint_statistics[] =                                         //
+    "batch_endpoint_statistics(endpoint, /) -> dict[str, int]\n"                                   //
     "\n"                                                                                           //
     "Counts the batches the endpoint handed out since registration, and why each fired.\n"         //
     "\n"                                                                                           //
@@ -2752,15 +2877,16 @@ static char const doc_BatchEndpoint_statistics[] =                              
     "    and the `expired_batches` that waited out `max_latency_microseconds`.\n"                  //
     "\n"                                                                                           //
     "Example:\n"                                                                                   //
-    "  >>> counters = endpoint.statistics()\n"                                                     //
+    "  >>> counters = server.batch_endpoint_statistics(endpoint)\n"                                //
     "  >>> counters[\"requests\"] / max(counters[\"batches\"], 1)\n"                               //
     "  0.0";
 
-static PyObject* BatchEndpoint_statistics(BatchEndpoint* self, [[maybe_unused]] PyObject* unused) {
-    if (batch_endpoint_live(self) != 0) return NULL;
+static PyObject* Server_batch_endpoint_statistics(Server* self, PyObject* object) {
+    BatchEndpoint* const endpoint = server_batch_endpoint(self, object);
+    if (!endpoint) return NULL;
     ucall_outcome_t outcome = {0};
     ucall_batch_endpoint_statistics_t counters = {0};
-    ucall_server_batch_endpoint_statistics_t query = {self->server->handle, &outcome, self->handle, &counters};
+    ucall_server_batch_endpoint_statistics_t query = {self->handle, &outcome, endpoint->handle, &counters};
     ucall_server_batch_endpoint_statistics(&query);
     if (ucall_py_raise_outcome(&outcome) != 0) return NULL;
     return Py_BuildValue("{sKsKsKsKsK}",                                                //
@@ -2771,122 +2897,126 @@ static PyObject* BatchEndpoint_statistics(BatchEndpoint* self, [[maybe_unused]] 
                          "expired_batches", (unsigned long long)counters.expired_batches);
 }
 
-static PyMethodDef PooledBatchEndpoint_methods[] = {
-    {"take_batch", (PyCFunction)(void (*)(void))PooledBatchEndpoint_take_batch, ucall_py_method_flags_k,
-     doc_PooledBatchEndpoint_take_batch},
-    {"take_batches", (PyCFunction)PooledBatchEndpoint_take_batches, METH_NOARGS, doc_PooledBatchEndpoint_take_batches},
-    {"statistics", (PyCFunction)BatchEndpoint_statistics, METH_NOARGS, doc_BatchEndpoint_statistics},
-    {NULL, NULL, 0, NULL},
-};
-
 static PyGetSetDef BatchEndpoint_getset[] = {
     {"handler", ucall_py_get_optional, NULL, "The function handed each batch.",
      (void*)offsetof(BatchEndpoint, handler)},
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-static char const doc_PooledBatchEndpoint[] =                                                             //
-    "One pooled batching route of a server, polled by one application thread.\n"                          //
-    "\n"                                                                                                  //
-    "Requests matching it from every event loop share one queue, which `take_batch` and `take_batches`\n" //
-    "hand to the handler as a list once enough arrived or the oldest waited long enough. The handler\n"   //
-    "runs on its polling owner's thread and replies to each request, in any order.\n"                     //
-    "\n"                                                                                                  //
-    "Example:\n"                                                                                          //
-    "  >>> @server.pooled_batch(\"/infer\", min_size=8, max_size=64, max_latency_microseconds=500)\n"     //
-    "  ... def infer(requests: list[ucall.Request]):\n"                                                   //
-    "  ...     for request in requests:\n"                                                                //
-    "  ...         request.reply(bytes(request.body))\n"                                                  //
-    "  >>> infer in server.pooled_batch_endpoints\n"                                                      //
+static char const doc_PooledBatchEndpoint[] =                                                              //
+    "One pooled batching route of a server, drained by one application thread.\n"                          //
+    "\n"                                                                                                   //
+    "Requests matching it from every event loop share one queue, which `Server.take_pooled_batch`\n"       //
+    "and `Server.take_pooled_batches` hand to `handler(server, requests)` once enough arrived or the\n"    //
+    "oldest waited long enough. The handler runs on the draining thread and replies to each request,\n"    //
+    "in any order.\n"                                                                                      //
+    "\n"                                                                                                   //
+    "Example:\n"                                                                                           //
+    "  >>> @server.add_http_pooled_batch_endpoint(\"/infer\", ucall.Verb.POST, min_size=8, max_size=64)\n" //
+    "  ... def infer(server: ucall.Server, requests: list[ucall.Request]):\n"                              //
+    "  ...     for request in requests:\n"                                                                 //
+    "  ...         server.reply_content(request, bytes(server.request_body(request)))\n"                   //
+    "  >>> infer in server.pooled_batch_endpoints\n"                                                       //
     "  True";
 
-PyTypeObject PooledBatchEndpointType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.PooledBatchEndpoint",
-    .tp_basicsize = sizeof(BatchEndpoint),
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_doc = doc_PooledBatchEndpoint,
-    .tp_traverse = (traverseproc)BatchEndpoint_traverse,
-    .tp_clear = (inquiry)BatchEndpoint_clear,
-    .tp_dealloc = (destructor)BatchEndpoint_dealloc,
-    .tp_methods = PooledBatchEndpoint_methods,
-    .tp_getset = BatchEndpoint_getset,
+static PyType_Slot PooledBatchEndpoint_slots[] = {
+    {Py_tp_doc, (void*)doc_PooledBatchEndpoint}, {Py_tp_traverse, (void*)BatchEndpoint_traverse},
+    {Py_tp_clear, (void*)BatchEndpoint_clear},   {Py_tp_dealloc, (void*)BatchEndpoint_dealloc},
+    {Py_tp_getset, BatchEndpoint_getset},        {0, NULL},
 };
 
-static PyMethodDef LocalBatchEndpoint_methods[] = {
-    {"statistics", (PyCFunction)BatchEndpoint_statistics, METH_NOARGS, doc_BatchEndpoint_statistics},
-    {NULL, NULL, 0, NULL},
+PyType_Spec PooledBatchEndpointSpec = {
+    .name = "ucall.PooledBatchEndpoint",
+    .basicsize = sizeof(BatchEndpoint),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = PooledBatchEndpoint_slots,
 };
 
-static char const doc_LocalBatchEndpoint[] =                                                            //
-    "One local batching route of a server, which each event loop fires on its own requests.\n"          //
-    "\n"                                                                                                //
-    "The handler runs inside `take_call` or `take_calls` on the loop that collected the batch, so no\n" //
-    "thread polls the endpoint and its batches mix no two loops; the handler must not take calls.\n"    //
-    "\n"                                                                                                //
-    "Example:\n"                                                                                        //
-    "  >>> @server.local_batch(\"/infer\", min_size=8, max_size=64)\n"                                  //
-    "  ... def infer(requests: list[ucall.Request]):\n"                                                 //
-    "  ...     for request in requests:\n"                                                              //
-    "  ...         request.reply(bytes(request.body))\n"                                                //
-    "  >>> infer in server.pooled_batch_endpoints\n"                                                    //
+PyTypeObject* PooledBatchEndpointType = NULL;
+
+static char const doc_LocalBatchEndpoint[] =                                                              //
+    "One local batching route of a server, which each event loop fires on its own requests.\n"            //
+    "\n"                                                                                                  //
+    "The handler runs inside `take_call` or `take_calls` on the loop that collected the batch, so no\n"   //
+    "thread drains the endpoint and its batches mix no two loops; the handler must not take calls.\n"     //
+    "\n"                                                                                                  //
+    "Example:\n"                                                                                          //
+    "  >>> @server.add_http_local_batch_endpoint(\"/infer\", ucall.Verb.POST, min_size=8, max_size=64)\n" //
+    "  ... def infer(server: ucall.Server, requests: list[ucall.Request]):\n"                             //
+    "  ...     for request in requests:\n"                                                                //
+    "  ...         server.reply_content(request, bytes(server.request_body(request)))\n"                  //
+    "  >>> infer in server.pooled_batch_endpoints\n"                                                      //
     "  False";
 
-PyTypeObject LocalBatchEndpointType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.LocalBatchEndpoint",
-    .tp_basicsize = sizeof(BatchEndpoint),
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_doc = doc_LocalBatchEndpoint,
-    .tp_traverse = (traverseproc)BatchEndpoint_traverse,
-    .tp_clear = (inquiry)BatchEndpoint_clear,
-    .tp_dealloc = (destructor)BatchEndpoint_dealloc,
-    .tp_methods = LocalBatchEndpoint_methods,
-    .tp_getset = BatchEndpoint_getset,
+static PyType_Slot LocalBatchEndpoint_slots[] = {
+    {Py_tp_doc, (void*)doc_LocalBatchEndpoint}, {Py_tp_traverse, (void*)BatchEndpoint_traverse},
+    {Py_tp_clear, (void*)BatchEndpoint_clear},  {Py_tp_dealloc, (void*)BatchEndpoint_dealloc},
+    {Py_tp_getset, BatchEndpoint_getset},       {0, NULL},
 };
+
+PyType_Spec LocalBatchEndpointSpec = {
+    .name = "ucall.LocalBatchEndpoint",
+    .basicsize = sizeof(BatchEndpoint),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = LocalBatchEndpoint_slots,
+};
+
+PyTypeObject* LocalBatchEndpointType = NULL;
 
 #pragma endregion Batch Endpoints
 
 #pragma region Server
 
 static char const doc_Server[] =                                                                       //
-    "Server(*interfaces, backend=Backend.AUTOMATIC, cpu_class_ceiling=CPUClass.UNKNOWN,\n"             //
-    "    log=None, log_level=LogLevel.DEBUG, log_format=LogFormat.HUMAN, metrics=None)\n"              //
+    "Server(*interfaces, backend=Backend.AUTOMATIC, cpu_class_ceiling=None,\n"                         //
+    "    log=None, log_level=LogLevel.DEBUG, log_format=LogFormat.HUMAN, metrics=None,\n"              //
+    "    reply_timeout_microseconds=0)\n"                                                              //
     "\n"                                                                                               //
     "An HTTP server over one or more interfaces, polled by threads the application starts.\n"          //
     "\n"                                                                                               //
     "It starts no threads: each event loop needs one owner calling `take_calls`, and each pooled\n"    //
-    "batch endpoint one calling `PooledBatchEndpoint.take_batches`, while `run` serves the simplest\n" //
-    "server on the calling thread. Register every endpoint before the first poll.\n"                   //
+    "batch endpoint one calling `take_pooled_batches`, as one `ThreadPoolExecutor` worker each,\n"     //
+    "while `run` serves the simplest server on the calling thread. Register every endpoint before\n"   //
+    "the first loop opens. Its verbs read and answer the `Request` handles it hands out.\n"            //
+    "\n"                                                                                               //
+    "A subclass that defines `__del__` calls `super().__del__()`, which closes the server before\n"    //
+    "a collected cycle clears the endpoints, interfaces and log it calls into.\n"                      //
     "\n"                                                                                               //
     "Args:\n"                                                                                          //
     "  *interfaces (Interface): Where to answer; none answers on `DEFAULT_ADDRESS`.\n"                 //
     "  backend (Backend, optional): The I/O implementation. Defaults to `Backend.AUTOMATIC`.\n"        //
     "  cpu_class_ceiling (CPUClass, optional): The newest CPU kernels to use; the newest compiled\n"   //
-    "    class fitting both it and this machine runs. Defaults to `CPUClass.UNKNOWN`, no ceiling.\n"   //
+    "    class fitting both it and this machine runs. None sets no ceiling.\n"                         //
     "  log (Callable[[LogLevel, str], object], optional): Receives every line the server writes,\n"    //
     "    on whichever thread wrote it, holding the interpreter lock; None writes nothing.\n"           //
     "  log_level (LogLevel, optional): The least severe line `log` receives. Defaults to DEBUG.\n"     //
     "  log_format (LogFormat, optional): How lines are spelled. Defaults to `LogFormat.HUMAN`.\n"      //
     "  metrics (Metrics, optional): Where to send StatsD datagrams; None sends none.\n"                //
+    "  reply_timeout_microseconds (int, optional): How long a request may stay unreplied before its\n" //
+    "    event loop answers it 504 itself; 0 takes 30 seconds.\n"                                      //
     "\n"                                                                                               //
     "Raises:\n"                                                                                        //
     "  Error: An interface that cannot be bound, such as an address in use, or a reply directory\n"    //
     "    that cannot be opened.\n"                                                                     //
     "\n"                                                                                               //
     "Example:\n"                                                                                       //
-    "  >>> server = ucall.Server(ucall.Interface(\"127.0.0.1:0\"), backend=\"posix\")\n"               //
+    "  >>> server = ucall.Server(ucall.Interface(\"127.0.0.1:0\"), backend=ucall.Backend.POSIX)\n"     //
     "  >>> server.event_loops, server.backend\n"                                                       //
     "  (1, <Backend.POSIX: 1>)";
 
 /** The interfaces a server answers on: the positional @c Interface objects, or the default one. */
 static PyObject* server_interfaces(PyObject* positional) {
-    Py_ssize_t const count = PyTuple_GET_SIZE(positional);
+    Py_ssize_t const count = PyTuple_Size(positional);
     for (Py_ssize_t index = 0; index != count; ++index)
-        if (!PyObject_TypeCheck(PyTuple_GET_ITEM(positional, index), &InterfaceType))
-            return PyErr_Format(PyExc_TypeError, "Server() takes ucall.Interface arguments, got %s",
-                                Py_TYPE(PyTuple_GET_ITEM(positional, index))->tp_name);
+        if (!PyObject_TypeCheck(PyTuple_GetItem(positional, index), InterfaceType)) {
+            PyObject* const type_name = ucall_py_type_name(Py_TYPE(PyTuple_GetItem(positional, index)));
+            if (type_name) PyErr_Format(PyExc_TypeError, "Server() takes ucall.Interface arguments, got %U", type_name);
+            Py_XDECREF(type_name);
+            return NULL;
+        }
     if (count) return Py_NewRef(positional);
     PyObject* const address = PyUnicode_FromString(ucall_py_default_address_k);
-    PyObject* const fallback = address ? PyObject_CallOneArg((PyObject*)&InterfaceType, address) : NULL;
+    PyObject* const fallback = address ? PyObject_Vectorcall((PyObject*)InterfaceType, &address, 1, NULL) : NULL;
     PyObject* const interfaces = fallback ? PyTuple_Pack(1, fallback) : NULL;
     Py_XDECREF(fallback);
     Py_XDECREF(address);
@@ -2911,28 +3041,34 @@ static int server_metrics(PyObject* metrics, ucall_server_options_t* config, uca
 
 static PyObject* Server_new(PyTypeObject* type, PyObject* positional, PyObject* keywords) {
     PyObject *backend = NULL, *cpu_class_ceiling = NULL, *log = NULL, *log_level = NULL, *log_format = NULL,
-             *metrics = NULL;
+             *metrics = NULL, *reply_timeout = NULL;
     ucall_py_argument_t const arguments[] = {{"backend", &backend},
                                              {"cpu_class_ceiling", &cpu_class_ceiling},
                                              {"log", &log},
                                              {"log_level", &log_level},
                                              {"log_format", &log_format},
-                                             {"metrics", &metrics}};
+                                             {"metrics", &metrics},
+                                             {"reply_timeout_microseconds", &reply_timeout}};
     if (ucall_py_parse_tuple("Server", NULL, keywords, 0, 0, arguments, sizeof(arguments) / sizeof(arguments[0])) != 0)
         return NULL;
     ucall_server_options_t config = {0};
     int backend_value = ucall_io_backend_automatic_k, cpu_class_value = ucall_cpu_class_unknown_k;
     if (ucall_py_enum_from_object(backend, "backend", &ucall_py_backend_enum, &backend_value) != 0 ||
-        ucall_py_enum_from_object(cpu_class_ceiling, "cpu_class_ceiling", &ucall_py_cpu_class_enum, &cpu_class_value) !=
-            0)
+        ucall_py_class_from_object(cpu_class_ceiling, "cpu_class_ceiling", &ucall_py_cpu_class_enum,
+                                   &cpu_class_value) != 0 ||
+        ucall_py_size_from_object(reply_timeout, "reply_timeout_microseconds", &config.reply_timeout_microseconds) != 0)
         return NULL;
     config.backend = (ucall_io_backend_t)backend_value;
     config.cpu_class_ceiling = (ucall_cpu_class_t)cpu_class_value;
     if (ucall_py_log_from_objects(log, log_level, log_format, &config.log) != 0) return NULL;
     if (log == Py_None) log = NULL;
     if (metrics == Py_None) metrics = NULL;
-    if (metrics && !Py_IS_TYPE(metrics, &MetricsType))
-        return PyErr_Format(PyExc_TypeError, "'metrics' must be a ucall.Metrics, got %s", Py_TYPE(metrics)->tp_name);
+    if (metrics && !Py_IS_TYPE(metrics, MetricsType)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(metrics));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'metrics' must be a ucall.Metrics, got %U", type_name);
+        Py_XDECREF(type_name);
+        return NULL;
+    }
     ucall_py_header_lines_t tags;
     if (server_metrics(metrics, &config, &tags) != 0) return NULL;
 
@@ -2941,17 +3077,18 @@ static PyObject* Server_new(PyTypeObject* type, PyObject* positional, PyObject* 
         ucall_py_header_lines_release(&tags);
         return NULL;
     }
-    Py_ssize_t const interfaces_count = PyTuple_GET_SIZE(interfaces);
+    Py_ssize_t const interfaces_count = PyTuple_Size(interfaces);
     size_t directories_count = 0;
     for (Py_ssize_t index = 0; index != interfaces_count; ++index)
-        directories_count += (size_t)PyTuple_GET_SIZE(
-            ((Interface*)PyTuple_GET_ITEM(interfaces, index))->reply_directories);
+        directories_count += (size_t)PyTuple_Size(((Interface*)PyTuple_GetItem(interfaces, index))->reply_directories);
     ucall_network_interface_t* const network_interfaces = PyMem_Calloc((size_t)interfaces_count,
                                                                        sizeof(ucall_network_interface_t));
     ucall_noise_key_t* const keys = PyMem_Calloc((size_t)interfaces_count, sizeof(ucall_noise_key_t));
     ucall_bytes_view_t* const directories = PyMem_Calloc(directories_count ? directories_count : 1,
                                                          sizeof(ucall_bytes_view_t));
-    Server* const self = network_interfaces && keys && directories ? (Server*)type->tp_alloc(type, 0) : NULL;
+    Server* const self = network_interfaces && keys && directories
+                             ? (Server*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0)
+                             : NULL;
     if (!self) {
         if (!PyErr_Occurred()) PyErr_NoMemory();
         PyMem_Free(network_interfaces);
@@ -2967,7 +3104,7 @@ static PyObject* Server_new(PyTypeObject* type, PyObject* positional, PyObject* 
     int filled = 0;
     ucall_bytes_view_t* directory = directories;
     for (Py_ssize_t index = 0; filled == 0 && index != interfaces_count; ++index) {
-        Interface const* const source = (Interface const*)PyTuple_GET_ITEM(interfaces, index);
+        Interface const* const source = (Interface const*)PyTuple_GetItem(interfaces, index);
         ucall_network_interface_t* const target = &network_interfaces[index];
         Py_ssize_t address_length = 0, device_length = 0;
         char const* const address = PyUnicode_AsUTF8AndSize(source->address, &address_length);
@@ -2981,7 +3118,7 @@ static PyObject* Server_new(PyTypeObject* type, PyObject* positional, PyObject* 
         target->key_exchange = source->key_exchange;
         target->send_policy = source->send_policy;
         if (source->noise_private_key) {
-            memcpy(keys[index], PyBytes_AS_STRING(source->noise_private_key), sizeof(ucall_noise_key_t));
+            memcpy(keys[index], PyBytes_AsString(source->noise_private_key), sizeof(ucall_noise_key_t));
             target->noise_private_key = (ucall_noise_key_t const*)&keys[index];
         }
         if (source->peer_authorizer) {
@@ -2989,24 +3126,24 @@ static PyObject* Server_new(PyTypeObject* type, PyObject* positional, PyObject* 
             target->peer_authorizer_context = source->peer_authorizer;
         }
         if (source->noise_peer_key)
-            target->noise_peer_key = (ucall_noise_key_t const*)PyBytes_AS_STRING(source->noise_peer_key);
+            target->noise_peer_key = (ucall_noise_key_t const*)PyBytes_AsString(source->noise_peer_key);
         if (source->noise_pre_shared_key)
-            target->noise_pre_shared_key = (ucall_noise_key_t const*)PyBytes_AS_STRING(source->noise_pre_shared_key);
+            target->noise_pre_shared_key = (ucall_noise_key_t const*)PyBytes_AsString(source->noise_pre_shared_key);
         target->event_loops = (size_t)source->event_loops;
         target->max_concurrent_connections = (size_t)source->max_concurrent_connections;
         target->max_pipelined_requests = (size_t)source->max_pipelined_requests;
         target->max_request_bytes = (size_t)source->max_request_bytes;
         target->reply_directories = directory;
-        target->reply_directories_count = (size_t)PyTuple_GET_SIZE(source->reply_directories);
+        target->reply_directories_count = (size_t)PyTuple_Size(source->reply_directories);
         for (size_t position = 0; filled == 0 && position != target->reply_directories_count; ++position)
-            filled = ucall_py_text_from_object(PyTuple_GET_ITEM(source->reply_directories, (Py_ssize_t)position),
+            filled = ucall_py_text_from_object(PyTuple_GetItem(source->reply_directories, (Py_ssize_t)position),
                                                "reply_directories", directory++);
     }
     config.interfaces = network_interfaces;
     config.interfaces_count = (size_t)interfaces_count;
     self->endpoints = filled == 0 ? PyList_New(0) : NULL;
     ucall_outcome_t outcome = {0};
-    ucall_server_init_t init = {&self->handle, &outcome, &config, &self->resolved};
+    ucall_server_init_t init = {&self->handle, &outcome, &config, NULL};
     if (self->endpoints) ucall_server_init(&init);
     memset(keys, 0, (size_t)interfaces_count * sizeof(ucall_noise_key_t));
     PyMem_Free(network_interfaces);
@@ -3017,17 +3154,28 @@ static PyObject* Server_new(PyTypeObject* type, PyObject* positional, PyObject* 
         Py_DECREF(self);
         return NULL;
     }
-    for (size_t index = 0; index != self->resolved.interfaces_count; ++index)
-        if (self->resolved.interfaces[index].event_loops > self->event_loops)
-            self->event_loops = self->resolved.interfaces[index].event_loops;
+    self->identity = ucall_server_identity(self->handle);
     return (PyObject*)self;
 }
 
 static int Server_traverse(Server* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE((PyObject*)self));
     Py_VISIT(self->interfaces);
     Py_VISIT(self->endpoints);
     Py_VISIT(self->log);
     return 0;
+}
+
+/** Cuts and closes a server a collected cycle holds before any of that cycle is cleared, as the C
+ *  handle calls into its endpoints, interfaces and log until the close returns. */
+static void Server_finalize(Server* self) {
+    PyObject* const pending = PyErr_GetRaisedException();
+    Py_BEGIN_ALLOW_THREADS;
+    ucall_server_stop(self->handle);
+    ucall_server_stop(self->handle);
+    ucall_server_close(self->handle);
+    Py_END_ALLOW_THREADS;
+    PyErr_SetRaisedException(pending);
 }
 
 static int Server_clear(Server* self) {
@@ -3038,73 +3186,104 @@ static int Server_clear(Server* self) {
 }
 
 static void Server_dealloc(Server* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
     PyObject_GC_UnTrack(self);
     // Every polling caller holds a reference, so none is inside the server when the last one goes.
-    ucall_server_t const handle = self->handle;
-    self->handle = NULL;
-    if (handle) {
-        Py_BEGIN_ALLOW_THREADS;
-        ucall_server_stop(handle);
-        ucall_server_free(handle);
-        Py_END_ALLOW_THREADS;
-    }
+    Py_BEGIN_ALLOW_THREADS;
+    ucall_server_free(self->handle);
+    Py_END_ALLOW_THREADS;
     Server_clear(self);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
-static char const doc_Server_add_endpoint[] =                                                          //
-    "add_endpoint(path, verb, handler, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable\n"       //
-    "\n"                                                                                               //
-    "Routes `verb` requests matching the URI template `path` to `handler`, on the polling thread.\n"   //
-    "\n"                                                                                               //
-    "A handler taking one parameter annotated `Request` receives the request, which it may answer\n"   //
-    "later from any thread, and what it returns other than None is the reply. Any other handler's\n"   //
-    "parameters, annotated `str`, `int`, `float`, `bool` or `bytes` or left bare, bind by name from\n" //
-    "a path placeholder, then the query, then a JSON object body, then their defaults; a missing\n"    //
-    "or malformed value answers 400, and None returned answers 204. Returned bytes-like objects\n"     //
-    "reply as binary, `str` as UTF-8 text, and anything else as JSON. An exception answers 500.\n"     //
-    "\n"                                                                                               //
-    "Args:\n"                                                                                          //
-    "  path (str): A URI template such as `/users/{name}` or `/files/{*path}`.\n"                      //
-    "  verb (Verb): The method to answer; `Verb.ANY` answers every one.\n"                             //
-    "  handler (Callable): The function to route to.\n"                                                //
-    "  body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` runs the handler once the\n"    //
-    "    headers arrived, its body pulled through `DetachedRequest.body_chunks`. Defaults to\n"        //
-    "    buffered.\n"                                                                                  //
-    "\n"                                                                                               //
-    "Returns:\n"                                                                                       //
-    "  Callable: `handler` itself.\n"                                                                  //
-    "\n"                                                                                               //
-    "Raises:\n"                                                                                        //
-    "  TypeError: A parameter that cannot bind, such as `*args` or one annotated `list`.\n"            //
-    "  Error: A duplicate route or an invalid template.\n"                                             //
-    "\n"                                                                                               //
-    "Example:\n"                                                                                       //
-    "  >>> def scale(value: float, factor: float = 2.0):\n"                                            //
-    "  ...     return value * factor\n"                                                                //
-    "  >>> server.add_endpoint(\"/scale/{value}\", ucall.Verb.GET, scale) is scale\n"                  //
+/** A registration as a decorator: <tt>functools.partial(self.method, path, verb, **keywords)</tt>. */
+static PyObject* registration_decorator(Server* self, char const* method, PyObject* path, PyObject* verb,
+                                        PyObject* keywords) {
+    PyObject* const functools = PyImport_ImportModule("functools");
+    PyObject* const partial = functools ? PyObject_GetAttrString(functools, "partial") : NULL;
+    PyObject* const bound = partial ? PyObject_GetAttrString((PyObject*)self, method) : NULL;
+    PyObject* const arguments = bound ? PyTuple_Pack(3, bound, path, verb) : NULL;
+    PyObject* const decorator = arguments ? PyObject_Call(partial, arguments, keywords) : NULL;
+    Py_XDECREF(arguments);
+    Py_XDECREF(bound);
+    Py_XDECREF(partial);
+    Py_XDECREF(functools);
+    return decorator;
+}
+
+/** The decorator @c add_http_endpoint returns without a handler, passing @p body_delivery on. */
+static PyObject* server_route(Server* self, PyObject* path, PyObject* verb, PyObject* body_delivery) {
+    PyObject* const keywords = body_delivery ? Py_BuildValue("{sO}", "body_delivery", body_delivery) : NULL;
+    if (body_delivery && !keywords) return NULL;
+    PyObject* const decorator = registration_decorator(self, "add_http_endpoint", path, verb, keywords);
+    Py_XDECREF(keywords);
+    return decorator;
+}
+
+/** Refuses a @p handler that cannot be called. */
+static int handler_callable(PyObject* handler) {
+    if (PyCallable_Check(handler)) return 0;
+    PyObject* const type_name = ucall_py_type_name(Py_TYPE(handler));
+    if (type_name) PyErr_Format(PyExc_TypeError, "'handler' must be callable, got %U", type_name);
+    Py_XDECREF(type_name);
+    return -1;
+}
+
+static char const doc_Server_add_http_endpoint[] =                                                         //
+    "add_http_endpoint(path, verb, handler=None, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable\n" //
+    "\n"                                                                                                   //
+    "Routes `verb` requests matching the URI template `path` to `handler`, on the polling thread.\n"       //
+    "\n"                                                                                                   //
+    "A handler taking `(server, request)`, the second annotated `Request`, receives the request,\n"        //
+    "which it may answer later from any thread through the server, and what it returns other than\n"       //
+    "None is the reply. Any other handler's parameters, annotated `str`, `int`, `float`, `bool` or\n"      //
+    "`bytes` or left bare, bind by name from a path placeholder, then the query, then a JSON object\n"     //
+    "body, then their defaults; a missing or malformed value answers 400, and None returned answers\n"     //
+    "204. Returned bytes-like objects reply as binary, `str` as UTF-8 text, and anything else as\n"        //
+    "JSON. An exception answers 500.\n"                                                                    //
+    "\n"                                                                                                   //
+    "Args:\n"                                                                                              //
+    "  path (str): A URI template such as `/users/{name}` or `/files/{*path}`.\n"                          //
+    "  verb (Verb): The method to answer; `Verb.ANY` answers every one.\n"                                 //
+    "  handler (Callable, optional): The function to route to; omitted, the call returns a\n"              //
+    "    decorator registering the function it decorates.\n"                                               //
+    "  body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` runs the handler once the\n"        //
+    "    headers arrived, its body pulled through `request_body_chunks`. Defaults to buffered.\n"          //
+    "\n"                                                                                                   //
+    "Returns:\n"                                                                                           //
+    "  Callable: `handler` itself, or the decorator without one.\n"                                        //
+    "\n"                                                                                                   //
+    "Raises:\n"                                                                                            //
+    "  TypeError: A parameter that cannot bind, such as `*args` or one annotated `list`.\n"                //
+    "  Error: A duplicate route or an invalid template.\n"                                                 //
+    "\n"                                                                                                   //
+    "Example:\n"                                                                                           //
+    "  >>> def scale(value: float, factor: float = 2.0):\n"                                                //
+    "  ...     return value * factor\n"                                                                    //
+    "  >>> server.add_http_endpoint(\"/scale/{value}\", ucall.Verb.GET, scale) is scale\n"                 //
     "  True";
 
-static PyObject* Server_add_endpoint(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
+static PyObject* Server_add_http_endpoint(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     PyObject *path = NULL, *verb = NULL, *handler = NULL, *body_delivery = NULL;
     ucall_py_argument_t const arguments[] = {{"path", &path},
                                              {"verb", &verb},
                                              {"handler", &handler},
                                              {"body_delivery", &body_delivery}};
-    if (ucall_py_parse_fast("add_endpoint", values, count, names, 3, 3, arguments, 4) != 0) return NULL;
+    if (ucall_py_parse_fast("add_http_endpoint", values, count, names, 2, 3, arguments, 4) != 0) return NULL;
+    if (!handler) return server_route(self, path, verb, body_delivery);
     ucall_bytes_view_t template_view;
     int verb_value = 0, body_delivery_value = ucall_body_delivery_buffered_k;
     if (ucall_py_text_from_object(path, "path", &template_view) != 0 ||
         ucall_py_enum_from_object(verb, "verb", &ucall_py_verb_enum, &verb_value) != 0 ||
         ucall_py_enum_from_object(body_delivery, "body_delivery", &ucall_py_body_delivery_enum, &body_delivery_value) !=
-            0)
+            0 ||
+        handler_callable(handler) != 0)
         return NULL;
-    if (!PyCallable_Check(handler))
-        return PyErr_Format(PyExc_TypeError, "'handler' must be callable, got %s", Py_TYPE(handler)->tp_name);
-    Endpoint* const endpoint = PyObject_GC_New(Endpoint, &EndpointType);
+    Endpoint* const endpoint = PyObject_GC_New(Endpoint, EndpointType);
     if (!endpoint) return NULL;
     memset((char*)endpoint + sizeof(PyObject), 0, sizeof(Endpoint) - sizeof(PyObject));
-    endpoint->server = (Server*)Py_NewRef(self);
+    endpoint->server = self;
     endpoint->handler = Py_NewRef(handler);
     PyObject_GC_Track(endpoint);
     ucall_received_http_request_callback_t callback = NULL;
@@ -3128,64 +3307,68 @@ static PyObject* Server_add_endpoint(Server* self, PyObject* const* values, Py_s
     return added ? Py_NewRef(handler) : NULL;
 }
 
-static char const doc_Server_add_pooled_batch_endpoint[] =                                                //
-    "add_pooled_batch_endpoint(path, verb, handler, /, min_size=0, max_size=0,\n"                         //
-    "    max_latency_microseconds=0) -> PooledBatchEndpoint\n"                                            //
-    "\n"                                                                                                  //
-    "Queues matching requests from every event loop for `handler(requests)`, called in batches.\n"        //
-    "\n"                                                                                                  //
-    "A batch is due once `min_size` requests arrived, `max_size` are queued, or the oldest waited\n"      //
-    "`max_latency_microseconds`. The handler runs on the thread polling the returned endpoint and\n"      //
-    "replies to each request.\n"                                                                          //
-    "\n"                                                                                                  //
-    "Args:\n"                                                                                             //
-    "  path (str): A URI template such as \"/infer\".\n"                                                  //
-    "  verb (Verb): The method to answer; `Verb.ANY` answers every one.\n"                                //
-    "  handler (Callable[[list[Request]], object]): The function handed each batch.\n"                    //
-    "  min_size (int, optional): Requests that make a batch due at once; 0 means 1.\n"                    //
-    "  max_size (int, optional): Requests one batch holds at most; 0 means 32.\n"                         //
-    "  max_latency_microseconds (int, optional): The longest the oldest request waits for a batch to\n"   //
-    "    fill, in microseconds; 0 means 10 ms.\n"                                                         //
-    "\n"                                                                                                  //
-    "Returns:\n"                                                                                          //
-    "  PooledBatchEndpoint: The endpoint to drain with `take_batch` or `take_batches`.\n"                 //
-    "\n"                                                                                                  //
-    "Raises:\n"                                                                                           //
-    "  Error: A duplicate route or an invalid template.\n"                                                //
-    "\n"                                                                                                  //
-    "Example:\n"                                                                                          //
-    "  >>> endpoint = server.add_pooled_batch_endpoint(\"/sizes\", \"POST\", lambda requests: None, 4)\n" //
-    "  >>> endpoint in server.pooled_batch_endpoints\n"                                                   //
+static char const doc_Server_add_http_pooled_batch_endpoint[] =                                         //
+    "add_http_pooled_batch_endpoint(path, verb, handler=None, /, min_size=0, max_size=0,\n"             //
+    "    max_latency_microseconds=0) -> PooledBatchEndpoint\n"                                          //
+    "\n"                                                                                                //
+    "Queues matching requests from every event loop for `handler(server, requests)`, in batches.\n"     //
+    "\n"                                                                                                //
+    "A batch is due once `min_size` requests arrived, `max_size` are queued, or the oldest waited\n"    //
+    "`max_latency_microseconds`. The handler runs on the thread draining the returned endpoint with\n"  //
+    "`take_pooled_batch` or `take_pooled_batches`, and replies to each request.\n"                      //
+    "\n"                                                                                                //
+    "Args:\n"                                                                                           //
+    "  path (str): A URI template such as \"/infer\".\n"                                                //
+    "  verb (Verb): The method to answer; `Verb.ANY` answers every one.\n"                              //
+    "  handler (Callable[[Server, list[Request]], object], optional): The function handed each\n"       //
+    "    batch; omitted, the call returns a decorator registering the function it decorates.\n"         //
+    "  min_size (int, optional): Requests that make a batch due at once; 0 means 1.\n"                  //
+    "  max_size (int, optional): Requests one batch holds at most; 0 means 32.\n"                       //
+    "  max_latency_microseconds (int, optional): The longest the oldest request waits for a batch to\n" //
+    "    fill, in microseconds; 0 means 10 ms.\n"                                                       //
+    "\n"                                                                                                //
+    "Returns:\n"                                                                                        //
+    "  PooledBatchEndpoint: The endpoint to drain, or the decorator returning it.\n"                    //
+    "\n"                                                                                                //
+    "Raises:\n"                                                                                         //
+    "  Error: A duplicate route or an invalid template.\n"                                              //
+    "\n"                                                                                                //
+    "Example:\n"                                                                                        //
+    "  >>> endpoint = server.add_http_pooled_batch_endpoint(\"/sizes\", ucall.Verb.POST,\n"             //
+    "  ...                                                  lambda server, requests: None, 4)\n"        //
+    "  >>> endpoint in server.pooled_batch_endpoints\n"                                                 //
     "  True";
 
-static char const doc_Server_add_local_batch_endpoint[] =                                                //
-    "add_local_batch_endpoint(path, verb, handler, /, min_size=0, max_size=0,\n"                         //
-    "    max_latency_microseconds=0) -> LocalBatchEndpoint\n"                                            //
-    "\n"                                                                                                 //
-    "Batches matching requests on each event loop apart for `handler(requests)`.\n"                      //
-    "\n"                                                                                                 //
-    "Takes the bounds of `add_pooled_batch_endpoint`, but each event loop runs the handler on its own\n" //
-    "requests inside `take_call` or `take_calls`, so nothing polls the endpoint, its batches mix no\n"   //
-    "two loops, and the handler must not take calls.\n"                                                  //
-    "\n"                                                                                                 //
-    "Args:\n"                                                                                            //
-    "  path (str): A URI template such as \"/infer\".\n"                                                 //
-    "  verb (Verb): The method to answer; `Verb.ANY` answers every one.\n"                               //
-    "  handler (Callable[[list[Request]], object]): The function handed each batch.\n"                   //
-    "  min_size (int, optional): Requests that make a batch due at once; 0 means 1.\n"                   //
-    "  max_size (int, optional): Requests one batch holds at most; 0 means 32.\n"                        //
-    "  max_latency_microseconds (int, optional): The longest the oldest request waits for a batch to\n"  //
-    "    fill, in microseconds; 0 means 10 ms.\n"                                                        //
-    "\n"                                                                                                 //
-    "Returns:\n"                                                                                         //
-    "  LocalBatchEndpoint: The endpoint to count with `statistics`.\n"                                   //
-    "\n"                                                                                                 //
-    "Raises:\n"                                                                                          //
-    "  Error: A duplicate route or an invalid template.\n"                                               //
-    "\n"                                                                                                 //
-    "Example:\n"                                                                                         //
-    "  >>> endpoint = server.add_local_batch_endpoint(\"/sizes\", \"POST\", lambda requests: None, 4)\n" //
-    "  >>> endpoint in server.pooled_batch_endpoints\n"                                                  //
+static char const doc_Server_add_http_local_batch_endpoint[] =                                          //
+    "add_http_local_batch_endpoint(path, verb, handler=None, /, min_size=0, max_size=0,\n"              //
+    "    max_latency_microseconds=0) -> LocalBatchEndpoint\n"                                           //
+    "\n"                                                                                                //
+    "Batches matching requests on each event loop apart for `handler(server, requests)`.\n"             //
+    "\n"                                                                                                //
+    "Takes the bounds of `add_http_pooled_batch_endpoint`, but each event loop runs the handler on\n"   //
+    "its own requests inside `take_call` or `take_calls`, so nothing drains the endpoint, its\n"        //
+    "batches mix no two loops, and the handler must not take calls.\n"                                  //
+    "\n"                                                                                                //
+    "Args:\n"                                                                                           //
+    "  path (str): A URI template such as \"/infer\".\n"                                                //
+    "  verb (Verb): The method to answer; `Verb.ANY` answers every one.\n"                              //
+    "  handler (Callable[[Server, list[Request]], object], optional): The function handed each\n"       //
+    "    batch; omitted, the call returns a decorator registering the function it decorates.\n"         //
+    "  min_size (int, optional): Requests that make a batch due at once; 0 means 1.\n"                  //
+    "  max_size (int, optional): Requests one batch holds at most; 0 means 32.\n"                       //
+    "  max_latency_microseconds (int, optional): The longest the oldest request waits for a batch to\n" //
+    "    fill, in microseconds; 0 means 10 ms.\n"                                                       //
+    "\n"                                                                                                //
+    "Returns:\n"                                                                                        //
+    "  LocalBatchEndpoint: The endpoint to count, or the decorator returning it.\n"                     //
+    "\n"                                                                                                //
+    "Raises:\n"                                                                                         //
+    "  Error: A duplicate route or an invalid template.\n"                                              //
+    "\n"                                                                                                //
+    "Example:\n"                                                                                        //
+    "  >>> endpoint = server.add_http_local_batch_endpoint(\"/sizes\", ucall.Verb.POST,\n"              //
+    "  ...                                                 lambda server, requests: None, 4)\n"         //
+    "  >>> endpoint in server.pooled_batch_endpoints\n"                                                 //
     "  False";
 
 static PyObject* server_add_batch_endpoint(Server* self, char const* method, PyTypeObject* type,
@@ -3195,7 +3378,17 @@ static PyObject* server_add_batch_endpoint(Server* self, char const* method, PyT
     ucall_py_argument_t const arguments[] = {{"path", &path},         {"verb", &verb},
                                              {"handler", &handler},   {"min_size", &min_size},
                                              {"max_size", &max_size}, {"max_latency_microseconds", &max_latency}};
-    if (ucall_py_parse_fast(method, values, count, names, 3, 6, arguments, 6) != 0) return NULL;
+    if (ucall_py_parse_fast(method, values, count, names, 2, 6, arguments, 6) != 0) return NULL;
+    if (!handler) {
+        PyObject* keywords = PyDict_New();
+        for (size_t index = 3; keywords && index != 6; ++index)
+            if (*arguments[index].value &&
+                PyDict_SetItemString(keywords, arguments[index].name, *arguments[index].value) != 0)
+                Py_CLEAR(keywords);
+        PyObject* const decorator = keywords ? registration_decorator(self, method, path, verb, keywords) : NULL;
+        Py_XDECREF(keywords);
+        return decorator;
+    }
     ucall_bytes_view_t template_view;
     int verb_value = 0;
     size_t minimum = 0, maximum = 0, latency = 0;
@@ -3203,14 +3396,14 @@ static PyObject* server_add_batch_endpoint(Server* self, char const* method, PyT
         ucall_py_enum_from_object(verb, "verb", &ucall_py_verb_enum, &verb_value) != 0 ||
         ucall_py_size_from_object(min_size, "min_size", &minimum) != 0 ||
         ucall_py_size_from_object(max_size, "max_size", &maximum) != 0 ||
-        ucall_py_size_from_object(max_latency, "max_latency_microseconds", &latency) != 0)
+        ucall_py_size_from_object(max_latency, "max_latency_microseconds", &latency) != 0 ||
+        handler_callable(handler) != 0)
         return NULL;
-    if (!PyCallable_Check(handler))
-        return PyErr_Format(PyExc_TypeError, "'handler' must be callable, got %s", Py_TYPE(handler)->tp_name);
     BatchEndpoint* const endpoint = PyObject_GC_New(BatchEndpoint, type);
     if (!endpoint) return NULL;
     endpoint->handle = NULL;
-    endpoint->server = (Server*)Py_NewRef(self);
+    endpoint->identity = self->identity;
+    endpoint->server = self;
     endpoint->handler = Py_NewRef(handler);
     PyObject_GC_Track(endpoint);
     ucall_outcome_t outcome = {0};
@@ -3225,47 +3418,16 @@ static PyObject* server_add_batch_endpoint(Server* self, char const* method, PyT
     return (PyObject*)endpoint;
 }
 
-static PyObject* Server_add_pooled_batch_endpoint(Server* self, PyObject* const* values, Py_ssize_t count,
-                                                  PyObject* names) {
-    return server_add_batch_endpoint(self, "add_pooled_batch_endpoint", &PooledBatchEndpointType,
+static PyObject* Server_add_http_pooled_batch_endpoint(Server* self, PyObject* const* values, Py_ssize_t count,
+                                                       PyObject* names) {
+    return server_add_batch_endpoint(self, "add_http_pooled_batch_endpoint", PooledBatchEndpointType,
                                      ucall_server_add_http_pooled_batch_endpoint, values, count, names);
 }
 
-static PyObject* Server_add_local_batch_endpoint(Server* self, PyObject* const* values, Py_ssize_t count,
-                                                 PyObject* names) {
-    return server_add_batch_endpoint(self, "add_local_batch_endpoint", &LocalBatchEndpointType,
+static PyObject* Server_add_http_local_batch_endpoint(Server* self, PyObject* const* values, Py_ssize_t count,
+                                                      PyObject* names) {
+    return server_add_batch_endpoint(self, "add_http_local_batch_endpoint", LocalBatchEndpointType,
                                      ucall_server_add_http_local_batch_endpoint, values, count, names);
-}
-
-/** A registration as a decorator: `functools.partial(self.<method>, path, verb, **keywords)`. */
-static PyObject* registration_decorator(Server* self, char const* method, PyObject* path, PyObject* verb,
-                                        PyObject* keywords) {
-    PyObject* const functools = PyImport_ImportModule("functools");
-    PyObject* const partial = functools ? PyObject_GetAttrString(functools, "partial") : NULL;
-    PyObject* const bound = partial ? PyObject_GetAttrString((PyObject*)self, method) : NULL;
-    PyObject* const arguments = bound ? PyTuple_Pack(3, bound, path, verb) : NULL;
-    PyObject* const decorator = arguments ? PyObject_Call(partial, arguments, keywords) : NULL;
-    Py_XDECREF(arguments);
-    Py_XDECREF(bound);
-    Py_XDECREF(partial);
-    Py_XDECREF(functools);
-    return decorator;
-}
-
-/** The decorator registering a handler for @p verb, or @p verb_value without one, at @p path. */
-static PyObject* server_route(Server* self, PyObject* path, PyObject* verb, int verb_value, PyObject* body_delivery) {
-    ucall_bytes_view_t template_view;
-    if (ucall_py_text_from_object(path, "path", &template_view) != 0 ||
-        ucall_py_enum_from_object(verb, "verb", &ucall_py_verb_enum, &verb_value) != 0)
-        return NULL;
-    PyObject* const member = ucall_py_enum_to_object(&ucall_py_verb_enum, verb_value);
-    PyObject* const keywords = member && body_delivery ? Py_BuildValue("{sO}", "body_delivery", body_delivery) : NULL;
-    PyObject* const decorator = member && (keywords || !body_delivery)
-                                    ? registration_decorator(self, "add_endpoint", path, member, keywords)
-                                    : NULL;
-    Py_XDECREF(keywords);
-    Py_XDECREF(member);
-    return decorator;
 }
 
 /** Parses @c get and its siblings, which differ only in @p verb. */
@@ -3274,221 +3436,125 @@ static PyObject* server_route_verb(Server* self, char const* name, ucall_verb_t 
     PyObject *path = NULL, *body_delivery = NULL;
     ucall_py_argument_t const arguments[] = {{"path", &path}, {"body_delivery", &body_delivery}};
     if (ucall_py_parse_fast(name, values, count, names, 1, 1, arguments, 2) != 0) return NULL;
-    return server_route(self, path, NULL, verb, body_delivery);
+    PyObject* const member = ucall_py_enum_to_object(&ucall_py_verb_enum, verb);
+    PyObject* const decorator = member ? server_route(self, path, member, body_delivery) : NULL;
+    Py_XDECREF(member);
+    return decorator;
 }
 
-static char const doc_Server_route[] =                                                               //
-    "route(path, verb=Verb.GET, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"       //
-    "\n"                                                                                             //
-    "Registers the decorated function for `verb` requests matching the URI template `path`.\n"       //
-    "\n"                                                                                             //
-    "Args:\n"                                                                                        //
-    "  path (str): A URI template such as \"/users/{name}\".\n"                                      //
-    "  verb (Verb, optional): The method to answer. Defaults to `Verb.GET`.\n"                       //
-    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
-    "\n"                                                                                             //
-    "Returns:\n"                                                                                     //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
-    "\n"                                                                                             //
-    "Example:\n"                                                                                     //
-    "  >>> @server.route(\"/anything\", ucall.Verb.ANY)\n"                                           //
-    "  ... def anything(request: ucall.Request):\n"                                                  //
-    "  ...     return request.verb.name";
-
-static PyObject* Server_route(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
-    PyObject *path = NULL, *verb = NULL, *body_delivery = NULL;
-    ucall_py_argument_t const arguments[] = {{"path", &path}, {"verb", &verb}, {"body_delivery", &body_delivery}};
-    if (ucall_py_parse_fast("route", values, count, names, 1, 2, arguments, 3) != 0) return NULL;
-    return server_route(self, path, verb, ucall_verb_get_k, body_delivery);
-}
-
-static char const doc_Server_get[] =                                                                 //
-    "get(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                     //
-    "\n"                                                                                             //
-    "Registers the decorated function for GET requests matching the URI template `path`.\n"          //
-    "\n"                                                                                             //
-    "Args:\n"                                                                                        //
-    "  path (str): A URI template such as \"/users/{name}\".\n"                                      //
-    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
-    "\n"                                                                                             //
-    "Returns:\n"                                                                                     //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
-    "\n"                                                                                             //
-    "Example:\n"                                                                                     //
-    "  >>> @server.get(\"/users/{name}\")\n"                                                         //
-    "  ... def user(name: str, verbose: bool = False):\n"                                            //
+static char const doc_Server_get[] =                                                                      //
+    "get(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                          //
+    "\n"                                                                                                  //
+    "Registers the decorated function for GET requests matching the URI template `path`.\n"               //
+    "\n"                                                                                                  //
+    "Args:\n"                                                                                             //
+    "  path (str): A URI template such as \"/users/{name}\".\n"                                           //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_http_endpoint` takes it.\n" //
+    "\n"                                                                                                  //
+    "Returns:\n"                                                                                          //
+    "  Callable[[F], F]: A decorator calling `add_http_endpoint`, returning the function.\n"              //
+    "\n"                                                                                                  //
+    "Example:\n"                                                                                          //
+    "  >>> @server.get(\"/users/{name}\")\n"                                                              //
+    "  ... def user(name: str, verbose: bool = False):\n"                                                 //
     "  ...     return {\"name\": name, \"verbose\": verbose}";
 
 static PyObject* Server_get(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return server_route_verb(self, "get", ucall_verb_get_k, values, count, names);
 }
 
-static char const doc_Server_post[] =                                                                //
-    "post(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                    //
-    "\n"                                                                                             //
-    "Registers the decorated function for POST requests matching the URI template `path`.\n"         //
-    "\n"                                                                                             //
-    "Args:\n"                                                                                        //
-    "  path (str): A URI template such as \"/sum\".\n"                                               //
-    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
-    "\n"                                                                                             //
-    "Returns:\n"                                                                                     //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
-    "\n"                                                                                             //
-    "Example:\n"                                                                                     //
-    "  >>> @server.post(\"/sum\")\n"                                                                 //
-    "  ... def sum(a: int, b: float = 0.5):\n"                                                       //
+static char const doc_Server_post[] =                                                                     //
+    "post(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                         //
+    "\n"                                                                                                  //
+    "Registers the decorated function for POST requests matching the URI template `path`.\n"              //
+    "\n"                                                                                                  //
+    "Args:\n"                                                                                             //
+    "  path (str): A URI template such as \"/sum\".\n"                                                    //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_http_endpoint` takes it.\n" //
+    "\n"                                                                                                  //
+    "Returns:\n"                                                                                          //
+    "  Callable[[F], F]: A decorator calling `add_http_endpoint`, returning the function.\n"              //
+    "\n"                                                                                                  //
+    "Example:\n"                                                                                          //
+    "  >>> @server.post(\"/sum\")\n"                                                                      //
+    "  ... def sum(a: int, b: float = 0.5):\n"                                                            //
     "  ...     return a + b";
 
 static PyObject* Server_post(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return server_route_verb(self, "post", ucall_verb_post_k, values, count, names);
 }
 
-static char const doc_Server_put[] =                                                                 //
-    "put(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                     //
-    "\n"                                                                                             //
-    "Registers the decorated function for PUT requests matching the URI template `path`.\n"          //
-    "\n"                                                                                             //
-    "Args:\n"                                                                                        //
-    "  path (str): A URI template such as `/files/{*path}`.\n"                                       //
-    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
-    "\n"                                                                                             //
-    "Returns:\n"                                                                                     //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
-    "\n"                                                                                             //
-    "Example:\n"                                                                                     //
-    "  >>> @server.put(\"/files/{*path}\")\n"                                                        //
-    "  ... def store(request: ucall.Request):\n"                                                     //
-    "  ...     return len(request.body)";
+static char const doc_Server_put[] =                                                                      //
+    "put(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                          //
+    "\n"                                                                                                  //
+    "Registers the decorated function for PUT requests matching the URI template `path`.\n"               //
+    "\n"                                                                                                  //
+    "Args:\n"                                                                                             //
+    "  path (str): A URI template such as `/files/{*path}`.\n"                                            //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_http_endpoint` takes it.\n" //
+    "\n"                                                                                                  //
+    "Returns:\n"                                                                                          //
+    "  Callable[[F], F]: A decorator calling `add_http_endpoint`, returning the function.\n"              //
+    "\n"                                                                                                  //
+    "Example:\n"                                                                                          //
+    "  >>> @server.put(\"/files/{*path}\")\n"                                                             //
+    "  ... def store(server: ucall.Server, request: ucall.Request):\n"                                    //
+    "  ...     return len(server.request_body(request))";
 
 static PyObject* Server_put(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return server_route_verb(self, "put", ucall_verb_put_k, values, count, names);
 }
 
-static char const doc_Server_delete[] =                                                              //
-    "delete(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                  //
-    "\n"                                                                                             //
-    "Registers the decorated function for DELETE requests matching the URI template `path`.\n"       //
-    "\n"                                                                                             //
-    "Args:\n"                                                                                        //
-    "  path (str): A URI template such as `/files/{*path}`.\n"                                       //
-    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
-    "\n"                                                                                             //
-    "Returns:\n"                                                                                     //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
-    "\n"                                                                                             //
-    "Example:\n"                                                                                     //
-    "  >>> @server.delete(\"/files/{*path}\")\n"                                                     //
-    "  ... def remove(path: str):\n"                                                                 //
+static char const doc_Server_delete[] =                                                                   //
+    "delete(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                       //
+    "\n"                                                                                                  //
+    "Registers the decorated function for DELETE requests matching the URI template `path`.\n"            //
+    "\n"                                                                                                  //
+    "Args:\n"                                                                                             //
+    "  path (str): A URI template such as `/files/{*path}`.\n"                                            //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_http_endpoint` takes it.\n" //
+    "\n"                                                                                                  //
+    "Returns:\n"                                                                                          //
+    "  Callable[[F], F]: A decorator calling `add_http_endpoint`, returning the function.\n"              //
+    "\n"                                                                                                  //
+    "Example:\n"                                                                                          //
+    "  >>> @server.delete(\"/files/{*path}\")\n"                                                          //
+    "  ... def remove(path: str):\n"                                                                      //
     "  ...     return None";
 
 static PyObject* Server_delete(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return server_route_verb(self, "delete", ucall_verb_delete_k, values, count, names);
 }
 
-static char const doc_Server_patch[] =                                                               //
-    "patch(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                   //
-    "\n"                                                                                             //
-    "Registers the decorated function for PATCH requests matching the URI template `path`.\n"        //
-    "\n"                                                                                             //
-    "Args:\n"                                                                                        //
-    "  path (str): A URI template such as \"/users/{name}\".\n"                                      //
-    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_endpoint` takes it.\n" //
-    "\n"                                                                                             //
-    "Returns:\n"                                                                                     //
-    "  Callable[[F], F]: A decorator calling `add_endpoint` and returning the function as is.\n"     //
-    "\n"                                                                                             //
-    "Example:\n"                                                                                     //
-    "  >>> @server.patch(\"/users/{name}\")\n"                                                       //
-    "  ... def rename(name: str, alias: str):\n"                                                     //
+static char const doc_Server_patch[] =                                                                    //
+    "patch(path, /, *, body_delivery=BodyDelivery.BUFFERED) -> Callable[[F], F]\n"                        //
+    "\n"                                                                                                  //
+    "Registers the decorated function for PATCH requests matching the URI template `path`.\n"             //
+    "\n"                                                                                                  //
+    "Args:\n"                                                                                             //
+    "  path (str): A URI template such as \"/users/{name}\".\n"                                           //
+    "  body_delivery (BodyDelivery, optional): When the handler runs, as `add_http_endpoint` takes it.\n" //
+    "\n"                                                                                                  //
+    "Returns:\n"                                                                                          //
+    "  Callable[[F], F]: A decorator calling `add_http_endpoint`, returning the function.\n"              //
+    "\n"                                                                                                  //
+    "Example:\n"                                                                                          //
+    "  >>> @server.patch(\"/users/{name}\")\n"                                                            //
+    "  ... def rename(name: str, alias: str):\n"                                                          //
     "  ...     return f\"{name} is {alias}\"";
 
 static PyObject* Server_patch(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     return server_route_verb(self, "patch", ucall_verb_patch_k, values, count, names);
 }
 
-static char const doc_Server_pooled_batch[] =                                                              //
-    "pooled_batch(path, verb=Verb.POST, *, min_size=0, max_size=0, max_latency_microseconds=0)\n"          //
-    "    -> Callable[[Callable[[list[Request]], object]], PooledBatchEndpoint]\n"                          //
-    "\n"                                                                                                   //
-    "Registers the decorated `handler(requests)` as a pooled batch endpoint, replacing it with that.\n"    //
-    "\n"                                                                                                   //
-    "Args:\n"                                                                                              //
-    "  path (str): A URI template such as \"/infer\".\n"                                                   //
-    "  verb (Verb, optional): The method to answer. Defaults to `Verb.POST`.\n"                            //
-    "  min_size (int, optional): Requests that make a batch due at once; 0 means 1.\n"                     //
-    "  max_size (int, optional): Requests one batch holds at most; 0 means 32.\n"                          //
-    "  max_latency_microseconds (int, optional): The longest the oldest request waits, in microseconds;\n" //
-    "    0 means 10 ms.\n"                                                                                 //
-    "\n"                                                                                                   //
-    "Returns:\n"                                                                                           //
-    "  Callable: A decorator calling `add_pooled_batch_endpoint` and returning the endpoint it made.\n"    //
-    "\n"                                                                                                   //
-    "Example:\n"                                                                                           //
-    "  >>> @server.pooled_batch(\"/reverse\", min_size=4, max_size=4)\n"                                   //
-    "  ... def reverse(requests: list[ucall.Request]):\n"                                                  //
-    "  ...     for request in reversed(requests):\n"                                                       //
-    "  ...         request.reply(request.body)\n"                                                          //
-    "  >>> type(reverse).__name__\n"                                                                       //
-    "  'PooledBatchEndpoint'";
-
-static char const doc_Server_local_batch[] =                                                               //
-    "local_batch(path, verb=Verb.POST, *, min_size=0, max_size=0, max_latency_microseconds=0)\n"           //
-    "    -> Callable[[Callable[[list[Request]], object]], LocalBatchEndpoint]\n"                           //
-    "\n"                                                                                                   //
-    "Registers the decorated `handler(requests)` as a local batch endpoint, replacing it with that.\n"     //
-    "\n"                                                                                                   //
-    "Args:\n"                                                                                              //
-    "  path (str): A URI template such as \"/infer\".\n"                                                   //
-    "  verb (Verb, optional): The method to answer. Defaults to `Verb.POST`.\n"                            //
-    "  min_size (int, optional): Requests that make a batch due at once; 0 means 1.\n"                     //
-    "  max_size (int, optional): Requests one batch holds at most; 0 means 32.\n"                          //
-    "  max_latency_microseconds (int, optional): The longest the oldest request waits, in microseconds;\n" //
-    "    0 means 10 ms.\n"                                                                                 //
-    "\n"                                                                                                   //
-    "Returns:\n"                                                                                           //
-    "  Callable: A decorator calling `add_local_batch_endpoint` and returning the endpoint it made.\n"     //
-    "\n"                                                                                                   //
-    "Example:\n"                                                                                           //
-    "  >>> @server.local_batch(\"/reverse\", min_size=4, max_size=4)\n"                                    //
-    "  ... def reverse(requests: list[ucall.Request]):\n"                                                  //
-    "  ...     for request in reversed(requests):\n"                                                       //
-    "  ...         request.reply(request.body)\n"                                                          //
-    "  >>> type(reverse).__name__\n"                                                                       //
-    "  'LocalBatchEndpoint'";
-
-static PyObject* server_batch_decorator(Server* self, char const* method, char const* registration,
-                                        PyObject* const* values, Py_ssize_t count, PyObject* names) {
-    PyObject *path = NULL, *verb = NULL, *min_size = NULL, *max_size = NULL, *max_latency = NULL;
-    ucall_py_argument_t const arguments[] = {{"path", &path},
-                                             {"verb", &verb},
-                                             {"min_size", &min_size},
-                                             {"max_size", &max_size},
-                                             {"max_latency_microseconds", &max_latency}};
-    if (ucall_py_parse_fast(method, values, count, names, 1, 2, arguments, 5) != 0) return NULL;
-    ucall_bytes_view_t template_view;
-    int verb_value = ucall_verb_post_k;
-    if (ucall_py_text_from_object(path, "path", &template_view) != 0 ||
-        ucall_py_enum_from_object(verb, "verb", &ucall_py_verb_enum, &verb_value) != 0)
-        return NULL;
-    PyObject* const member = ucall_py_enum_to_object(&ucall_py_verb_enum, verb_value);
-    PyObject* keywords = member ? PyDict_New() : NULL;
-    for (size_t index = 2; keywords && index != 5; ++index)
-        if (*arguments[index].value &&
-            PyDict_SetItemString(keywords, arguments[index].name, *arguments[index].value) != 0)
-            Py_CLEAR(keywords);
-    PyObject* const decorator = keywords ? registration_decorator(self, registration, path, member, keywords) : NULL;
-    Py_XDECREF(keywords);
-    Py_XDECREF(member);
-    return decorator;
-}
-
-static PyObject* Server_pooled_batch(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
-    return server_batch_decorator(self, "pooled_batch", "add_pooled_batch_endpoint", values, count, names);
-}
-
-static PyObject* Server_local_batch(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
-    return server_batch_decorator(self, "local_batch", "add_local_batch_endpoint", values, count, names);
+/** The largest @c event_loops among the interfaces as the server resolved them: its parallelism. */
+static size_t server_event_loops(Server* self) {
+    ucall_server_options_t const* const resolved = ucall_server_options(self->handle);
+    size_t event_loops = 0;
+    for (size_t index = 0; resolved && index != resolved->interfaces_count; ++index)
+        if (resolved->interfaces[index].event_loops > event_loops)
+            event_loops = resolved->interfaces[index].event_loops;
+    return event_loops;
 }
 
 static size_t event_loop_index(PyObject* object, int* failed) {
@@ -3536,24 +3602,24 @@ static PyObject* Server_take_call(Server* self, PyObject* const* values, Py_ssiz
     Py_RETURN_TRUE;
 }
 
-static char const doc_Server_take_calls[] =                                                    //
-    "take_calls(event_loop=0) -> None\n"                                                       //
-    "\n"                                                                                       //
-    "Drives one event loop on this thread until `stop()` or an I/O failure.\n"                 //
-    "\n"                                                                                       //
-    "The interpreter lock is released meanwhile and taken back only to run handlers, so one\n" //
-    "thread per loop serves in parallel with the others. Signals reach Python only once it\n"  //
-    "returns, so call it from threads other than the main one.\n"                              //
-    "\n"                                                                                       //
-    "Args:\n"                                                                                  //
-    "  event_loop (int, optional): The loop to drive, below `event_loops`. Defaults to 0.\n"   //
-    "\n"                                                                                       //
-    "Raises:\n"                                                                                //
-    "  Error: An `event_loop` past the last one, or an I/O failure.\n"                         //
-    "\n"                                                                                       //
-    "Example:\n"                                                                               //
-    "  >>> pollers = [threading.Thread(target=server.take_calls, args=(loop,))\n"              //
-    "  ...            for loop in range(server.event_loops)]";
+static char const doc_Server_take_calls[] =                                                       //
+    "take_calls(event_loop=0) -> None\n"                                                          //
+    "\n"                                                                                          //
+    "Drives one event loop on this thread until `stop()` or an I/O failure.\n"                    //
+    "\n"                                                                                          //
+    "The interpreter lock is released meanwhile and taken back only to run handlers, so one\n"    //
+    "thread per loop serves in parallel with the others. Signals reach Python only once it\n"     //
+    "returns, so call it from threads other than the main one.\n"                                 //
+    "\n"                                                                                          //
+    "Args:\n"                                                                                     //
+    "  event_loop (int, optional): The loop to drive, below `event_loops`. Defaults to 0.\n"      //
+    "\n"                                                                                          //
+    "Raises:\n"                                                                                   //
+    "  Error: An `event_loop` past the last one, or an I/O failure.\n"                            //
+    "\n"                                                                                          //
+    "Example:\n"                                                                                  //
+    "  >>> with concurrent.futures.ThreadPoolExecutor(max_workers=server.event_loops) as pool:\n" //
+    "  ...     polling = [pool.submit(server.take_calls, loop) for loop in range(server.event_loops)]";
 
 static PyObject* Server_take_calls(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     PyObject* loop = NULL;
@@ -3572,10 +3638,10 @@ static PyObject* Server_take_calls(Server* self, PyObject* const* values, Py_ssi
 }
 
 static Py_ssize_t server_pooled_batch_endpoints_count(Server* self) {
-    Py_ssize_t const count = self->endpoints ? PyList_GET_SIZE(self->endpoints) : 0;
+    Py_ssize_t const count = self->endpoints ? PyList_Size(self->endpoints) : 0;
     Py_ssize_t batches = 0;
     for (Py_ssize_t index = 0; index != count; ++index)
-        batches += Py_IS_TYPE(PyList_GET_ITEM(self->endpoints, index), &PooledBatchEndpointType);
+        batches += Py_IS_TYPE(PyList_GetItem(self->endpoints, index), PooledBatchEndpointType);
     return batches;
 }
 
@@ -3591,13 +3657,13 @@ static char const doc_Server_run[] =                                            
     "Raises:\n"                                                                                    //
     "  RuntimeError: The server has more than one event loop or any pooled batch endpoint.\n"      //
     "  KeyboardInterrupt: Ctrl+C arrived while serving.\n"                                         //
-    "  Error: An I/O failure.\n"                                                                   //
+    "  Error: An I/O failure, `Status.CONTENDED` while another call polls the loop, which keeps\n" //
+    "    serving, or `Status.UNINITIALIZED` once the server was closed.\n"                         //
     "\n"                                                                                           //
     "Example:\n"                                                                                   //
-    "  >>> runner = threading.Thread(target=server.run)\n"                                         //
-    "  >>> runner.start()\n"                                                                       //
-    "  >>> server.stop()\n"                                                                        //
-    "  >>> runner.join()";
+    "  >>> with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:\n"                   //
+    "  ...     running = pool.submit(server.run)\n"                                                //
+    "  ...     server.stop()";
 
 /** Whether @p self still serves, read under its section since @c stop may run on any thread. */
 static int server_serving(Server* self) {
@@ -3608,35 +3674,51 @@ static int server_serving(Server* self) {
     return serving;
 }
 
-static void server_stop_serving(Server* self) {
+/** Moves the server out of serving and answers whether it was still serving, so that @c run asks
+ *  for the drain only when no @c stop or @c close asked first, as a second stop would cut. */
+static int server_stop_serving(Server* self) {
     ucall_py_section_t section;
     ucall_py_section_begin(&section, (PyObject*)self);
+    int const serving = self->stage == server_serving_k;
     self->stage = server_stopping_k;
     ucall_py_section_end(&section);
+    return serving;
+}
+
+/** Whether a take was refused outright, as another call polls the loop or the server was closed. */
+static bool server_take_refused(ucall_outcome_t const* outcome) {
+    return outcome->status == ucall_status_contended_k || outcome->status == ucall_status_uninitialized_k;
 }
 
 static PyObject* Server_run(Server* self, [[maybe_unused]] PyObject* unused) {
     Py_ssize_t const batches = server_pooled_batch_endpoints_count(self);
-    if (self->event_loops != 1 || batches)
+    size_t const event_loops = server_event_loops(self);
+    if (event_loops != 1 || batches)
         return PyErr_Format(PyExc_RuntimeError,
                             "Server.run() polls one event loop on the calling thread, and this server has %zu event " //
                             "loops and %zd pooled batch endpoints, so poll each loop with take_calls and drain each " //
-                            "pooled batch endpoint with take_batches on threads of your own.",
-                            self->event_loops, batches);
+                            "pooled batch endpoint with take_pooled_batches on threads of your own.",
+                            event_loops, batches);
     ucall_outcome_t outcome = {0};
     int failed = 0;
+    // A take refused before this call polled once leaves the server to whoever polls or closed it.
+    bool polled = false;
     while (!failed && server_serving(self) && outcome.status == ucall_status_success_k) {
         ucall_server_take_call_t take = {self->handle, &outcome, 0, ucall_py_interrupt_period_microseconds_k};
         Py_BEGIN_ALLOW_THREADS;
         ucall_server_take_call(&take);
         Py_END_ALLOW_THREADS;
-        failed = (outcome.status != ucall_status_connection_closed_k && ucall_py_raise_outcome(&outcome) != 0) ||
+        if (!polled && server_take_refused(&outcome)) return ucall_py_raise_outcome(&outcome), NULL;
+        polled = true;
+        // A close on another thread may take the loop over between two slices.
+        bool const closing = outcome.status == ucall_status_contended_k && !server_serving(self);
+        failed = (outcome.status != ucall_status_connection_closed_k && !closing &&
+                  ucall_py_raise_outcome(&outcome) != 0) ||
                  PyErr_CheckSignals() != 0;
     }
     // Handlers draining below run on this thread, so the exception that ended serving waits aside.
     PyObject* interrupted = PyErr_GetRaisedException();
-    server_stop_serving(self);
-    ucall_server_stop(self->handle);
+    if (server_stop_serving(self)) ucall_server_stop(self->handle);
     ucall_outcome_t drained = {0};
     // Slices keep Ctrl+C live through the drain, and a second one cuts what it still waits for.
     while (drained.status == ucall_status_success_k) {
@@ -3644,13 +3726,18 @@ static PyObject* Server_run(Server* self, [[maybe_unused]] PyObject* unused) {
         Py_BEGIN_ALLOW_THREADS;
         ucall_server_take_call(&take);
         Py_END_ALLOW_THREADS;
+        if (!polled && server_take_refused(&drained)) return ucall_py_raise_outcome(&drained), NULL;
+        polled = true;
         if (PyErr_CheckSignals() == 0) continue;
         PyObject* const again = PyErr_GetRaisedException();
         if (interrupted) Py_DECREF(again);
         else interrupted = again;
         ucall_server_stop(self->handle);
     }
-    if (drained.status == ucall_status_connection_closed_k) drained.status = ucall_status_success_k;
+    // A close on another thread may poll the loop itself while it drains, and it was closed after.
+    if (drained.status == ucall_status_connection_closed_k || drained.status == ucall_status_contended_k ||
+        drained.status == ucall_status_uninitialized_k)
+        drained.status = ucall_status_success_k;
     if (interrupted) {
         PyErr_SetRaisedException(interrupted);
         return NULL;
@@ -3664,9 +3751,10 @@ static char const doc_Server_stop[] =                                           
     "\n"                                                                                               //
     "Asks the server to stop, waking every polling caller, of loops and batch endpoints, to return.\n" //
     "\n"                                                                                               //
-    "The first call drains: no new connections, idle ones close, and the requests\n"                   //
-    "already held are answered before their connections close. A second call cuts the\n"               //
-    "replies still in flight.\n"                                                                       //
+    "The first call drains: no new connections, idle ones close, and it waits for the requests\n"      //
+    "already held, which close their connections after their replies. A second call cuts:\n"           //
+    "requests still held are abandoned and their connections reset. A request nobody replies to\n"     //
+    "is answered 504 once the server's reply deadline passes.\n"                                       //
     "\n"                                                                                               //
     "Safe from any thread and from a handler. Join the polling threads before releasing\n"             //
     "the server.\n"                                                                                    //
@@ -3678,6 +3766,38 @@ static PyObject* Server_stop(Server* self, [[maybe_unused]] PyObject* unused) {
     server_stop_serving(self);
     ucall_server_stop(self->handle);
     Py_RETURN_NONE;
+}
+
+static char const doc_Server_close[] =                                                             //
+    "close() -> None\n"                                                                            //
+    "\n"                                                                                           //
+    "Drains the server as a first `stop` does, so requests already received can still reply,\n"    //
+    "while the thread polling each loop keeps polling it until it retires, or this thread polls\n" //
+    "it when none did; never call it from a handler, as the drain waits for the call running\n"    //
+    "it. Its other verbs and those of the clients bound to it raise `UninitializedError`, and\n"   //
+    "`run` on another thread returns; a second call does nothing, a `stop` after it still cuts,\n" //
+    "and it never raises. Once the drain ends, its sockets, buffers and threads are released at\n" //
+    "once.\n"                                                                                      //
+    "\n"                                                                                           //
+    "Example:\n"                                                                                   //
+    "  >>> with ucall.Server(ucall.Interface(\"127.0.0.1:0\")) as server:\n"                       //
+    "  ...     server.addresses[0].startswith(\"127.0.0.1:\")\n"                                   //
+    "  True";
+
+static PyObject* Server_close(Server* self, [[maybe_unused]] PyObject* unused) {
+    server_stop_serving(self);
+    // The drain runs handlers, which take the GIL, on this thread or the ones polling the loops.
+    Py_BEGIN_ALLOW_THREADS;
+    ucall_server_close(self->handle);
+    Py_END_ALLOW_THREADS;
+    Py_RETURN_NONE;
+}
+
+static PyObject* Server_enter(PyObject* self, [[maybe_unused]] PyObject* unused) { return Py_NewRef(self); }
+
+static PyObject* Server_exit(Server* self, [[maybe_unused]] PyObject* const* values, [[maybe_unused]] Py_ssize_t count,
+                             [[maybe_unused]] PyObject* names) {
+    return Server_close(self, NULL);
 }
 
 static char const doc_Server_event_loop_statistics[] =                                           //
@@ -3698,8 +3818,8 @@ static char const doc_Server_event_loop_statistics[] =                          
     "    `copying_sends`, `file_reads_asynchronous`, `file_reads_blocking`, `bytes_read`,\n"     //
     "    `file_window_overlaps`, `linger_resets`, `ready_passes`, `replied_dequeues`,\n"         //
     "    `refused_requests`, `handshake_failures`, `authorizer_refusals`, `shed_connections`,\n" //
-    "    `windows_unpinned`, `receive_slices_refused`, `receive_pool_buffers` and\n"             //
-    "    `receive_pool_buffer_bytes`, each read on its own.\n"                                   //
+    "    `windows_unpinned`, `receive_slices_refused`, `receive_pool_buffers`,\n"                //
+    "    `receive_pool_buffer_bytes` and `replies_timed_out`, each read on its own.\n"           //
     "\n"                                                                                         //
     "Raises:\n"                                                                                  //
     "  Error: An `event_loop` past the last one.\n"                                              //
@@ -3721,111 +3841,143 @@ static PyObject* Server_event_loop_statistics(Server* self, PyObject* const* val
     ucall_server_event_loop_statistics_t query = {self->handle, &outcome, index, &counters};
     ucall_server_event_loop_statistics(&query);
     if (ucall_py_raise_outcome(&outcome) != 0) return NULL;
-    return Py_BuildValue("{sKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsK}",              //
-                         "polls", (unsigned long long)counters.polls,                                     //
-                         "empty_polls", (unsigned long long)counters.empty_polls,                         //
-                         "kernel_enters", (unsigned long long)counters.kernel_enters,                     //
-                         "submissions", (unsigned long long)counters.submissions,                         //
-                         "completions", (unsigned long long)counters.completions,                         //
-                         "kernel_entries", (unsigned long long)counters.kernel_entries,                   //
-                         "cancellations", (unsigned long long)counters.cancellations,                     //
-                         "accepts", (unsigned long long)counters.accepts,                                 //
-                         "requests", (unsigned long long)counters.requests,                               //
-                         "receive_rearms", (unsigned long long)counters.receive_rearms,                   //
-                         "bytes_received", (unsigned long long)counters.bytes_received,                   //
-                         "bytes_sent", (unsigned long long)counters.bytes_sent,                           //
-                         "bytes_copied", (unsigned long long)counters.bytes_copied,                       //
-                         "zero_copy_sends", (unsigned long long)counters.zero_copy_sends,                 //
-                         "zero_copy_fallbacks", (unsigned long long)counters.zero_copy_fallbacks,         //
-                         "copying_sends", (unsigned long long)counters.copying_sends,                     //
-                         "file_reads_asynchronous", (unsigned long long)counters.file_reads_asynchronous, //
-                         "file_reads_blocking", (unsigned long long)counters.file_reads_blocking,         //
-                         "bytes_read", (unsigned long long)counters.bytes_read,                           //
-                         "file_window_overlaps", (unsigned long long)counters.file_window_overlaps,       //
-                         "linger_resets", (unsigned long long)counters.linger_resets,                     //
-                         "ready_passes", (unsigned long long)counters.ready_passes,                       //
-                         "replied_dequeues", (unsigned long long)counters.replied_dequeues,               //
-                         "refused_requests", (unsigned long long)counters.refused_requests,               //
-                         "handshake_failures", (unsigned long long)counters.handshake_failures,           //
-                         "authorizer_refusals", (unsigned long long)counters.authorizer_refusals,         //
-                         "shed_connections", (unsigned long long)counters.shed_connections,               //
-                         "windows_unpinned", (unsigned long long)counters.windows_unpinned,               //
-                         "receive_slices_refused", (unsigned long long)counters.receive_slices_refused,   //
-                         "receive_pool_buffers", (unsigned long long)counters.receive_pool_buffers,       //
-                         "receive_pool_buffer_bytes", (unsigned long long)counters.receive_pool_buffer_bytes);
+    return Py_BuildValue("{sKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsKsK}",                //
+                         "polls", (unsigned long long)counters.polls,                                         //
+                         "empty_polls", (unsigned long long)counters.empty_polls,                             //
+                         "kernel_enters", (unsigned long long)counters.kernel_enters,                         //
+                         "submissions", (unsigned long long)counters.submissions,                             //
+                         "completions", (unsigned long long)counters.completions,                             //
+                         "kernel_entries", (unsigned long long)counters.kernel_entries,                       //
+                         "cancellations", (unsigned long long)counters.cancellations,                         //
+                         "accepts", (unsigned long long)counters.accepts,                                     //
+                         "requests", (unsigned long long)counters.requests,                                   //
+                         "receive_rearms", (unsigned long long)counters.receive_rearms,                       //
+                         "bytes_received", (unsigned long long)counters.bytes_received,                       //
+                         "bytes_sent", (unsigned long long)counters.bytes_sent,                               //
+                         "bytes_copied", (unsigned long long)counters.bytes_copied,                           //
+                         "zero_copy_sends", (unsigned long long)counters.zero_copy_sends,                     //
+                         "zero_copy_fallbacks", (unsigned long long)counters.zero_copy_fallbacks,             //
+                         "copying_sends", (unsigned long long)counters.copying_sends,                         //
+                         "file_reads_asynchronous", (unsigned long long)counters.file_reads_asynchronous,     //
+                         "file_reads_blocking", (unsigned long long)counters.file_reads_blocking,             //
+                         "bytes_read", (unsigned long long)counters.bytes_read,                               //
+                         "file_window_overlaps", (unsigned long long)counters.file_window_overlaps,           //
+                         "linger_resets", (unsigned long long)counters.linger_resets,                         //
+                         "ready_passes", (unsigned long long)counters.ready_passes,                           //
+                         "replied_dequeues", (unsigned long long)counters.replied_dequeues,                   //
+                         "refused_requests", (unsigned long long)counters.refused_requests,                   //
+                         "handshake_failures", (unsigned long long)counters.handshake_failures,               //
+                         "authorizer_refusals", (unsigned long long)counters.authorizer_refusals,             //
+                         "shed_connections", (unsigned long long)counters.shed_connections,                   //
+                         "windows_unpinned", (unsigned long long)counters.windows_unpinned,                   //
+                         "receive_slices_refused", (unsigned long long)counters.receive_slices_refused,       //
+                         "receive_pool_buffers", (unsigned long long)counters.receive_pool_buffers,           //
+                         "receive_pool_buffer_bytes", (unsigned long long)counters.receive_pool_buffer_bytes, //
+                         "replies_timed_out", (unsigned long long)counters.replies_timed_out);
 }
 
 static PyObject* Server_get_event_loops(Server* self, [[maybe_unused]] void* closure) {
-    return PyLong_FromSize_t(self->event_loops);
+    return PyLong_FromSize_t(server_event_loops(self));
 }
 
 static PyObject* Server_get_backend(Server* self, [[maybe_unused]] void* closure) {
-    return ucall_py_enum_to_object(&ucall_py_backend_enum, self->resolved.backend);
+    return ucall_py_enum_to_object(&ucall_py_backend_enum, ucall_server_options(self->handle)->backend);
 }
 
 static PyObject* Server_get_cpu_class_ceiling(Server* self, [[maybe_unused]] void* closure) {
-    return ucall_py_enum_to_object(&ucall_py_cpu_class_enum, self->resolved.cpu_class_ceiling);
+    return ucall_py_class_to_object(&ucall_py_cpu_class_enum, ucall_server_options(self->handle)->cpu_class_ceiling);
 }
 
 static PyObject* Server_get_addresses(Server* self, [[maybe_unused]] void* closure) {
-    PyObject* const addresses = PyTuple_New((Py_ssize_t)self->resolved.interfaces_count);
-    for (size_t index = 0; addresses && index != self->resolved.interfaces_count; ++index) {
-        ucall_bytes_view_t const bound = self->resolved.interfaces[index].address;
+    ucall_server_options_t const* const resolved = ucall_server_options(self->handle);
+    PyObject* const addresses = PyTuple_New((Py_ssize_t)resolved->interfaces_count);
+    for (size_t index = 0; addresses && index != resolved->interfaces_count; ++index) {
+        ucall_bytes_view_t const bound = resolved->interfaces[index].address;
         PyObject* const address = PyUnicode_FromStringAndSize((char const*)bound.data, (Py_ssize_t)bound.length);
         if (!address) {
             Py_DECREF(addresses);
             return NULL;
         }
-        PyTuple_SET_ITEM(addresses, (Py_ssize_t)index, address);
+        PyTuple_SetItem(addresses, (Py_ssize_t)index, address);
     }
     return addresses;
 }
 
 static PyObject* Server_get_memory_domains(Server* self, [[maybe_unused]] void* closure) {
-    PyObject* const domains = PyTuple_New((Py_ssize_t)self->resolved.interfaces_count);
-    for (size_t index = 0; domains && index != self->resolved.interfaces_count; ++index) {
-        PyObject* const domain = PyLong_FromLong(self->resolved.interfaces[index].memory_domain);
+    ucall_server_options_t const* const resolved = ucall_server_options(self->handle);
+    PyObject* const domains = PyTuple_New((Py_ssize_t)resolved->interfaces_count);
+    for (size_t index = 0; domains && index != resolved->interfaces_count; ++index) {
+        PyObject* const domain = PyLong_FromLong(resolved->interfaces[index].memory_domain);
         if (!domain) {
             Py_DECREF(domains);
             return NULL;
         }
-        PyTuple_SET_ITEM(domains, (Py_ssize_t)index, domain);
+        PyTuple_SetItem(domains, (Py_ssize_t)index, domain);
     }
     return domains;
 }
 
 static PyObject* Server_get_pooled_batch_endpoints(Server* self, [[maybe_unused]] void* closure) {
     PyObject* const endpoints = PyTuple_New(server_pooled_batch_endpoints_count(self));
-    Py_ssize_t const count = self->endpoints ? PyList_GET_SIZE(self->endpoints) : 0;
+    Py_ssize_t const count = self->endpoints ? PyList_Size(self->endpoints) : 0;
     for (Py_ssize_t index = 0, found = 0; endpoints && index != count; ++index) {
-        PyObject* const endpoint = PyList_GET_ITEM(self->endpoints, index);
-        if (Py_IS_TYPE(endpoint, &PooledBatchEndpointType)) PyTuple_SET_ITEM(endpoints, found++, Py_NewRef(endpoint));
+        PyObject* const endpoint = PyList_GetItem(self->endpoints, index);
+        if (Py_IS_TYPE(endpoint, PooledBatchEndpointType)) PyTuple_SetItem(endpoints, found++, Py_NewRef(endpoint));
     }
     return endpoints;
 }
 
 static PyMethodDef Server_methods[] = {
-    {"add_endpoint", (PyCFunction)(void (*)(void))Server_add_endpoint, ucall_py_method_flags_k,
-     doc_Server_add_endpoint},
-    {"add_pooled_batch_endpoint", (PyCFunction)(void (*)(void))Server_add_pooled_batch_endpoint,
-     ucall_py_method_flags_k, doc_Server_add_pooled_batch_endpoint},
-    {"add_local_batch_endpoint", (PyCFunction)(void (*)(void))Server_add_local_batch_endpoint, ucall_py_method_flags_k,
-     doc_Server_add_local_batch_endpoint},
-    {"route", (PyCFunction)(void (*)(void))Server_route, ucall_py_method_flags_k, doc_Server_route},
+    {"add_http_endpoint", (PyCFunction)(void (*)(void))Server_add_http_endpoint, ucall_py_method_flags_k,
+     doc_Server_add_http_endpoint},
+    {"add_http_pooled_batch_endpoint", (PyCFunction)(void (*)(void))Server_add_http_pooled_batch_endpoint,
+     ucall_py_method_flags_k, doc_Server_add_http_pooled_batch_endpoint},
+    {"add_http_local_batch_endpoint", (PyCFunction)(void (*)(void))Server_add_http_local_batch_endpoint,
+     ucall_py_method_flags_k, doc_Server_add_http_local_batch_endpoint},
     {"get", (PyCFunction)(void (*)(void))Server_get, ucall_py_method_flags_k, doc_Server_get},
     {"post", (PyCFunction)(void (*)(void))Server_post, ucall_py_method_flags_k, doc_Server_post},
     {"put", (PyCFunction)(void (*)(void))Server_put, ucall_py_method_flags_k, doc_Server_put},
     {"delete", (PyCFunction)(void (*)(void))Server_delete, ucall_py_method_flags_k, doc_Server_delete},
     {"patch", (PyCFunction)(void (*)(void))Server_patch, ucall_py_method_flags_k, doc_Server_patch},
-    {"pooled_batch", (PyCFunction)(void (*)(void))Server_pooled_batch, ucall_py_method_flags_k,
-     doc_Server_pooled_batch},
-    {"local_batch", (PyCFunction)(void (*)(void))Server_local_batch, ucall_py_method_flags_k, doc_Server_local_batch},
     {"take_call", (PyCFunction)(void (*)(void))Server_take_call, ucall_py_method_flags_k, doc_Server_take_call},
     {"take_calls", (PyCFunction)(void (*)(void))Server_take_calls, ucall_py_method_flags_k, doc_Server_take_calls},
+    {"take_pooled_batch", (PyCFunction)(void (*)(void))Server_take_pooled_batch, ucall_py_method_flags_k,
+     doc_Server_take_pooled_batch},
+    {"take_pooled_batches", (PyCFunction)Server_take_pooled_batches, METH_O, doc_Server_take_pooled_batches},
+    {"request_verb", (PyCFunction)Server_request_verb, METH_O, doc_Server_request_verb},
+    {"request_path", (PyCFunction)Server_request_path, METH_O, doc_Server_request_path},
+    {"request_query", (PyCFunction)Server_request_query, METH_O, doc_Server_request_query},
+    {"request_query_parameter", (PyCFunction)(void (*)(void))Server_request_query_parameter, ucall_py_method_flags_k,
+     doc_Server_request_query_parameter},
+    {"request_path_parameter", (PyCFunction)(void (*)(void))Server_request_path_parameter, ucall_py_method_flags_k,
+     doc_Server_request_path_parameter},
+    {"request_path_segments", (PyCFunction)Server_request_path_segments, METH_O, doc_Server_request_path_segments},
+    {"request_header", (PyCFunction)(void (*)(void))Server_request_header, ucall_py_method_flags_k,
+     doc_Server_request_header},
+    {"request_fields", (PyCFunction)Server_request_fields, METH_O, doc_Server_request_fields},
+    {"request_peer", (PyCFunction)Server_request_peer, METH_O, doc_Server_request_peer},
+    {"request_body", (PyCFunction)Server_request_body, METH_O, doc_Server_request_body},
+    {"request_body_chunks", (PyCFunction)Server_request_body_chunks, METH_O, doc_Server_request_body_chunks},
+    {"request_parts", (PyCFunction)Server_request_parts, METH_O, doc_Server_request_parts},
+    {"reply_content", (PyCFunction)(void (*)(void))Server_reply_content, ucall_py_method_flags_k,
+     doc_Server_reply_content},
+    {"reply_error", (PyCFunction)(void (*)(void))Server_reply_error, ucall_py_method_flags_k, doc_Server_reply_error},
+    {"reply_vectored", (PyCFunction)(void (*)(void))Server_reply_vectored, ucall_py_method_flags_k,
+     doc_Server_reply_vectored},
+    {"reply_begin", (PyCFunction)(void (*)(void))Server_reply_begin, ucall_py_method_flags_k, doc_Server_reply_begin},
+    {"reply_append", (PyCFunction)(void (*)(void))Server_reply_append, ucall_py_method_flags_k,
+     doc_Server_reply_append},
+    {"reply_end", (PyCFunction)Server_reply_end, METH_O, doc_Server_reply_end},
+    {"release", (PyCFunction)Server_release, METH_O, doc_Server_release},
     {"run", (PyCFunction)Server_run, METH_NOARGS, doc_Server_run},
     {"stop", (PyCFunction)Server_stop, METH_NOARGS, doc_Server_stop},
+    {"close", (PyCFunction)Server_close, METH_NOARGS, doc_Server_close},
+    {"__enter__", (PyCFunction)Server_enter, METH_NOARGS, NULL},
+    {"__exit__", (PyCFunction)(void (*)(void))Server_exit, ucall_py_method_flags_k, NULL},
     {"event_loop_statistics", (PyCFunction)(void (*)(void))Server_event_loop_statistics, ucall_py_method_flags_k,
      doc_Server_event_loop_statistics},
+    {"batch_endpoint_statistics", (PyCFunction)Server_batch_endpoint_statistics, METH_O,
+     doc_Server_batch_endpoint_statistics},
     {NULL, NULL, 0, NULL},
 };
 
@@ -3844,17 +3996,25 @@ static PyGetSetDef Server_getset[] = {
 
 ucall_server_t ucall_py_server_handle(PyObject* server) { return ((Server*)server)->handle; }
 
-PyTypeObject ServerType = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ucall.Server",
-    .tp_basicsize = sizeof(Server),
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,
-    .tp_doc = doc_Server,
-    .tp_new = Server_new,
-    .tp_traverse = (traverseproc)Server_traverse,
-    .tp_clear = (inquiry)Server_clear,
-    .tp_dealloc = (destructor)Server_dealloc,
-    .tp_methods = Server_methods,
-    .tp_getset = Server_getset,
+static PyType_Slot Server_slots[] = {
+    {Py_tp_doc, (void*)doc_Server},
+    {Py_tp_new, (void*)Server_new},
+    {Py_tp_traverse, (void*)Server_traverse},
+    {Py_tp_clear, (void*)Server_clear},
+    {Py_tp_finalize, (void*)Server_finalize},
+    {Py_tp_dealloc, (void*)Server_dealloc},
+    {Py_tp_methods, Server_methods},
+    {Py_tp_getset, Server_getset},
+    {0, NULL},
 };
+
+PyType_Spec ServerSpec = {
+    .name = "ucall.Server",
+    .basicsize = sizeof(Server),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Server_slots,
+};
+
+PyTypeObject* ServerType = NULL;
 
 #pragma endregion Server

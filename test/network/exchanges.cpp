@@ -501,15 +501,16 @@ static std::vector<std::string> stream_chunks(std::size_t count, char label) {
     return chunks;
 }
 
-/** Streams @p chunks to @p request from the calling thread, retrying a chunk the socket lags
- *  behind, and expects @p ended from the end. */
-static void stream_reply(ucall_server_t server, ucall_received_http_request_t request,
+/** Streams @p chunks to @p request from the calling thread into the outcome @p streamed, retrying a
+ *  chunk the socket lags behind, and expects @p ended from the end. */
+static void stream_reply(ucall_server_t server, ucall_outcome_t& streamed, ucall_received_http_request_t request,
                          std::vector<std::string> const& chunks, std::vector<ucall_bytes_view_t> headers = {},
                          ucall_status_t ended = ucall_status_success_k) {
-    ucall_outcome_t outcome {};
-    ucall_server_reply_begin_t begin {server, &outcome, &request, 0, headers.data(), headers.size()};
+    ucall_server_reply_begin_t begin {server, &streamed, &request, 0, headers.data(), headers.size()};
     ucall_server_reply_begin(&begin);
-    expect_true(outcome.status == ucall_status_success_k, "begin: {}", ucall_status_name(outcome.status));
+    expect_true(ucall_outcome_status(&streamed) == ucall_status_deferred_k, "begin: {}",
+                ucall_status_name(ucall_outcome_status(&streamed)));
+    ucall_outcome_t outcome {};
     steady_clock::time_point const deadline = steady_clock::now() + wait_limit_k;
     for (auto const& chunk : chunks) {
         ucall_reply_part_t const part = bytes_part(chunk);
@@ -517,9 +518,9 @@ static void stream_reply(ucall_server_t server, ucall_received_http_request_t re
         append_when_room(append, deadline);
         expect_true(outcome.status == ucall_status_success_k, "chunk: {}", ucall_status_name(outcome.status));
     }
-    ucall_server_reply_end_t end {server, &outcome, &request};
-    ucall_server_reply_end(&end);
-    expect_true(outcome.status == ended, "end: {}", ucall_status_name(outcome.status));
+    ucall_server_reply_end_t end {server, &request};
+    ucall_status_t const end_status = ucall_server_reply_end(&end);
+    expect_true(end_status == ended, "end: {}", ucall_status_name(end_status));
 }
 static std::string joined(std::vector<std::string> const& chunks) {
     std::string whole;
@@ -563,7 +564,8 @@ static void test_streamed_reply(sweep_cell_t const& cell) {
     ucall_client_call(&call);
     await_held(fixture, 1);
     auto const chunks = stream_chunks(300, 's');
-    std::thread streamer {[&, request = fixture.take_held()] { stream_reply(fixture.server, request, chunks); }};
+    std::thread streamer {
+        [&, request = fixture.take_held()] { stream_reply(fixture.server, fixture.streamed[0], request, chunks); }};
     auto completed = fixture.wait();
     streamer.join();
     if (completed.response) expect_true(response_header(completed.response, "transfer-encoding") == "chunked");
@@ -594,8 +596,8 @@ static void test_pipelined_streams(sweep_cell_t const& cell) {
     await_held(fixture, 2);
     std::array<ucall_received_http_request_t, 2> requests {};
     while (auto request = fixture.take_held()) requests[fixture.query_number(request, "n")] = request;
-    std::thread later {[&] { stream_reply(fixture.server, requests[1], chunks[1]); }};
-    std::thread earlier {[&] { stream_reply(fixture.server, requests[0], chunks[0]); }};
+    std::thread later {[&] { stream_reply(fixture.server, fixture.streamed[1], requests[1], chunks[1]); }};
+    std::thread earlier {[&] { stream_reply(fixture.server, fixture.streamed[0], requests[0], chunks[0]); }};
     for (std::size_t i = 0; i != 2; ++i) {
         auto completed = fixture.wait();
         expect_true(completed.context == &urls[i], "call {} completed out of order", i);
@@ -626,6 +628,7 @@ static void test_head_replies(sweep_cell_t const& cell) {
     std::string const url = fmt::format("{}/gate", fixture.url);
     auto const chunks = stream_chunks(20, 'h');
     std::string const length = fmt::format("Content-Length: {}", joined(chunks).size());
+    std::size_t stream = 0;
     for (std::vector<ucall_bytes_view_t> headers :
          {std::vector<ucall_bytes_view_t> {}, std::vector<ucall_bytes_view_t> {bytes_view(length)}}) {
         ucall_outcome_t outcome {};
@@ -636,7 +639,7 @@ static void test_head_replies(sweep_cell_t const& cell) {
         call.verb = ucall_verb_head_k;
         ucall_client_call(&call);
         await_held(fixture, 1);
-        stream_reply(fixture.server, fixture.take_held(), chunks, headers);
+        stream_reply(fixture.server, fixture.streamed[stream++], fixture.take_held(), chunks, headers);
         completed = fixture.wait();
         check_answer(completed, ucall_http_status_ok_k, {});
         completed = call_and_wait(fixture, ucall_verb_get_k, "/echo/1", security);
@@ -774,6 +777,8 @@ static constexpr smuggling_row_t smuggling_rows_k[] {
     {"space before colon", "POST /echo/1 HTTP/1.1\r\nHost: a\r\nContent-Length : 4\r\n\r\nbody"},
     {"no host", "GET /echo/1 HTTP/1.1\r\n\r\n"},
     {"length past size_t", "POST /echo/1 HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\nbody", 413},
+    {"streamed length past size_t",
+     "POST /stream HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\nbody", 413},
     {"chunked over HTTP/1.0", "POST /echo/1 HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"},
     {"HTTP/2.0", "GET /echo/1 HTTP/2.0\r\nHost: a\r\n\r\n", 505},
     {"lowercase version", "GET /echo/1 http/1.1\r\nHost: a\r\n\r\n"},
@@ -789,6 +794,7 @@ static void test_smuggling(sweep_cell_t const& cell, split_mix_generator_t& gene
     std::string const unread(std::size_t {64} << 10, 'x');
     for (auto const& row : smuggling_rows_k) {
         auto const dispatched = fixture.dispatched.load();
+        auto const held = fixture.held_count();
         raw_client_t client;
         if (!expect_true(client.connect(fixture.address))) return;
         expect_true(client.write(byte_span(row.request), 0, generator, steady_clock::now() + wait_limit_k),
@@ -796,7 +802,8 @@ static void test_smuggling(sweep_cell_t const& cell, split_mix_generator_t& gene
         auto const response = exchange_until_close(client, unread, 4096, generator);
         expect_true(response.status == row.expected_status && response.length == client.received.size(),
                     "{} answered {} bytes: {:?}", row.name, client.received.size(), client.received);
-        expect_true(fixture.dispatched.load() == dispatched, "{} was dispatched", row.name);
+        expect_true(fixture.dispatched.load() == dispatched && fixture.held_count() == held, "{} was dispatched",
+                    row.name);
     }
     fixture.stop();
 }
@@ -1499,10 +1506,11 @@ static void test_streamed_reply_would_block(sweep_cell_t const& cell) {
     std::string chunk(chunk_length, '\0');
     std::string const length = fmt::format("Content-Length: {}", chunk_length * chunks_count);
     ucall_bytes_view_t const header = bytes_view(length);
-    ucall_outcome_t outcome {};
-    ucall_server_reply_begin_t begin {fixture.server, &outcome, &held, 0, &header, 1};
+    ucall_server_reply_begin_t begin {fixture.server, &fixture.streamed[0], &held, 0, &header, 1};
     ucall_server_reply_begin(&begin);
-    expect_true(outcome.status == ucall_status_success_k, "begin: {}", ucall_status_name(outcome.status));
+    expect_true(ucall_outcome_status(&fixture.streamed[0]) == ucall_status_deferred_k, "begin: {}",
+                ucall_status_name(ucall_outcome_status(&fixture.streamed[0])));
+    ucall_outcome_t outcome {};
     auto fill = [&](std::size_t index) {
         for (std::size_t i = 0; i != chunk_length; ++i) chunk[i] = static_cast<char>('a' + (index + i) % 26);
     };
@@ -1534,10 +1542,12 @@ static void test_streamed_reply_would_block(sweep_cell_t const& cell) {
         append_when_room(append, steady_clock::now() + wait_limit_k);
         expect_true(outcome.status == ucall_status_success_k, "chunk: {}", ucall_status_name(outcome.status));
     }
-    ucall_server_reply_end_t end {fixture.server, &outcome, &held};
-    ucall_server_reply_end(&end);
-    expect_true(outcome.status == ucall_status_success_k, "end: {}", ucall_status_name(outcome.status));
+    ucall_server_reply_end_t end {fixture.server, &held};
+    ucall_status_t const ended = ucall_server_reply_end(&end);
+    expect_true(ended == ucall_status_success_k, "end: {}", ucall_status_name(ended));
     reader.join();
+    expect_true(ucall_outcome_wait(&fixture.streamed[0]) == ucall_status_success_k, "the stream ended {}",
+                ucall_status_name(ucall_outcome_status(&fixture.streamed[0])));
     fixture.stop();
 }
 
@@ -1595,9 +1605,10 @@ static void test_streamed_reply_detach(sweep_cell_t const& cell) {
     await_held_in_background(fixture, 1);
     auto* held = fixture.take_held();
     if (!expect_true(held)) return;
-    ucall_server_reply_begin_t begin {fixture.server, &outcome, &held, 0, nullptr, 0};
+    ucall_server_reply_begin_t begin {fixture.server, &fixture.streamed[0], &held, 0, nullptr, 0};
     ucall_server_reply_begin(&begin);
-    expect_true(outcome.status == ucall_status_success_k, "begin: {}", ucall_status_name(outcome.status));
+    expect_true(ucall_outcome_status(&fixture.streamed[0]) == ucall_status_deferred_k, "begin: {}",
+                ucall_status_name(ucall_outcome_status(&fixture.streamed[0])));
     std::string const chunk(4096, 'd');
     ucall_reply_part_t const part = bytes_part(chunk);
     ucall_server_reply_append_t append {fixture.server, &outcome, held, &part, 1};
@@ -1611,9 +1622,52 @@ static void test_streamed_reply_detach(sweep_cell_t const& cell) {
     } while (outcome.status != ucall_status_connection_closed_k && steady_clock::now() < deadline);
     expect_true(outcome.status == ucall_status_connection_closed_k, "chunk after the close: {}",
                 ucall_status_name(outcome.status));
-    ucall_server_reply_end_t end {fixture.server, &outcome, &held};
-    ucall_server_reply_end(&end);
-    expect_true(outcome.status == ucall_status_connection_closed_k, "end: {}", ucall_status_name(outcome.status));
+    // The lost connection made the stream final before its holder ended it.
+    expect_true(ucall_outcome_wait(&fixture.streamed[0]) == ucall_status_connection_closed_k, "the stream ended {}",
+                ucall_status_name(ucall_outcome_status(&fixture.streamed[0])));
+    ucall_server_reply_end_t end {fixture.server, &held};
+    ucall_status_t const ended = ucall_server_reply_end(&end);
+    expect_true(ended == ucall_status_connection_closed_k, "end: {}", ucall_status_name(ended));
+    raw_client_t other;
+    if (!expect_true(other.connect(fixture.address))) return;
+    std::string_view const echo = "POST /echo/1 HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nok";
+    expect_true(::send(other.descriptor, echo.data(), echo.size(), 0) == static_cast<ssize_t>(echo.size()));
+    auto const response = read_response(other, 0);
+    expect_true(response.status == 200 && response.body == "ok", "answered {} {}", response.status, response.body);
+    fixture.stop();
+}
+
+/** A peer reset while its stream's head is being published still makes the stream's outcome
+ *  final, whether the loop detached the exchange before the begin stored the outcome or after. */
+static void test_streamed_reply_detach_racing_begin(sweep_cell_t const& cell) {
+    // A second request slot keeps a receive armed behind the held one, so the reset is seen.
+    fixture_t fixture {cell, {.pipelined_requests = 2}};
+    if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
+    fixture.serve_in_background();
+    std::string_view const request = "GET /gate HTTP/1.1\r\nHost: a\r\n\r\n";
+    for (std::size_t round = 0; round != 32; ++round) {
+        raw_client_t leaving;
+        if (!expect_true(leaving.connect(fixture.address))) return;
+        expect_true(::send(leaving.descriptor, request.data(), request.size(), 0) ==
+                    static_cast<ssize_t>(request.size()));
+        if (!await_held_in_background(fixture, 1)) return;
+        auto* held = fixture.take_held();
+        linger const abrupt {1, 0};
+        expect_true(::setsockopt(leaving.descriptor, SOL_SOCKET, SO_LINGER, &abrupt, sizeof(abrupt)) == 0);
+        ucall_outcome_t streamed {};
+        std::thread closing {[&] { leaving.close(); }};
+        // Each round begins a little later, sweeping the begin across the loop's detach.
+        std::this_thread::sleep_for(std::chrono::microseconds(round * 20));
+        ucall_server_reply_begin_t begin {fixture.server, &streamed, &held, 0, nullptr, 0};
+        ucall_server_reply_begin(&begin);
+        closing.join();
+        expect_true(ucall_outcome_wait(&streamed) == ucall_status_connection_closed_k, "round {} ended {}", round,
+                    ucall_status_name(ucall_outcome_status(&streamed)));
+        if (!held) continue;
+        ucall_server_reply_end_t end {fixture.server, &held};
+        ucall_status_t const ended = ucall_server_reply_end(&end);
+        expect_true(ended == ucall_status_connection_closed_k, "round {} end: {}", round, ucall_status_name(ended));
+    }
     raw_client_t other;
     if (!expect_true(other.connect(fixture.address))) return;
     std::string_view const echo = "POST /echo/1 HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nok";
@@ -1636,7 +1690,7 @@ static void test_streamed_reply_http10(sweep_cell_t const& cell) {
     auto* held = fixture.take_held();
     if (!expect_true(held)) return;
     auto const chunks = stream_chunks(50, 'c');
-    stream_reply(fixture.server, held, chunks);
+    stream_reply(fixture.server, fixture.streamed[0], held, chunks);
     auto const end = client.read_until_close(steady_clock::now() + wait_limit_k);
     expect_true(end == read_end_t::closed_k, "the read ended as {}", static_cast<int>(end));
     std::string_view const wire = client.received;
@@ -1677,25 +1731,27 @@ static void test_streamed_reply_identity(sweep_cell_t const& cell) {
     };
     auto* held = send_and_take();
     if (!expect_true(held)) return;
-    ucall_server_reply_begin_t begin {fixture.server, &outcome, &held, 0, &header, 1};
+    ucall_server_reply_begin_t begin {fixture.server, &fixture.streamed[0], &held, 0, &header, 1};
     ucall_server_reply_begin(&begin);
-    expect_true(outcome.status == ucall_status_success_k, "begin: {}", ucall_status_name(outcome.status));
+    expect_true(ucall_outcome_status(&fixture.streamed[0]) == ucall_status_deferred_k, "begin: {}",
+                ucall_status_name(ucall_outcome_status(&fixture.streamed[0])));
     expect_true(chunk(held, "hello") == ucall_status_success_k);
     expect_true(chunk(held, "worldwide!") == ucall_status_overflow_k, "past the length: {}",
                 ucall_status_name(outcome.status));
     expect_true(chunk(held, "world") == ucall_status_success_k);
-    ucall_server_reply_end_t end {fixture.server, &outcome, &held};
-    ucall_server_reply_end(&end);
-    expect_true(outcome.status == ucall_status_success_k, "end: {}", ucall_status_name(outcome.status));
+    ucall_server_reply_end_t end {fixture.server, &held};
+    ucall_status_t const ended = ucall_server_reply_end(&end);
+    expect_true(ended == ucall_status_success_k, "end: {}", ucall_status_name(ended));
     auto const response = read_response(client, 0);
     expect_true(response.status == 200 && response.body == "helloworld", "answered {} {}", response.status,
                 response.body);
     held = send_and_take();
     if (!expect_true(held)) return;
+    begin.outcome = &fixture.streamed[1];
     ucall_server_reply_begin(&begin);
     expect_true(chunk(held, "short") == ucall_status_success_k);
-    ucall_server_reply_end(&end);
-    expect_true(outcome.status == ucall_status_malformed_k, "a short end: {}", ucall_status_name(outcome.status));
+    ucall_status_t const short_end = ucall_server_reply_end(&end);
+    expect_true(short_end == ucall_status_malformed_k, "a short end: {}", ucall_status_name(short_end));
     auto const closed = client.read_until_close(steady_clock::now() + wait_limit_k);
     expect_true(closed == read_end_t::closed_k, "the read ended as {}", static_cast<int>(closed));
     expect_true(std::string_view {client.received}.substr(response.length).ends_with("\r\n\r\nshort"),
@@ -2178,9 +2234,9 @@ static ucall_status_t pull_view(fixture_t& fixture, ucall_received_http_request_
  *  next pull, while later body bytes arrive and wait as the next chunk. */
 static void test_pulled_view_outlives_arrivals(sweep_cell_t const& cell) {
     split_mix_generator_t generator {case_stream_key()};
-    std::string const body = lettered_body();
-    std::string_view const first = std::string_view {body}.substr(0, body.size() / 2);
-    std::string_view const second = std::string_view {body}.substr(first.size());
+    std::string const body = lettered_body(2);
+    std::string_view const first = std::string_view {body}.substr(0, 1);
+    std::string_view const second = std::string_view {body}.substr(1);
     fixture_t fixture {cell, {}};
     if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
     fixture.serve_in_background();
@@ -2199,10 +2255,17 @@ static void test_pulled_view_outlives_arrivals(sweep_cell_t const& cell) {
                      "the first pull answered {} with {} bytes", ucall_status_name(status), pulled.size()))
         return;
     // The rest arrives behind the view while the application still reads it.
-    std::uint64_t const received = loop_statistics(fixture).bytes_received;
+    auto const stats = loop_statistics(fixture);
+    std::uint64_t const received = stats.bytes_received;
     if (!expect_true(client.write(byte_span(second), second.size(), generator, steady_clock::now() + wait_limit_k)))
         return;
-    spin_until([&] { return loop_statistics(fixture).bytes_received > received; });
+    if (stats.receive_pool_buffers != 0) {
+        auto const deadline = steady_clock::now() + wait_limit_k;
+        while (loop_statistics(fixture).bytes_received <= received && steady_clock::now() < deadline)
+            std::this_thread::yield();
+        expect_true(loop_statistics(fixture).bytes_received > received,
+                    "the second write never arrived behind the view");
+    }
     expect_true(view == pulled, "a pulled view changed before the next pull");
     std::string rest;
     std::size_t pulls = 0;
@@ -2397,9 +2460,14 @@ static void test_upload_in_place_cut(sweep_cell_t const& cell) {
                     ucall_status_name(status));
         if (cut == "server drains") {
             ucall_server_stop(fixture.server);
-            expect_true(client.write(byte_span(second), 65536, generator, steady_clock::now() + wait_limit_k),
-                        "a draining server stopped reading the body");
+            // The loop reads only as far as pulls ask, so the rest is written while pulled.
+            bool rest_written = false;
+            std::thread rest {[&] {
+                rest_written = client.write(byte_span(second), 65536, generator, steady_clock::now() + wait_limit_k);
+            }};
             status = pull_until(fixture, held, body.size(), received);
+            rest.join();
+            expect_true(rest_written, "a draining server stopped reading the body");
             expect_true(status == ucall_status_success_k && received == body, "{}: {} of {} bytes pulled, then {}", cut,
                         received.size(), body.size(), ucall_status_name(status));
             reply_length(fixture, held, received.size());
@@ -2785,6 +2853,7 @@ void run_exchanges_cases(sweep_cell_t const& cell, std::string const& cell_label
     run_cell_case(cell_label, "test_buffered_behind_streamed", test_buffered_behind_streamed, cell);
     run_cell_case(cell_label, "test_held_views_spare_the_pool", test_held_views_spare_the_pool, cell);
     run_cell_case(cell_label, "test_small_calls_copied_once", test_small_calls_copied_once, cell);
+    run_cell_case(cell_label, "test_streamed_reply_detach_racing_begin", test_streamed_reply_detach_racing_begin, cell);
 #endif
 }
 

@@ -15,13 +15,13 @@ import (
 func echoing(t *testing.T) string {
 	t.Helper()
 	return serving(t, ucall.NewInterface("127.0.0.1:0"), func(server *ucall.Server) {
-		err := server.Get("/echo", func(request *ucall.Request) {
-			query, err := request.QueryString()
+		err := server.Get("/echo", func(server *ucall.Server, request *ucall.Request) {
+			query, err := server.RequestQuery(request)
 			if err != nil {
-				_ = request.ReplyError(ucall.HTTPStatusBadRequest, err.Error())
+				_ = server.ReplyError(request, ucall.HTTPStatusBadRequest, err.Error())
 				return
 			}
-			_ = request.Reply(ucall.HTTPStatusOK, []string{"x-echo: yes"}, query)
+			_ = server.ReplyContent(request, ucall.HTTPStatusOK, []string{"x-echo: yes"}, query)
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -78,6 +78,10 @@ func TestFullClientsRefuse(t *testing.T) {
 		t.Fatalf("a full client answered %v", err)
 	}
 	_ = client.Close()
+	settled, err := client.TakeCompleted(make([]ucall.Completed, 1), 0)
+	if err != nil || len(settled) != 1 || settled[0].Context != 1 || !errors.Is(settled[0].Err, ucall.StatusConnectionClosed) {
+		t.Fatalf("a closed client handed out %v, %v", settled, err)
+	}
 	if _, err := client.TakeCompleted(make([]ucall.Completed, 1), 0); !errors.Is(err, ucall.StatusUninitialized) {
 		t.Fatalf("a closed client answered %v", err)
 	}

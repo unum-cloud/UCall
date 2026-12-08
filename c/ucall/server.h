@@ -196,6 +196,13 @@ typedef struct ucall_server_options_t {
      *  picked, and callers must stay on CPUs running it after first use. */
     ucall_cpu_class_t cpu_class_ceiling;
 
+    /** Microseconds a received request may stay unreplied before its loop answers it 504 itself,
+     *  and an open stream may go without a part before its loop cuts it; zero takes 30 seconds.
+     *  A drain waits for held requests as long. The request stays readable for its holder, whose
+     *  later reply, end or release gives it back, and one never given back is freed with the loop
+     *  at the server's close. */
+    size_t reply_timeout_microseconds;
+
 } ucall_server_options_t;
 
 /** Arguments of @c ucall_server_init(). */
@@ -222,28 +229,32 @@ typedef struct ucall_server_init_t {
  *  @note Call during setup only, before any loop is polled.
  *
  *  @par Statuses:
- *  - @c ucall_status_invalid_argument_k A missing output, configuration or interface, a bad CPU
- *    class ceiling, metrics setting, address, device name, security mode, key, authorizer, key
- *    exchange, send policy, connection budget or reply directory, or a psk on plaintext.
- *  - @c ucall_status_unsupported_k No compiled CPU class fits under the ceiling on this machine,
- *    as when a monoversioned build targets a newer CPU, no I/O backend serves the configuration
- *    on it, a device is named outside Linux, or an interface asks Windows for several loops.
+ *  - @c ucall_status_unsupported_k No compiled CPU class fits under the ceiling on this machine, no
+ *    I/O backend serves the configuration on it, a device is named outside Linux, or an interface
+ *    asks Windows for several loops.
  *  - @c ucall_status_connection_failed_k The metrics address or a listening address does not
  *    resolve, or no socket binds to it.
  *  - @c ucall_status_not_found_k A reply directory does not exist.
  *  - @c ucall_status_overflow_k The connection and pipelining budgets overflow their counters.
+ *
+ *  @c ucall_status_invalid_argument_k answers a missing output, configuration or interface, a bad
+ *  CPU class ceiling, backend, log format, log level, metrics setting, address, device name,
+ *  security mode, key, authorizer, key exchange, send policy, connection budget or reply
+ *  directory, or a psk on plaintext.
  */
 UCALL_EXPORT void ucall_server_init(ucall_server_init_t* arguments);
 
 /**
  *  @brief Frees the server state after its polling callers have returned. Does nothing for @c NULL.
  *  @param[in] server Server from @c ucall_server_init(), or @c NULL.
+ *  @note Free every client bound to the server first.
  *
- *  @note Stop and join polling threads, and finish application use of retained requests before
- *      teardown. Remaining request handles become invalid. Native I/O retirement can block, and
- *      on a thread other than a polling owner it waits for the kernel to end that owner's ring,
- *      which a forked child that never called @c exec prolongs until it exits.
- *      Returns without freeing while a client bound to it lives; free those first.
+ *  Releases what a @c ucall_server_close() would have released, if none came first, then deletes
+ *  the server.
+ *  Stop and join polling threads, and finish application use of retained requests before teardown.
+ *  Remaining request handles become invalid. Native I/O retirement can block, and on a thread other
+ *  than a polling owner it waits for the kernel to end that owner's ring, which a forked child that
+ *  never called @c exec prolongs until it exits.
  */
 UCALL_EXPORT void ucall_server_free(ucall_server_t server);
 
@@ -251,15 +262,77 @@ UCALL_EXPORT void ucall_server_free(ucall_server_t server);
  *  @brief Requests shutdown and wakes blocked polling callers and batch polling owners.
  *  @param[in] server Server from @c ucall_server_init(), or @c NULL.
  *
- *  The first call drains: the server stops accepting, closes idle connections, and answers the
- *  requests it already holds with @c connection: close, closing each connection after its last
- *  reply. Polling callers return once their loop has no connection left, and batch polling owners
- *  once every loop has returned. Any later call, or @c ucall_server_free(), cuts instead: replies
- *  still in flight are abandoned and their peers reset.
+ *  The first call, or a @c ucall_server_close() before it, drains: the server stops accepting,
+ *  closes idle connections, and answers the requests it already holds with @c connection: close,
+ *  closing each connection after its last reply, a held request at the latest by its reply
+ *  deadline, which its loop answers 504 itself, so a later reply on one answers already exists.
+ *  Polling callers return once their loop has no connection left, and batch polling owners once
+ *  every loop has returned. Any later call, or @c ucall_server_free(), cuts instead: the replies
+ *  still in flight are abandoned, and their peers are reset.
  *
  *  Safe from an endpoint callback or a separate thread.
  */
 UCALL_EXPORT void ucall_server_stop(ucall_server_t server);
+
+/**
+ *  @brief Stops the server accepting requests, drains it, and releases what it holds.
+ *  @param[in] server Server from @c ucall_server_init(); @c NULL and repeats do nothing.
+ *
+ *  The close drains: the requests the server already handed out stay answerable, their reads,
+ *  replies, streams and @c ucall_server_release() included, until their handlers answer them or the
+ *  reply deadline lets the loop answer or cut them, and each loop retires once those replies left:
+ *  by the thread that polled it, whose takes keep polling it until one answers
+ *  @c ucall_status_connection_closed_k, or by the close when no thread did. Backends other than
+ *  io_uring also let the close poll a loop once the take polling it on another thread returned,
+ *  while an io_uring ring admits only the thread that first entered it, so there the close waits
+ *  for that thread's next take, unless a second stop cut the server first, as every free does. A
+ *  pooled batch endpoint's polling owner keeps taking until the drain ends. The calls its bound
+ *  clients still have in flight then end with @c ucall_status_connection_closed_k, which their
+ *  takes hand out. From then on, statistics reads, endpoint registrations and binds on the server,
+ *  every verb on a request it handed out, and every other call on a client bound to it, answer
+ *  @c ucall_status_uninitialized_k, and the close releases every loop's sockets and listeners, its
+ *  queue and ring, and its buffers, then the routes, reply directories and batch buffers, at once,
+ *  leaving a shell whose later takes answer @c ucall_status_uninitialized_k. A later
+ *  @c ucall_server_stop() still cuts, and @c ucall_server_free() deletes the shell.
+ *
+ *  Never call it from a callback of a call it holds, such as an endpoint or batch callback of this
+ *  server, and first answer or release the requests the calling thread holds, as the drain waits
+ *  for that call, and for those requests until their reply deadline.
+ *
+ *  Close exists for languages whose handles are shared references, where no one caller knows that
+ *  it holds the last one. C, C++ and Rust may call @c ucall_server_free() alone, which does the
+ *  close's work first.
+ *
+ *  Safe from a separate thread.
+ */
+UCALL_EXPORT void ucall_server_close(ucall_server_t server);
+
+/**
+ *  @brief Returns a number no other server of this process was given, never zero, and zero for a
+ *      @c NULL server.
+ *  @param[in] server Server from @c ucall_server_init(), or @c NULL.
+ *
+ *  Bindings stamp each request they hand out with it, so a verb naming another server, even one
+ *  reusing a freed server's address, is refused before it touches the request.
+ *
+ *  Safe from any thread.
+ */
+UCALL_EXPORT uint64_t ucall_server_identity(ucall_server_t server);
+
+/**
+ *  @brief Returns the server's options with every default filled in, as @c ucall_server_init()
+ *      resolved them, or @c NULL for @c NULL.
+ *  @param[in] server Server from @c ucall_server_init(), or @c NULL.
+ *
+ *  Each interface's resolved @c address, with the port it bound, its @c event_loops and its
+ *  @c memory_domain read from here, so a binding handed only the server, as every callback is,
+ *  needs no copy of its own. The metrics address and listening descriptors read empty, as the
+ *  caller's views ended with the initialization. Everything it points at belongs to the server
+ *  until @c ucall_server_free().
+ *
+ *  Safe from any thread.
+ */
+UCALL_EXPORT ucall_server_options_t const* ucall_server_options(ucall_server_t server);
 
 /** Arguments of @c ucall_server_take_call(). */
 typedef struct ucall_server_take_call_t {
@@ -284,14 +357,12 @@ typedef struct ucall_server_take_call_t {
  *  Callbacks run synchronously; the timeout cannot preempt them.
  *
  *  @par Statuses:
- *  - @c ucall_status_connection_closed_k The loop retired after a stop: its drain or cut ended,
- *    so a caller polling in slices stops here.
+ *  - @c ucall_status_connection_closed_k The loop retired after a stop: its drain or cut ended.
  *  - @c ucall_status_connection_failed_k The loop's first poll could not bind its own listener to
- *    the address loop zero bound, so the loop retired without serving.
+ *    the address loop zero bound.
  *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
  *  - @c ucall_status_invalid_argument_k The @c event_loop_index is past the last loop.
- *  - @c ucall_status_contended_k Another call polls this loop, so this one finishes without
- *    running.
+ *  - @c ucall_status_contended_k Another call polls this loop.
  *  - @c ucall_status_overflow_k The loop's connections, acceptors or pipelined requests overflow
  *    the counters its first poll sizes.
  */
@@ -312,15 +383,14 @@ typedef struct ucall_server_take_calls_t {
 } ucall_server_take_calls_t;
 
 /**
- *  @brief Drives one server loop until @c ucall_server_stop() or an I/O failure.
+ *  @brief Drives one server loop until a stop or a close retires it, or an I/O failure.
  *
  *  @par Statuses:
  *  - @c ucall_status_connection_failed_k The loop's first poll could not bind its own listener to
- *    the address loop zero bound, so the loop retired without serving.
+ *    the address loop zero bound.
  *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
  *  - @c ucall_status_invalid_argument_k The @c event_loop_index is past the last loop.
- *  - @c ucall_status_contended_k Another call polls this loop, so this one finishes without
- *    running.
+ *  - @c ucall_status_contended_k Another call polls this loop.
  *  - @c ucall_status_overflow_k The loop's connections, acceptors or pipelined requests overflow
  *    the counters its first poll sizes.
  */
@@ -398,6 +468,10 @@ typedef struct ucall_event_loop_statistics_t {
     /** Lingering closes reset at their deadline because the kernel still held what they sent. */
     uint64_t linger_resets;
 
+    /** Requests the loop answered itself because their holder had not: 504 past the reply
+     *  deadline, and streams it cut after a deadline passed without a part. */
+    uint64_t replies_timed_out;
+
     /** Passes the loop made over a ready connection, each advancing it as far as it goes. */
     uint64_t ready_passes;
 
@@ -452,11 +526,12 @@ typedef struct ucall_server_event_loop_statistics_t {
 } ucall_server_event_loop_statistics_t;
 
 /**
- *  Copies one loop's counters, from any thread whose CPU runs the server's CPU class.
+ *  @brief Copies one loop's counters, from any thread whose CPU runs the server's CPU class.
+ *
  *  Each counter is read on its own, so a snapshot of a running loop is not one instant.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server is @c NULL or closed.
  *  - @c ucall_status_invalid_argument_k The @c statistics output is @c NULL, or the loop index is
  *    past the last loop.
  */
@@ -488,11 +563,9 @@ typedef struct ucall_server_take_pooled_batch_t {
  *  event loop. Requests between the first and that one wake nobody, as the deadline collects them.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c endpoint is @c NULL, or fires on its loops, as one
- *    from @c ucall_server_add_http_local_batch_endpoint() does.
- *  - @c ucall_status_contended_k Another call polls this endpoint, so this one returns at once and
- *    takes no batch.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c endpoint is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c endpoint fires on its loops.
+ *  - @c ucall_status_contended_k Another call polls this endpoint.
  */
 UCALL_EXPORT void ucall_server_take_pooled_batch(ucall_server_take_pooled_batch_t* arguments);
 
@@ -517,11 +590,9 @@ typedef struct ucall_server_take_pooled_batches_t {
  *  Requests still queued then are released without a callback.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c endpoint is @c NULL, or fires on its loops, as one
- *    from @c ucall_server_add_http_local_batch_endpoint() does.
- *  - @c ucall_status_contended_k Another call polls this endpoint, so this one returns at once and
- *    takes no batch.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c endpoint is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c endpoint fires on its loops.
+ *  - @c ucall_status_contended_k Another call polls this endpoint.
  */
 UCALL_EXPORT void ucall_server_take_pooled_batches(ucall_server_take_pooled_batches_t* arguments);
 
@@ -574,15 +645,17 @@ typedef struct ucall_server_batch_endpoint_statistics_t {
  *  Each counter is read on its own, so a snapshot of a polled endpoint is not one instant.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c endpoint or the @c statistics output is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c endpoint is @c NULL, or the
+ *    server is closed.
+ *  - @c ucall_status_invalid_argument_k The @c statistics output is @c NULL.
  */
 UCALL_EXPORT void ucall_server_batch_endpoint_statistics(ucall_server_batch_endpoint_statistics_t* arguments);
 
 /**
  *  @brief Callback type for handling incoming requests on the server side.
  *  @param[in] server The server that received the request, which every read and reply names.
- *  @param[in] request Retained until a reply takes it or the server is freed.
+ *  @param[in] request Retained until a reply or @c ucall_server_release() takes it, until its loop
+ *      answers it 504 once @c reply_timeout_microseconds passed, or until the server is freed.
  *  @param[in] context User-supplied context pointer from the endpoint registration.
  */
 typedef void (*ucall_received_http_request_callback_t)(ucall_server_t server, ucall_received_http_request_t request,
@@ -627,14 +700,16 @@ typedef struct ucall_server_add_http_endpoint_t {
  *
  *  @see RFC 6570 Section 3.2.2, simple string expansion: https://www.rfc-editor.org/rfc/rfc6570#section-3.2.2
  *
- *  @note Call during setup only, before any loop is polled.
+ *  @note Call from any thread until the first loop opens or the server first stops; registrations
+ *      on several threads take turns, and later ones answer @c ucall_status_contended_k.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c callback is @c NULL, the @c verb is unknown, or
- *    the template is empty, lacks its leading slash, has a query, a fragment or a malformed
- *    segment, or names a placeholder another template names differently at the same position.
- *  - @c ucall_status_contended_k A loop of the server was already polled.
+ *  - @c ucall_status_uninitialized_k The @c server is @c NULL or closed.
+ *  - @c ucall_status_invalid_argument_k The @c callback is @c NULL, the @c verb or the
+ *    @c body_delivery is unknown, or the template is empty, lacks its leading slash, has a query,
+ *    a fragment or a malformed segment, or names a placeholder another template names differently
+ *    at the same position.
+ *  - @c ucall_status_contended_k A loop of the server already opened, or the server stopped.
  *  - @c ucall_status_already_exists_k An endpoint of the same @c verb has the same or an equivalent
  *    template.
  */
@@ -719,14 +794,15 @@ typedef ucall_server_add_http_pooled_batch_endpoint_t ucall_server_add_http_loca
  *  Copy the request handles into application-owned storage to process them later; received bytes
  *  need no copy.
  *
- *  @note Call during setup only, before any loop is polled.
+ *  @note Call from any thread until the first loop opens or the server first stops; registrations
+ *      on several threads take turns, and later ones answer @c ucall_status_contended_k.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server is @c NULL or closed.
  *  - @c ucall_status_invalid_argument_k The @c endpoint output or @c callback is @c NULL, the batch
  *    bounds are inverted, the @c verb is unknown, or the template is empty, lacks its leading
  *    slash, has a query, a fragment or a malformed segment, or names a conflicting placeholder.
- *  - @c ucall_status_contended_k A loop of the server was already polled.
+ *  - @c ucall_status_contended_k A loop of the server already opened, or the server stopped.
  *  - @c ucall_status_already_exists_k An endpoint of the same @c verb has the same or an equivalent
  *    template.
  */
@@ -747,7 +823,8 @@ UCALL_EXPORT void ucall_server_add_http_pooled_batch_endpoint(ucall_server_add_h
  *  @c endpoint receives a handle for @c ucall_server_batch_endpoint_statistics(), which
  *  @c ucall_server_take_pooled_batch() and @c ucall_server_take_pooled_batches() refuse.
  *
- *  @note Call during setup only, before any loop is polled.
+ *  @note Call from any thread until the first loop opens or the server first stops; registrations
+ *      on several threads take turns, and later ones answer @c ucall_status_contended_k.
  *
  *  @par Statuses:
  *  - The statuses of @c ucall_server_add_http_pooled_batch_endpoint().
@@ -794,8 +871,8 @@ typedef struct ucall_server_request_path_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or the @c path output is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c path output is @c NULL.
  */
 UCALL_EXPORT void ucall_server_request_path(ucall_server_request_path_t* arguments);
 
@@ -824,8 +901,8 @@ typedef struct ucall_server_request_query_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or the @c query output is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c query output is @c NULL.
  */
 UCALL_EXPORT void ucall_server_request_query(ucall_server_request_query_t* arguments);
 
@@ -869,8 +946,8 @@ typedef struct ucall_server_request_path_segment_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or the @c segment output is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c segment output is @c NULL.
  *  - @c ucall_status_not_found_k The @c index is past the last segment.
  */
 UCALL_EXPORT void ucall_server_request_path_segment(ucall_server_request_path_segment_t* arguments);
@@ -906,9 +983,9 @@ typedef struct ucall_server_request_path_parameter_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or the @c value output is @c NULL, or the
- *    placeholder name is not a valid view.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c value output is @c NULL, or the placeholder name
+ *    is not a valid view.
  *  - @c ucall_status_not_found_k The template has no such placeholder, or the path ends before it.
  */
 UCALL_EXPORT void ucall_server_request_path_parameter(ucall_server_request_path_parameter_t* arguments);
@@ -943,9 +1020,9 @@ typedef struct ucall_server_request_query_parameter_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or the @c value output is @c NULL, or the
- *    parameter name is not a valid view.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c value output is @c NULL, or the parameter name is
+ *    not a valid view.
  *  - @c ucall_status_not_found_k The query has no such parameter.
  */
 UCALL_EXPORT void ucall_server_request_query_parameter(ucall_server_request_query_parameter_t* arguments);
@@ -977,9 +1054,9 @@ typedef struct ucall_server_request_header_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or the @c value output is @c NULL, or the
- *    header name is not an HTTP token.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c value output is @c NULL, or the header name is not
+ *    an HTTP token.
  *  - @c ucall_status_not_found_k The request has no such header.
  */
 UCALL_EXPORT void ucall_server_request_header(ucall_server_request_header_t* arguments);
@@ -1026,9 +1103,8 @@ typedef struct ucall_server_request_field_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request, the @c name or the @c value output
- *    is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c name or the @c value output is @c NULL.
  *  - @c ucall_status_not_found_k The @c index is past the last field line.
  */
 UCALL_EXPORT void ucall_server_request_field(ucall_server_request_field_t* arguments);
@@ -1066,8 +1142,8 @@ typedef struct ucall_server_request_peer_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or an output is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k An output is @c NULL.
  */
 UCALL_EXPORT void ucall_server_request_peer(ucall_server_request_peer_t* arguments);
 
@@ -1097,9 +1173,9 @@ typedef struct ucall_server_request_body_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or the @c body output is @c NULL, or the
- *    endpoint is streamed.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c body output is @c NULL, or the endpoint streams
+ *    the body of this request.
  */
 UCALL_EXPORT void ucall_server_request_body(ucall_server_request_body_t* arguments);
 
@@ -1141,8 +1217,8 @@ typedef struct ucall_server_request_body_chunk_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or the @c data output is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c data output is @c NULL.
  *  - @c ucall_status_malformed_k The streamed body's framing is malformed.
  *  - @c ucall_status_connection_closed_k The connection closed before the streamed body ended.
  *  - @c ucall_status_would_block_k Called on the request's polling thread with nothing decoded
@@ -1196,9 +1272,9 @@ typedef struct ucall_server_request_part_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or an output is @c NULL, or the @c index is
- *    past the last part.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k An output is @c NULL, or the @c index is past the last
+ *    part.
  *  - @c ucall_status_malformed_k The body is not a well-formed @c multipart/form-data body, or the
  *    part has no blank line closing its headers.
  */
@@ -1214,9 +1290,10 @@ typedef struct ucall_server_reply_content_t {
     ucall_outcome_t* outcome;
 
     /** The received request to reply to, which the call sets to @c NULL once it takes it: on
-     *  success, on @c ucall_status_connection_closed_k, and whenever the outcome reads
-     *  @c ucall_status_deferred_k on return. Every other status leaves it, so the request still
-     *  takes a reply. Written only before the call returns. */
+     *  success, on @c ucall_status_connection_closed_k, whenever the outcome reads
+     *  @c ucall_status_deferred_k on return, and on @c ucall_status_already_exists_k for a request
+     *  its loop answered itself. Every other status leaves it, so the request still takes a reply.
+     *  Written only before the call returns. */
     ucall_received_http_request_t* request;
 
     /** Response status. Zero sends @c ucall_http_status_ok_k. */
@@ -1241,11 +1318,12 @@ typedef struct ucall_server_reply_content_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k A request or a view is invalid, a 204 or 304 has a body,
- *    the @c http_status is outside 200 to 599, or a header line is malformed or sets a length, a
- *    transfer encoding, a date, a server name or a connection.
- *  - @c ucall_status_already_exists_k The request was already answered.
+ *  - @c ucall_status_uninitialized_k The @c server or @c *request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c request is @c NULL, a view is invalid, a 204 or
+ *    304 has a body, the @c http_status is outside 200 to 599, or a header line is malformed or
+ *    sets a length, a transfer encoding, a date, a server name or a connection.
+ *  - @c ucall_status_already_exists_k The request was already answered, by a reply or by its loop
+ *    past the deadline.
  *  - @c ucall_status_connection_closed_k The peer left or the server stops.
  *  - @c ucall_status_overflow_k The reply's length overflows its counter.
  */
@@ -1261,9 +1339,10 @@ typedef struct ucall_server_reply_error_t {
     ucall_outcome_t* outcome;
 
     /** The received request to reply to, which the call sets to @c NULL once it takes it: on
-     *  success, on @c ucall_status_connection_closed_k, and whenever the outcome reads
-     *  @c ucall_status_deferred_k on return. Every other status leaves it, so the request still
-     *  takes a reply. Written only before the call returns. */
+     *  success, on @c ucall_status_connection_closed_k, whenever the outcome reads
+     *  @c ucall_status_deferred_k on return, and on @c ucall_status_already_exists_k for a request
+     *  its loop answered itself. Every other status leaves it, so the request still takes a reply.
+     *  Written only before the call returns. */
     ucall_received_http_request_t* request;
 
     /** HTTP error status code (400, 404, 500, etc.). */
@@ -1283,10 +1362,11 @@ typedef struct ucall_server_reply_error_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or @c *request is @c NULL, the @c message
- *    is not a valid view, or the @c http_status is outside 400 to 599.
- *  - @c ucall_status_already_exists_k The request was already answered.
+ *  - @c ucall_status_uninitialized_k The @c server or @c *request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c request is @c NULL, the @c message is not a valid
+ *    view, or the @c http_status is outside 400 to 599.
+ *  - @c ucall_status_already_exists_k The request was already answered, by a reply or by its loop
+ *    past the deadline.
  *  - @c ucall_status_connection_closed_k The peer left or the server stops.
  *  - @c ucall_status_overflow_k The reply's length overflows its counter.
  */
@@ -1389,9 +1469,10 @@ typedef struct ucall_server_reply_vectored_t {
     ucall_outcome_t* outcome;
 
     /** The received request to reply to, which the call sets to @c NULL once it takes it: on
-     *  success, on @c ucall_status_connection_closed_k, and whenever the outcome reads
-     *  @c ucall_status_deferred_k on return. Every other status leaves it, so the request still
-     *  takes a reply. Written only before the call returns. */
+     *  success, on @c ucall_status_connection_closed_k, whenever the outcome reads
+     *  @c ucall_status_deferred_k on return, and on @c ucall_status_already_exists_k for a request
+     *  its loop answered itself. Every other status leaves it, so the request still takes a reply.
+     *  Written only before the call returns. */
     ucall_received_http_request_t* request;
 
     /** Response status. Zero sends @c ucall_http_status_ok_k. */
@@ -1430,17 +1511,18 @@ typedef struct ucall_server_reply_vectored_t {
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server or @c *request is @c NULL.
  *  - @c ucall_status_overflow_k A range runs past the end of its file, published by the event loop
  *    once it measured the file.
- *  - @c ucall_status_already_exists_k The request was already answered.
+ *  - @c ucall_status_already_exists_k The request was already answered, by a reply or by its loop
+ *    past the deadline.
  *  - @c ucall_status_connection_closed_k The peer left or the server stops.
  *  - @c ucall_status_not_found_k A file is missing, unreadable or irregular.
  *
- *  @c ucall_status_invalid_argument_k answers a @c NULL @c request or @c *request, an invalid part,
- *  view or range end, a descriptor that reads buffered, a path leaving its directories, a status
- *  outside 200 to 599, a 204 or 304 with a body, and a header line that is malformed or sets a
- *  length, a transfer encoding, a date or a server name.
+ *  @c ucall_status_invalid_argument_k answers a @c NULL @c request, an invalid part, view or range
+ *  end, a descriptor that reads buffered, a path leaving its directories, a status outside 200 to
+ *  599, a 204 or 304 with a body, and a header line that is malformed or sets a length, a transfer
+ *  encoding, a date or a server name.
  */
 UCALL_EXPORT void ucall_server_reply_vectored(ucall_server_reply_vectored_t* arguments);
 
@@ -1450,11 +1532,14 @@ typedef struct ucall_server_reply_begin_t {
     /** The server this call operates on. */
     ucall_server_t server;
 
-    /** Output for the outcome, final once its status leaves ucall_status_deferred_k. */
+    /** Output for the whole stream's outcome, kept alive by the caller until final: a refusal is
+     *  final on return, and an opened stream reads @c ucall_status_deferred_k until its last part
+     *  was sent and the kernel let go of every memory part, or until the stream was cut. */
     ucall_outcome_t* outcome;
 
     /** The received request to reply to, which the call sets to @c NULL only on
-     *  @c ucall_status_connection_closed_k, having ended the reply itself; on success it stays
+     *  @c ucall_status_connection_closed_k, having ended the reply itself, and on
+     *  @c ucall_status_already_exists_k for a request its loop answered itself; on success it stays
      *  for @c ucall_server_reply_append() and @c ucall_server_reply_end(), and every other status
      *  leaves it for another reply. */
     ucall_received_http_request_t* request;
@@ -1474,24 +1559,39 @@ typedef struct ucall_server_reply_begin_t {
  *  @brief Begins a streamed response, emitting the status line and headers.
  *
  *  Must be followed by zero or more @c ucall_server_reply_append() calls and exactly one @c
- *  ucall_server_reply_end() once this call reports success. A closed connection ends the reply here
- *  and takes the request, and any other failure leaves the request unanswered. The body is chunked
- *  for HTTP/1.1 peers. Supplying @c Content-Length switches to identity encoding, which is what
- *  @c Range responses need, and @c ucall_server_reply_end() checks the chunks summed to it. An
- *  HTTP/1.0 peer without it gets a body delimited by closing the connection. A @c HEAD request,
- *  @c 204 and @c 304 have no body: chunks for a @c HEAD request are accepted and dropped.
+ *  ucall_server_reply_end() once the outcome reads @c ucall_status_deferred_k. A closed connection
+ *  ends the reply here and takes the request, and any other failure leaves the request unanswered.
+ *
+ *  The outcome stays deferred for the stream's whole life, so the parts appended to it stay valid
+ *  until it is final: success once the end and every part were sent and the kernel let go of every
+ *  memory part, or the failure that cut the stream. A lost connection cuts it with
+ *  @c ucall_status_connection_closed_k, a stop's second call likewise, and a stream no part was
+ *  appended to within the server's @c reply_timeout_microseconds with @c ucall_status_timeout_k,
+ *  each closing the connection, so a stream its holder abandons still becomes final.
+ *
+ *  The body is chunked for HTTP/1.1 peers. Supplying @c Content-Length switches to identity
+ *  encoding, which is what @c Range responses need, and @c ucall_server_reply_end() checks the
+ *  chunks summed to it. An HTTP/1.0 peer without it gets a body delimited by closing the
+ *  connection. A @c HEAD request, @c 204 and @c 304 have no body: chunks for a @c HEAD request are
+ *  accepted and dropped.
  *
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or @c *request is @c NULL, the
- *    @c http_status is outside 200 to 599, a header line is malformed or sets
- *    @c Transfer-Encoding, @c Date, @c Server or @c Connection, the declared @c Content-Length is
- *    no decimal number, or a status of 204 or 304 declares one.
- *  - @c ucall_status_already_exists_k The request was already answered.
- *  - @c ucall_status_connection_closed_k The peer left or the server stops.
- *  - @c ucall_status_overflow_k The head's length overflows its counter.
+ *  - @c ucall_status_uninitialized_k The @c server or @c *request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c request is @c NULL, the @c http_status is outside
+ *    200 to 599, a header line is malformed or sets @c Transfer-Encoding, @c Date, @c Server or
+ *    @c Connection, the declared @c Content-Length is no decimal number, or a status of 204 or 304
+ *    declares one.
+ *  - @c ucall_status_already_exists_k The request was already answered, by a reply or by its loop
+ *    past the deadline.
+ *  - @c ucall_status_connection_closed_k The peer left or the server stops, before the stream
+ *    opened, or the connection was lost before it ended.
+ *  - @c ucall_status_timeout_k No part was appended within the reply deadline, which cut it.
+ *  - @c ucall_status_malformed_k The chunks fell short of a declared @c Content-Length.
+ *  - @c ucall_status_overflow_k The head's length overflows its counter, or a range runs past the
+ *    end of its file, published by the event loop once it measured the file.
+ *  - @c ucall_status_not_found_k A file part's file is missing, unreadable or irregular.
  */
 UCALL_EXPORT void ucall_server_reply_begin(ucall_server_reply_begin_t* arguments);
 
@@ -1519,27 +1619,26 @@ typedef struct ucall_server_reply_append_t {
  *  @brief Appends parts to a response opened with @c ucall_server_reply_begin().
  *
  *  Can be called from any thread, long after the request callback returned. Empty bytes and memory
- *  parts send nothing, and so do file ranges of zero bytes. Memory parts stay the caller's,
- *  unchanged, until the outcome of @c ucall_server_reply_end() is final.
+ *  parts send nothing, and so do file ranges of zero bytes. Memory parts and file descriptors stay
+ *  the caller's, unchanged, until the outcome @c ucall_server_reply_begin() received is final.
  *
  *  A file or path part that fails once the head left resets the connection.
  *
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL.
  *  - @c ucall_status_overflow_k The parts' length overflows its counter, or parts would run past a
  *    declared @c Content-Length.
  *  - @c ucall_status_connection_closed_k The peer left or the server stops.
- *  - @c ucall_status_would_block_k Nothing was queued, as the bytes and memory parts already queued
- *    for this request and not yet taken by the socket exceed the bytes a reading peer takes per
- *    round trip, or too many file and path parts wait; retry once the peer catches up.
+ *  - @c ucall_status_would_block_k The bytes and memory parts already queued for this request and
+ *    not yet taken by the socket exceed the bytes a reading peer takes per round trip, or too many
+ *    file and path parts wait; nothing was queued.
  *
- *  @c ucall_status_invalid_argument_k answers a @c NULL @c request, a reply not begun or already
- *  ended, an invalid part, view or range end, a descriptor that reads buffered, a path leaving
- *  its directories, a zero-length file or path part on a stream with a declared length, as its
- *  size is unknown, a 204 or 304 that gets a body, and one call bringing more file and path parts
- *  than may wait.
+ *  @c ucall_status_invalid_argument_k answers a reply not begun or already ended, an invalid part,
+ *  view or range end, a descriptor that reads buffered, a path leaving its directories, a
+ *  zero-length file or path part on a stream with a declared length, as its size is unknown, a 204
+ *  or 304 that gets a body, and one call bringing more file and path parts than may wait.
  */
 UCALL_EXPORT void ucall_server_reply_append(ucall_server_reply_append_t* arguments);
 
@@ -1549,10 +1648,6 @@ typedef struct ucall_server_reply_end_t {
     /** The server this call operates on. */
     ucall_server_t server;
 
-    /** Output for the outcome, final once its status leaves ucall_status_deferred_k. Kept alive by
-     *  the caller until then. */
-    ucall_outcome_t* outcome;
-
     /** The received request being replied to, which the call sets to @c NULL before it returns on
      *  every status but @c ucall_status_uninitialized_k and @c ucall_status_invalid_argument_k. */
     ucall_received_http_request_t* request;
@@ -1560,30 +1655,50 @@ typedef struct ucall_server_reply_end_t {
 } ucall_server_reply_end_t;
 
 /**
- *  @brief Completes a response opened with @c ucall_server_reply_begin().
+ *  @brief Marks a response opened with @c ucall_server_reply_begin() complete, answering at once.
  *
  *  Takes the request on every status but the refusals of a missing server or request and of a
  *  reply not open. A response falling short of a declared @c Content-Length closes the connection
  *  after the bytes already sent, so the peer cannot mistake the truncated body for a whole one.
- *
- *  While file or path parts are still unsent, or after any memory part was appended in plaintext,
- *  the outcome reads @c ucall_status_deferred_k on return, and the event loop publishes success
- *  once they are sent and the kernel let go of every memory part, or the cause of a failure. Under
- *  Noise memory parts were copied as they were appended, so they leave the outcome final.
+ *  The stream's outcome, which the begin received, becomes final once every part was sent.
  *
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
  *  @par Statuses:
- *  - @c ucall_status_uninitialized_k The @c server is @c NULL.
- *  - @c ucall_status_invalid_argument_k The @c request or @c *request is @c NULL, or its reply was
- *    not begun or already ended.
+ *  - @c ucall_status_uninitialized_k The @c server or @c *request is @c NULL.
+ *  - @c ucall_status_invalid_argument_k The @c arguments or @c request are @c NULL, or its reply
+ *    was not begun or already ended.
  *  - @c ucall_status_connection_closed_k The peer left or the server stops.
  *  - @c ucall_status_malformed_k The chunks fell short of a declared @c Content-Length.
- *  - @c ucall_status_overflow_k The last chunk's length overflows its counter, or a range runs past
- *    the end of its file, published by the event loop once it measured the file.
- *  - @c ucall_status_not_found_k A file part's file is missing, unreadable or irregular.
+ *  - @c ucall_status_overflow_k The last chunk's length overflows its counter.
  */
-UCALL_EXPORT void ucall_server_reply_end(ucall_server_reply_end_t* arguments);
+UCALL_EXPORT ucall_status_t ucall_server_reply_end(ucall_server_reply_end_t* arguments);
+
+/**
+ *  @brief Releases a request the application drops, answering it with a 500 unless a reply began.
+ *  @param[in] server The server that received the request.
+ *  @param[in] request The received request, which the call takes on every status but
+ *      @c ucall_status_uninitialized_k and @c ucall_status_already_exists_k. A request a reply or
+ *      a release already took must not be passed.
+ *
+ *  A request with no reply begun is answered 500, "The handler dropped the request without
+ *  replying", through the path the reply verbs take; a begun streamed reply, open or cut by its
+ *  loop, is left as it is for the caller to end, and one its loop answered past the deadline goes
+ *  back to the loop. A request nobody releases is answered all the same, 504 at the deadline, so a
+ *  release only answers it sooner, as a handler knowing it will not reply may.
+ *
+ *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
+ *
+ *  @par Statuses:
+ *  - @c ucall_status_uninitialized_k The @c server or the @c request is @c NULL, or the server
+ *    was closed.
+ *  - @c ucall_status_already_exists_k Its streamed reply began, which @c ucall_server_reply_end()
+ *    still ends.
+ *  - @c ucall_status_connection_closed_k The peer left or the server stops.
+ *  - @c ucall_status_out_of_memory_k The 500 could not be serialized, so the request ends
+ *    unanswered and its connection closes.
+ */
+UCALL_EXPORT ucall_status_t ucall_server_release(ucall_server_t server, ucall_received_http_request_t request);
 
 #ifdef __cplusplus
 }

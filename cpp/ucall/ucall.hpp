@@ -10,5 +10,5 @@
 #endif
 
 #include "ucall/client.hpp" // `client_t`, `response_t`, `completed_t`
-#include "ucall/server.hpp" // `server_t`, `request_t`, `reply_stream_t`, `batch_t`
+#include "ucall/server.hpp" // `server_t`, `request_t`, `reply_stream_t`, `batch_t`, `pooled_batch_endpoint_t`
 #include "ucall/types.hpp"  // `status_t`, `expected`, `deferred`, `awaiter`

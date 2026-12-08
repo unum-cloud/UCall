@@ -17,6 +17,8 @@
 #include <cstddef> // `std::size_t`
 #include <cstdint> // `std::uint64_t`
 
+#include <limits> // `std::numeric_limits`
+
 #include "ucall/utilities/sockets.hpp" // `io_vector_t`, `read_native_file_vectors`, `native_file_t`
 #include "ucall/utilities/types.hpp"   // `st::vector`, `span`, `descriptor_t`
 
@@ -118,6 +120,15 @@ struct polled_file_reads {
         if (!count || count > free_blocks.size()) {
             result = utilities::read_native_file_vectors(file, vectors, offset);
             return false;
+        }
+        constexpr auto max_offset_k = static_cast<std::uint64_t>((std::numeric_limits<off_t>::max)());
+        std::uint64_t end_offset = offset;
+        for (std::size_t index = 0; index != count; ++index) {
+            if (end_offset > max_offset_k || vectors[index].iov_len > max_offset_k - end_offset) {
+                result = utilities::read_native_file_vectors(file, vectors, offset);
+                return false;
+            }
+            end_offset += vectors[index].iov_len;
         }
         read_t& read = reads[owner];
         read = {};

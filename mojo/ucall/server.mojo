@@ -2,22 +2,24 @@
 
 A server has no pull model: `take_call` runs one round of an event loop on the calling thread and
 invokes the handlers of the requests it completes there. Mojo cannot hand C a capturing closure,
-so every handler is a compile-time parameter of its route, and one `thin abi("C")` trampoline is
+so every handler is a compile-time parameter of its endpoint, and one `thin abi("C")` trampoline is
 instantiated per handler. The context the library passes back addresses the `Server`, which is
 not `Movable`, so that address holds for as long as the server does.
 
-A `Request` is owned by its handler, and its body is a `Span` whose origin is the request. Its
-replies and `detach` consume it, and one dropped without them answers 500; handlers never raise,
-so each handles its own errors. `detach` hands the request to a `DetachedRequest`, which may move
-to any thread and gains the replies that may finish later.
+The verbs live on the `Server`, as the C ones take the server first: a `Request` is a move-only
+handle with its server's identity, kept anywhere and dropped freely, which every verb compares
+before touching the handle. A request nobody answers is answered 504 by its event loop past the
+server's reply deadline, a stop's drain included, so the binding holds no release logic.
 
 File: mojo/ucall/server.mojo
 Author: Ash Vardanian
 Date: November 8, 2026
 """
 
+from std.builtin._coroutine import AnyCoroutine, _suspend_async
 from std.ffi import c_int, c_size_t
-from std.memory import ArcPointer, OwnedPointer, stack_allocation
+from std.memory import OwnedPointer, stack_allocation
+from std.runtime._asyncrt import _async_execute
 
 from ucall.library import Library
 from ucall.types import (
@@ -26,7 +28,6 @@ from ucall.types import (
     BodyDelivery,
     BytesView,
     CPUClass,
-    Deferred,
     Entry,
     Error,
     HTTPStatus,
@@ -48,6 +49,15 @@ from ucall.types import (
 
 comptime RequestVerb = def(Address, Address) thin abi("C") -> c_int
 """`ucall_server_request_verb`: the method of a received request."""
+
+comptime RequestRelease = def(Address, Address) thin abi("C") -> c_int
+"""`ucall_server_release`: answers 500 for a request no reply began, and lets go of it."""
+
+comptime ServerIdentity = def(Address) thin abi("C") -> UInt64
+"""`ucall_server_identity`: a number no other server of this process was given."""
+
+comptime ServerOptionsOf = def(Address) thin abi("C") -> Optional[Pointer[ServerOptionsArguments, ImmUntrackedOrigin]]
+"""`ucall_server_options`: the options as initialization resolved them, owned by the server."""
 
 comptime RequestCount = def(Address, Address) thin abi("C") -> c_size_t
 """`ucall_server_request_path_segments_count`, `ucall_server_request_parts_count` and
@@ -93,8 +103,8 @@ comptime ServerReplyBegin = Entry[ServerReplyBeginArguments]
 """`ucall_server_reply_begin`."""
 comptime ServerReplyAppend = Entry[ServerReplyAppendArguments]
 """`ucall_server_reply_append`."""
-comptime ServerReplyEnd = Entry[ServerReplyEndArguments]
-"""`ucall_server_reply_end`."""
+comptime ServerReplyEnd = def(Pointer[ServerReplyEndArguments, MutAnyOrigin]) thin abi("C") -> c_int
+"""`ucall_server_reply_end`, which answers its status directly."""
 
 # endregion Signatures
 
@@ -140,6 +150,7 @@ struct ServerOptionsArguments(ImplicitlyCopyable):
     var metrics_interval_microseconds: c_size_t
     var backend: Backend
     var cpu_class_ceiling: CPUClass
+    var reply_timeout_microseconds: c_size_t
 
 
 @fieldwise_init
@@ -149,7 +160,7 @@ struct ServerInitArguments(ImplicitlyCopyable):
     var server: Pointer[Address, MutUntrackedOrigin]
     var outcome: Pointer[Outcome, MutUntrackedOrigin]
     var options: Pointer[ServerOptionsArguments, ImmUntrackedOrigin]
-    var resolved: Pointer[ServerOptionsArguments, MutUntrackedOrigin]
+    var resolved: Optional[Pointer[ServerOptionsArguments, MutUntrackedOrigin]]
 
 
 @fieldwise_init
@@ -374,7 +385,6 @@ struct ServerReplyEndArguments(ImplicitlyCopyable):
     """`ucall_server_reply_end_t`, laid out as the ABI declares it."""
 
     var server: Address
-    var outcome: Pointer[Outcome, MutUntrackedOrigin]
     var request: Pointer[Address, MutUntrackedOrigin]
 
 
@@ -526,10 +536,13 @@ struct ServerOptions(Copyable, Defaultable, Movable):
     """Where log lines go; the default keeps the server silent."""
     var metrics: Metrics
     """Where StatsD datagrams go; the default sends none."""
+    var reply_timeout_microseconds: Int
+    """How long a received request may stay unreplied before its event loop answers it 504 itself;
+    zero means 30 seconds, and a negative one raises `Status.INVALID_ARGUMENT`."""
 
     def __init__(out self):
-        """The automatic backend and CPU class, silent and without metrics."""
-        self = Self(Backend.AUTOMATIC, CPUClass.UNKNOWN, Log(), Metrics())
+        """The automatic backend and CPU class, silent, without metrics, and a 30-second reply deadline."""
+        self = Self(Backend.AUTOMATIC, CPUClass.UNKNOWN, Log(), Metrics(), 0)
 
 
 @fieldwise_init
@@ -610,6 +623,8 @@ struct EventLoopStatistics(Defaultable, ImplicitlyCopyable):
     """File reads submitted while an earlier window of the same stream waited to send or sent."""
     var linger_resets: UInt64
     """Lingering closes reset at their deadline because the kernel still held what they sent."""
+    var replies_timed_out: UInt64
+    """Requests the loop answered 504 itself, as no reply took them within the reply deadline."""
     var ready_passes: UInt64
     """Passes the loop made over a ready connection."""
     var replied_dequeues: UInt64
@@ -633,7 +648,7 @@ struct EventLoopStatistics(Defaultable, ImplicitlyCopyable):
 
     def __init__(out self):
         """Every counter at zero, as a failed read leaves them."""
-        self = Self(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        self = Self(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 
 @fieldwise_init
@@ -662,17 +677,14 @@ struct BatchEndpointStatistics(Defaultable, ImplicitlyCopyable):
 
 
 struct _ServerCore(Movable):
-    """The library's server handle and its resolved configuration, shared by the `Server`, its batch
-    endpoints and every detached request, so the last of them frees it."""
+    """The library's server handle, freeing the server as it drops."""
 
     var library: Library
     var handle: Address
-    var resolved: ServerOptionsArguments
 
-    def __init__(out self, library: Library, handle: Address, resolved: ServerOptionsArguments):
+    def __init__(out self, library: Library, handle: Address):
         self.library = library
         self.handle = handle
-        self.resolved = resolved
 
     def __deinit__(deinit self):
         """Frees the server. Calls `ucall_server_free`.
@@ -707,44 +719,55 @@ def _handle_in[origin: MutOrigin](slot: Pointer[Address, origin], request: Addre
     return handle
 
 
-def _route_trampoline[
-    handler: def(var Request) thin -> None
+def _endpoint_trampoline[
+    handler: def(Server, var Request) thin -> None
 ](server: Address, request: Address, context: Pointer[Server, MutAnyOrigin]) abi("C"):
-    """The `ucall_received_http_request_callback_t` of one route, instantiated per handler.
-
-    The handler owns the request, so one it left unreplied answers 500 as it drops.
-    """
-    handler(Request(Pointer[Server, ImmUntrackedOrigin](unsafe_from_address=Int(context)), request))
+    """The `ucall_received_http_request_callback_t` of one endpoint, instantiated per handler."""
+    ref owner = context[]
+    handler(owner, Request(request, owner._identity()))
 
 
-def _answer_internal(core: _ServerCore, request: Address, message: StringSlice):
-    """Answers 500 with `message` for a request its handler left unreplied, consuming it."""
-    var outcome = _outcome_in(stack_allocation[1, Outcome]())
-    var handle = _handle_in(stack_allocation[1, Address](), request)
-    _cross(
-        ServerReplyErrorArguments(
-            core.handle,
-            outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-            handle.unsafe_origin_cast[MutUntrackedOrigin](),
-            HTTPStatus.INTERNAL_ERROR,
-            BytesView.of(message).arguments(),
-        ),
-        core.library.symbols().server_reply_error,
-    )
+@fieldwise_init
+struct _Stateful(Movable):
+    """What a stateful endpoint's trampoline reads: the server and the application state its handler
+    takes, at the heap address the library was handed."""
+
+    var server: Address
+    var state: Address
+
+
+def _stateful_trampoline[
+    State: AnyType, //, handler: def(var Request, mut State) thin -> None
+](server: Address, request: Address, context: Pointer[_Stateful, MutAnyOrigin]) abi("C"):
+    """The `ucall_received_http_request_callback_t` of one stateful endpoint, instantiated per handler."""
+    var owner = Pointer[Server, ImmUntrackedOrigin](unsafe_from_address=context[].server)
+    var state = Pointer[State, MutAnyOrigin](unsafe_from_address=context[].state)
+    handler(Request(request, owner[]._identity()), state[])
+
+
+def _batch_trampoline[
+    handler: def(Server, var Batch) thin -> None
+](server: Address, requests: Pointer[Address, ImmUntrackedOrigin], count: c_size_t, context: Pointer[Server, MutAnyOrigin]) abi(
+    "C"
+):
+    """The `ucall_received_http_batch_callback_t` of one batch endpoint, pooled or local, instantiated per handler."""
+    ref owner = context[]
+    handler(owner, Batch(requests, Int(count), owner._identity()))
 
 
 struct Server:
-    """An HTTP server over one or more interfaces, polled by application threads.
+    """An HTTP server over one or more interfaces, polled by application threads, and the owner of
+    every verb on the requests and batch endpoints it hands out.
 
     Register every endpoint first, then poll each event loop from one thread at a time. Not
-    `Movable`, as every route hands the library this server's address. Dropping it stops the server;
-    the library frees it once the last batch endpoint and detached request are gone too.
+    `Movable`, as every endpoint hands the library this server's address. Dropping it frees the
+    server, which its bound clients keep alive through their origins.
     """
 
-    var shared: ArcPointer[_ServerCore]
-    """The handle, shared with batch endpoints and detached requests."""
-    var _event_loops: Int
-    """The largest event-loop count among the resolved interfaces."""
+    var core: _ServerCore
+    """The handle, freed as the server drops."""
+    var _stateful: List[OwnedPointer[_Stateful]]
+    """What each stateful endpoint's trampoline reads, at addresses that never move."""
 
     def __init__(
         out self, library: Library, interfaces: Span[Interface, _], options: ServerOptions = ServerOptions()
@@ -754,12 +777,14 @@ struct Server:
         Args:
             library: The loaded library, kept so the shared object stays mapped.
             interfaces: At least one interface; their addresses, keys and directories are copied.
-            options: The backend, CPU class, log sink and StatsD endpoint.
+            options: The backend, CPU class, log sink, StatsD endpoint and reply deadline.
 
         Raises:
-            `Error` if an interface is unusable, no backend serves the configuration, or an address
-            cannot be bound.
+            `Error` if an interface is unusable, the reply deadline is negative, no backend serves
+            the configuration, or an address cannot be bound.
         """
+        if options.reply_timeout_microseconds < 0:
+            raise Error(Status.INVALID_ARGUMENT, "the reply timeout is negative")
         var directories = List[List[BytesView[ImmUntrackedOrigin]]](capacity=len(interfaces))
         for ref interface in interfaces:
             var views = List[BytesView[ImmUntrackedOrigin]](capacity=len(interface.reply_directories))
@@ -795,7 +820,7 @@ struct Server:
         for ref tag in options.metrics.tags:
             tags.append(BytesView.of(StringSlice(tag)).arguments())
 
-        var config = stack_allocation[2, ServerOptionsArguments]().unsafe_origin_cast[MutAnyOrigin]()
+        var config = stack_allocation[1, ServerOptionsArguments]().unsafe_origin_cast[MutAnyOrigin]()
         config[unsafe_offset=0] = ServerOptionsArguments(
             _array(raw),
             c_size_t(len(raw)),
@@ -808,8 +833,8 @@ struct Server:
             c_size_t(options.metrics.interval_microseconds),
             options.backend,
             options.cpu_class_ceiling,
+            c_size_t(options.reply_timeout_microseconds),
         )
-        config[unsafe_offset=1] = config[unsafe_offset=0]
         var created = stack_allocation[1, Address]().unsafe_origin_cast[MutAnyOrigin]()
         created[unsafe_offset=0] = NULL_ADDRESS
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
@@ -818,7 +843,7 @@ struct Server:
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 Pointer[ServerOptionsArguments, ImmUntrackedOrigin](unsafe_from_address=Int(config)),
-                config.unsafe_offset(1).unsafe_origin_cast[MutUntrackedOrigin](),
+                None,
             ),
             library.symbols().server_init,
         )
@@ -826,34 +851,53 @@ struct Server:
         _ = raw^
         _ = directories^
         _ = tags^
-        var core = _ServerCore(library, created[unsafe_offset=0], config[unsafe_offset=1])
+        var core = _ServerCore(library, created[unsafe_offset=0])
         library._check(outcome[unsafe_offset=0], "ucall_server_init")
-        var event_loops = 0
-        if case .Some(resolved) = core.resolved.interfaces:
-            for index in range(Int(core.resolved.interfaces_count)):
-                event_loops = max(event_loops, Int(resolved[unsafe_offset=index].event_loops))
-        self.shared = ArcPointer(core^)
-        self._event_loops = event_loops
+        self.core = core^
+        self._stateful = List[OwnedPointer[_Stateful]]()
 
-    def __deinit__(deinit self):
-        """Stops the server, which the library frees once nothing else holds it."""
-        self.shared[].library.symbols().server_stop(self.shared[].handle)
-        _ = self.shared^
+    def _identity(self) -> UInt64:
+        """The number every request and endpoint of this server carries. Calls `ucall_server_identity`."""
+        return self.core.library.symbols().server_identity(self.core.handle)
+
+    def _refuse_foreign(self, identity: UInt64) raises Error:
+        """Refuses a request or endpoint of another server before its handle is read."""
+        if identity != self._identity():
+            raise Error(Status.INVALID_ARGUMENT, "the handle belongs to another server")
+
+    def _resolved(self) -> Pointer[ServerOptionsArguments, ImmUntrackedOrigin]:
+        """The options as initialization resolved them, read in place. Calls `ucall_server_options`."""
+        return self.core.library.symbols().server_options(self.core.handle).value()
+
+    def _interface(self, index: Int) -> Optional[NetworkInterfaceArguments]:
+        """Resolved interface `index`, or `None` past the last one."""
+        var resolved = self._resolved()
+        if index < 0 or index >= Int(resolved[].interfaces_count):
+            return None
+        if case .Some(interfaces) = resolved[].interfaces:
+            return interfaces[unsafe_offset=index]
+        return None
 
     def event_loops(self) -> Int:
-        """Event loops this server runs, each to be polled by one thread at a time. Binding-only."""
-        return self._event_loops
+        """Event loops this server runs, the largest count among its interfaces, each polled by one
+        thread at a time."""
+        var resolved = self._resolved()
+        var event_loops = 0
+        if case .Some(interfaces) = resolved[].interfaces:
+            for index in range(Int(resolved[].interfaces_count)):
+                event_loops = max(event_loops, Int(interfaces[unsafe_offset=index].event_loops))
+        return event_loops
 
     def backend(self) -> Backend:
-        """The I/O backend the server resolved to. Binding-only."""
-        return self.shared[].resolved.backend
+        """The I/O backend the server resolved to."""
+        return self._resolved()[].backend
 
     def cpu_class_ceiling(self) -> CPUClass:
-        """The CPU class the server resolved to under its ceiling. Binding-only."""
-        return self.shared[].resolved.cpu_class_ceiling
+        """The CPU class the server resolved to under its ceiling."""
+        return self._resolved()[].cpu_class_ceiling
 
     def address(self, index: Int) -> Optional[String]:
-        """The numeric address interface `index` listens on, with the port it bound. Binding-only.
+        """The numeric address interface `index` listens on, with the port it bound.
 
         Args:
             index: The interface's position among those the server was started with.
@@ -861,16 +905,12 @@ struct Server:
         Returns:
             The bound address, or `None` past the last interface.
         """
-        ref resolved = self.shared[].resolved
-        if index >= Int(resolved.interfaces_count):
-            return None
-        if case .Some(interfaces) = resolved.interfaces:
-            var address = interfaces[unsafe_offset=index].address
-            return String(unsafe_from_utf8=address.span[ImmUntrackedOrigin]())
+        if case .Some(interface) = self._interface(index):
+            return String(unsafe_from_utf8=interface.address.span[ImmUntrackedOrigin]())
         return None
 
     def memory_domain(self, index: Int) -> Optional[Int32]:
-        """The NUMA node the kernel ties interface `index`'s device to, or -1. Binding-only.
+        """The NUMA node the kernel ties interface `index`'s device to, or -1.
 
         Args:
             index: The interface's position among those the server was started with.
@@ -878,98 +918,135 @@ struct Server:
         Returns:
             The memory domain to init and poll from, or `None` past the last interface.
         """
-        ref resolved = self.shared[].resolved
-        if index >= Int(resolved.interfaces_count):
-            return None
-        if case .Some(interfaces) = resolved.interfaces:
-            return interfaces[unsafe_offset=index].memory_domain
+        if case .Some(interface) = self._interface(index):
+            return interface.memory_domain
         return None
 
-    def route[path: StaticString, handler: def(var Request) thin -> None](mut self, verb: Verb) raises Error:
-        """Routes requests matching `path` and `verb` to `handler`, which runs on the polling thread.
-        Calls `ucall_server_add_http_endpoint`.
+    def _add_http_endpoint(
+        mut self, path: StaticString, verb: Verb, delivery: BodyDelivery, callback: Address, context: Address
+    ) raises Error:
+        """Crosses `ucall_server_add_http_endpoint` with a trampoline and its context."""
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerAddHttpEndpointArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                BytesView.of(path).arguments(),
+                verb,
+                callback,
+                context,
+                delivery,
+            ),
+            self.core.library.symbols().server_add_http_endpoint,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_add_http_endpoint")
+
+    def add_http_endpoint[
+        path: StaticString, handler: def(Server, var Request) thin -> None
+    ](mut self, verb: Verb, delivery: BodyDelivery = BodyDelivery.BUFFERED) raises Error:
+        """Routes requests matching `path` and `verb` to `handler`, which runs on the thread polling
+        the event loop that received each request. Calls `ucall_server_add_http_endpoint`.
 
         Templates capture `{name}` segments and a greedy `{*name}` tail, read back through
-        `path_parameter`. The handler handles its own errors, and a request it leaves unreplied
-        answers 500.
+        `request_path_parameter`. With `BodyDelivery.STREAMED` the handler runs once the headers
+        arrived, the body still to be pulled through `request_body_chunk`. The handler handles its
+        own errors.
 
         Parameters:
             path: The URI template.
-            handler: Receives each matching request, owned from then on.
-
-        Args:
-            verb: The HTTP method, or `Verb.ANY`.
-
-        Raises:
-            `Error` with `ALREADY_EXISTS` for a template and verb registered before, or
-            `INVALID_ARGUMENT` for a malformed template.
-        """
-        self.route_with[path, handler](verb, BodyDelivery.BUFFERED)
-
-    def route_with[
-        path: StaticString, handler: def(var Request) thin -> None
-    ](mut self, verb: Verb, delivery: BodyDelivery) raises Error:
-        """Routes like `route`, running `handler` once the body is buffered, or with `STREAMED` as
-        soon as the headers arrived. Calls `ucall_server_add_http_endpoint`.
-
-        Parameters:
-            path: The URI template.
-            handler: Receives each matching request, owned from then on.
+            handler: Receives this server and each matching request.
 
         Args:
             verb: The HTTP method, or `Verb.ANY`.
             delivery: When the handler runs.
 
         Raises:
-            `Error` as `route` does.
+            `Error` with `ALREADY_EXISTS` for a template and verb registered before,
+            `INVALID_ARGUMENT` for a malformed template, or `CONTENDED` once a loop was polled.
         """
-        ref core = self.shared[]
+        self._add_http_endpoint(
+            path, verb, delivery, _address_of(_endpoint_trampoline[handler]), Int(Pointer(to=self))
+        )
+
+    def add_http_endpoint[
+        State: AnyType, //, path: StaticString, handler: def(var Request, mut State) thin -> None
+    ](mut self, verb: Verb, delivery: BodyDelivery, mut state: State) raises Error:
+        """Routes requests matching `path` and `verb` to `handler` with application `state`, as the
+        C context carries it, so a handler may hand its request over. Calls `ucall_server_add_http_endpoint`.
+
+        Parameters:
+            State: The state's type, inferred from the argument.
+            path: The URI template.
+            handler: Receives each matching request and the state.
+
+        Args:
+            verb: The HTTP method, or `Verb.ANY`.
+            delivery: When the handler runs.
+            state: What `handler` writes into; it must outlive the server, which keeps its address.
+
+        Raises:
+            `Error` as the stateless registration does.
+        """
+        var stateful = OwnedPointer(_Stateful(Int(Pointer(to=self)), Int(Pointer(to=state))))
+        var context = Int(Pointer(to=stateful[]))
+        self._stateful.append(stateful^)
+        self._add_http_endpoint(path, verb, delivery, _address_of(_stateful_trampoline[handler]), context)
+
+    def get[path: StaticString, handler: def(Server, var Request) thin -> None](mut self) raises Error:
+        """Routes GET requests on `path` to `handler`, once their bodies are buffered."""
+        self.add_http_endpoint[path, handler](Verb.GET)
+
+    def post[path: StaticString, handler: def(Server, var Request) thin -> None](mut self) raises Error:
+        """Routes POST requests on `path` to `handler`, once their bodies are buffered."""
+        self.add_http_endpoint[path, handler](Verb.POST)
+
+    def put[path: StaticString, handler: def(Server, var Request) thin -> None](mut self) raises Error:
+        """Routes PUT requests on `path` to `handler`, once their bodies are buffered."""
+        self.add_http_endpoint[path, handler](Verb.PUT)
+
+    def delete[path: StaticString, handler: def(Server, var Request) thin -> None](mut self) raises Error:
+        """Routes DELETE requests on `path` to `handler`, once their bodies are buffered."""
+        self.add_http_endpoint[path, handler](Verb.DELETE)
+
+    def patch[path: StaticString, handler: def(Server, var Request) thin -> None](mut self) raises Error:
+        """Routes PATCH requests on `path` to `handler`, once their bodies are buffered."""
+        self.add_http_endpoint[path, handler](Verb.PATCH)
+
+    def _add_batch_endpoint[
+        handler: def(Server, var Batch) thin -> None
+    ](mut self, register: ServerAddHttpBatchEndpoint, symbol: StaticString, path: StaticString, verb: Verb, batching: Batching) raises Error -> Address:
+        """Registers a batch endpoint of the kind `register` adds, answering its handle."""
+        var created = stack_allocation[1, Address]().unsafe_origin_cast[MutAnyOrigin]()
+        created[unsafe_offset=0] = NULL_ADDRESS
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
         _cross(
-            ServerAddHttpEndpointArguments(
-                core.handle,
+            ServerAddHttpBatchEndpointArguments(
+                self.core.handle,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 BytesView.of(path).arguments(),
                 verb,
-                _address_of(_route_trampoline[handler]),
+                _address_of(_batch_trampoline[handler]),
                 Int(Pointer(to=self)),
-                delivery,
+                c_size_t(batching.min_size),
+                c_size_t(batching.max_size),
+                c_size_t(batching.max_latency_microseconds),
+                created.unsafe_origin_cast[MutUntrackedOrigin](),
             ),
-            core.library.symbols().server_add_http_endpoint,
+            register,
         )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_add_http_endpoint")
+        self.core.library._check(outcome[unsafe_offset=0], symbol)
+        return created[unsafe_offset=0]
 
-    def get[path: StaticString, handler: def(var Request) thin -> None](mut self) raises Error:
-        """Routes GET requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
-        self.route[path, handler](Verb.GET)
-
-    def post[path: StaticString, handler: def(var Request) thin -> None](mut self) raises Error:
-        """Routes POST requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
-        self.route[path, handler](Verb.POST)
-
-    def put[path: StaticString, handler: def(var Request) thin -> None](mut self) raises Error:
-        """Routes PUT requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
-        self.route[path, handler](Verb.PUT)
-
-    def delete[path: StaticString, handler: def(var Request) thin -> None](mut self) raises Error:
-        """Routes DELETE requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
-        self.route[path, handler](Verb.DELETE)
-
-    def patch[path: StaticString, handler: def(var Request) thin -> None](mut self) raises Error:
-        """Routes PATCH requests on `path` to `handler`. Calls `ucall_server_add_http_endpoint`."""
-        self.route[path, handler](Verb.PATCH)
-
-    def pooled_batch[
-        path: StaticString, handler: def(Batch) thin -> None
+    def add_http_pooled_batch_endpoint[
+        path: StaticString, handler: def(Server, var Batch) thin -> None
     ](mut self, verb: Verb, batching: Batching = Batching()) raises Error -> PooledBatchEndpoint:
         """Collects requests matching `path` and `verb` from every event loop into one queue, which
-        the returned endpoint drains into `handler`. Calls `ucall_server_add_http_pooled_batch_endpoint`.
-
-        Requests the handler does not take answer 500 once it returns.
+        `take_pooled_batch` and `take_pooled_batches` drain into `handler` on the thread polling the
+        returned endpoint. Calls `ucall_server_add_http_pooled_batch_endpoint`.
 
         Parameters:
             path: The URI template.
-            handler: Receives each due batch, valid for the call.
+            handler: Receives this server and each due batch.
 
         Args:
             verb: The HTTP method, or `Verb.ANY`.
@@ -979,76 +1056,46 @@ struct Server:
             The endpoint, polled by one thread at a time.
 
         Raises:
-            `Error` as `route` does, or with `INVALID_ARGUMENT` for a minimum above the maximum.
+            `Error` as `add_http_endpoint` does, or with `INVALID_ARGUMENT` for a minimum above the maximum.
         """
-        ref core = self.shared[]
-        var state = OwnedPointer(_BatchState(self.shared, List[Bool]()))
-        var created = stack_allocation[1, Address]().unsafe_origin_cast[MutAnyOrigin]()
-        created[unsafe_offset=0] = NULL_ADDRESS
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerAddHttpBatchEndpointArguments(
-                core.handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                BytesView.of(path).arguments(),
-                verb,
-                _address_of(_batch_trampoline[handler]),
-                Int(Pointer(to=state[])),
-                c_size_t(batching.min_size),
-                c_size_t(batching.max_size),
-                c_size_t(batching.max_latency_microseconds),
-                created.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            core.library.symbols().server_add_http_pooled_batch_endpoint,
+        var handle = self._add_batch_endpoint[handler](
+            self.core.library.symbols().server_add_http_pooled_batch_endpoint,
+            "ucall_server_add_http_pooled_batch_endpoint",
+            path,
+            verb,
+            batching,
         )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_add_http_pooled_batch_endpoint")
-        return PooledBatchEndpoint(state^, created[unsafe_offset=0])
+        return PooledBatchEndpoint(handle, self._identity())
 
-    def local_batch[
-        path: StaticString, handler: def(Batch) thin -> None
+    def add_http_local_batch_endpoint[
+        path: StaticString, handler: def(Server, var Batch) thin -> None
     ](mut self, verb: Verb, batching: Batching = Batching()) raises Error -> LocalBatchEndpoint:
         """Batches requests matching `path` and `verb` per event loop into `handler`, which each loop
         runs on its own requests inside `take_call` or `take_calls`, where it may reply; it must not
         take calls itself. Calls `ucall_server_add_http_local_batch_endpoint`.
 
-        Requests the handler does not take answer 500 once it returns.
-
         Parameters:
             path: The URI template.
-            handler: Receives each due batch, valid for the call, on several loops at once.
+            handler: Receives this server and each due batch, on several loops at once.
 
         Args:
             verb: The HTTP method, or `Verb.ANY`.
             batching: When a loop's batch is due.
 
         Returns:
-            The endpoint, which only reports its counters.
+            The endpoint, whose counters `batch_endpoint_statistics` reads.
 
         Raises:
-            `Error` as `pooled_batch` does.
+            `Error` as `add_http_pooled_batch_endpoint` does.
         """
-        ref core = self.shared[]
-        var state = OwnedPointer(_BatchState(self.shared, List[Bool]()))
-        var created = stack_allocation[1, Address]().unsafe_origin_cast[MutAnyOrigin]()
-        created[unsafe_offset=0] = NULL_ADDRESS
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerAddHttpBatchEndpointArguments(
-                core.handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                BytesView.of(path).arguments(),
-                verb,
-                _address_of(_local_batch_trampoline[handler]),
-                Int(Pointer(to=state[])),
-                c_size_t(batching.min_size),
-                c_size_t(batching.max_size),
-                c_size_t(batching.max_latency_microseconds),
-                created.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            core.library.symbols().server_add_http_local_batch_endpoint,
+        var handle = self._add_batch_endpoint[handler](
+            self.core.library.symbols().server_add_http_local_batch_endpoint,
+            "ucall_server_add_http_local_batch_endpoint",
+            path,
+            verb,
+            batching,
         )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_add_http_local_batch_endpoint")
-        return LocalBatchEndpoint(state^, created[unsafe_offset=0])
+        return LocalBatchEndpoint(handle, self._identity())
 
     def take_call(self, event_loop: Int, timeout_microseconds: Int = 0) raises Error -> Polling:
         """Advances one event loop, running the handlers of the requests it completes on this thread,
@@ -1062,22 +1109,22 @@ struct Server:
             `RETIRED` once the loop has nothing left to take after `stop`, `SERVING` otherwise.
 
         Raises:
-            `Error` with `INVALID_ARGUMENT` past the last loop, or for an I/O failure.
+            `Error` with `INVALID_ARGUMENT` past the last loop, `CONTENDED` while another thread
+            polls it, or for an I/O failure.
         """
-        ref core = self.shared[]
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
         _cross(
             ServerTakeCallArguments(
-                core.handle,
+                self.core.handle,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 c_size_t(event_loop),
                 c_size_t(timeout_microseconds),
             ),
-            core.library.symbols().server_take_call,
+            self.core.library.symbols().server_take_call,
         )
         if Status.of(outcome[unsafe_offset=0].status) == Status.CONNECTION_CLOSED:
             return Polling.RETIRED
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_take_call")
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_take_call")
         return Polling.SERVING
 
     def take_calls(self, event_loop: Int) raises Error:
@@ -1087,51 +1134,571 @@ struct Server:
             event_loop: The loop's index; each has one polling thread at a time.
 
         Raises:
-            `Error` with `INVALID_ARGUMENT` past the last loop, or for an I/O failure.
+            `Error` as `take_call` does.
         """
-        ref core = self.shared[]
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
         _cross(
-            ServerTakeCallsArguments(core.handle, outcome.unsafe_origin_cast[MutUntrackedOrigin](), c_size_t(event_loop)),
-            core.library.symbols().server_take_calls,
+            ServerTakeCallsArguments(
+                self.core.handle, outcome.unsafe_origin_cast[MutUntrackedOrigin](), c_size_t(event_loop)
+            ),
+            self.core.library.symbols().server_take_calls,
         )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_take_calls")
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_take_calls")
+
+    def take_pooled_batch(self, endpoint: PooledBatchEndpoint, timeout_microseconds: Int = 0) raises Error:
+        """Runs `endpoint`'s handler on this thread if a batch is due, waiting up to
+        `timeout_microseconds` for one. Calls `ucall_server_take_pooled_batch`.
+
+        Args:
+            endpoint: A pooled batch endpoint of this server.
+            timeout_microseconds: The longest wait; zero performs one nonblocking round.
+
+        Raises:
+            `Error` with `INVALID_ARGUMENT` for another server's endpoint, or `CONTENDED` while
+            another thread drains it.
+        """
+        self._refuse_foreign(endpoint._identity)
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerTakePooledBatchArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                endpoint._handle,
+                c_size_t(timeout_microseconds),
+            ),
+            self.core.library.symbols().server_take_pooled_batch,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_take_pooled_batch")
+
+    def take_pooled_batches(self, endpoint: PooledBatchEndpoint) raises Error:
+        """Runs `endpoint`'s handler on this thread for every due batch until `stop`.
+        Calls `ucall_server_take_pooled_batches`.
+
+        Raises:
+            `Error` as `take_pooled_batch` does.
+        """
+        self._refuse_foreign(endpoint._identity)
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerTakePooledBatchesArguments(
+                self.core.handle, outcome.unsafe_origin_cast[MutUntrackedOrigin](), endpoint._handle
+            ),
+            self.core.library.symbols().server_take_pooled_batches,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_take_pooled_batches")
+
+    def _batch_endpoint_statistics(self, handle: Address, identity: UInt64) raises Error -> BatchEndpointStatistics:
+        """Crosses `ucall_server_batch_endpoint_statistics` for an endpoint of either kind."""
+        self._refuse_foreign(identity)
+        var statistics = stack_allocation[1, BatchEndpointStatistics]().unsafe_origin_cast[MutAnyOrigin]()
+        statistics[unsafe_offset=0] = BatchEndpointStatistics()
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerBatchEndpointStatisticsArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                handle,
+                statistics.unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            self.core.library.symbols().server_batch_endpoint_statistics,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_batch_endpoint_statistics")
+        return statistics[unsafe_offset=0]
+
+    def batch_endpoint_statistics(self, endpoint: PooledBatchEndpoint) raises Error -> BatchEndpointStatistics:
+        """A snapshot of a pooled endpoint's counters, readable from any thread while it is polled.
+        Calls `ucall_server_batch_endpoint_statistics`.
+
+        Raises:
+            `Error` with `INVALID_ARGUMENT` for another server's endpoint.
+        """
+        return self._batch_endpoint_statistics(endpoint._handle, endpoint._identity)
+
+    def batch_endpoint_statistics(self, endpoint: LocalBatchEndpoint) raises Error -> BatchEndpointStatistics:
+        """A snapshot of a local endpoint's counters, readable from any thread while its loops run.
+        Calls `ucall_server_batch_endpoint_statistics`.
+
+        Raises:
+            `Error` with `INVALID_ARGUMENT` for another server's endpoint.
+        """
+        return self._batch_endpoint_statistics(endpoint._handle, endpoint._identity)
 
     def stop(self):
         """Requests shutdown and wakes every polling thread, from any thread or handler. Calls `ucall_server_stop`.
 
-        The first call drains the requests already held; a second one cuts the replies in flight.
+        The first call drains: no new connections, and the requests already held are answered,
+        504 at their reply deadline for those nobody replies to; a second one cuts the replies in flight.
         """
-        self.shared[].library.symbols().server_stop(self.shared[].handle)
+        self.core.library.symbols().server_stop(self.core.handle)
 
     def event_loop_statistics(self, event_loop: Int) raises Error -> EventLoopStatistics:
         """A snapshot of one event loop's counters, readable from any thread while it is polled.
         Calls `ucall_server_event_loop_statistics`.
 
-        Args:
-            event_loop: The loop's index.
-
-        Returns:
-            The counters since the server started.
-
         Raises:
             `Error` with `INVALID_ARGUMENT` past the last loop.
         """
-        ref core = self.shared[]
         var statistics = stack_allocation[1, EventLoopStatistics]().unsafe_origin_cast[MutAnyOrigin]()
         statistics[unsafe_offset=0] = EventLoopStatistics()
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
         _cross(
             ServerEventLoopStatisticsArguments(
-                core.handle,
+                self.core.handle,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 c_size_t(event_loop),
                 statistics.unsafe_origin_cast[MutUntrackedOrigin](),
             ),
-            core.library.symbols().server_event_loop_statistics,
+            self.core.library.symbols().server_event_loop_statistics,
         )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_event_loop_statistics")
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_event_loop_statistics")
         return statistics[unsafe_offset=0]
+
+    # region Request Reads
+
+    def _view(self, entry: ServerRequestView, symbol: StaticString, request: Request) raises Error -> BytesView[
+        ImmUntrackedOrigin
+    ]:
+        """One of the reads sharing `ServerRequestViewArguments`."""
+        self._refuse_foreign(request._identity)
+        var view = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerRequestViewArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                request._handle,
+                view.unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            entry,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], symbol)
+        return view[unsafe_offset=0]
+
+    def _named(
+        self, entry: ServerRequestNamed, symbol: StaticString, request: Request, name: StringSlice
+    ) raises Error -> BytesView[ImmUntrackedOrigin]:
+        """One of the lookups sharing `ServerRequestNamedArguments`."""
+        self._refuse_foreign(request._identity)
+        var value = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerRequestNamedArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                request._handle,
+                BytesView.of(name).arguments(),
+                value.unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            entry,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], symbol)
+        return value[unsafe_offset=0]
+
+    def request_verb(self, request: Request) raises Error -> Verb:
+        """The HTTP method of `request`, which tells apart the requests of a `Verb.ANY` endpoint.
+        Calls `ucall_server_request_verb`."""
+        self._refuse_foreign(request._identity)
+        return Verb(self.core.library.symbols().server_request_verb(self.core.handle, request._handle))
+
+    def request_path(self, ref request: Request) raises Error -> Span[Byte, ImmOrigin(origin_of(request))]:
+        """The path of `request` as sent, still percent-encoded, without the query.
+        Calls `ucall_server_request_path`."""
+        return self._view(self.core.library.symbols().server_request_path, "ucall_server_request_path", request).span[
+            ImmOrigin(origin_of(request))
+        ]()
+
+    def request_query(self, ref request: Request) raises Error -> Span[Byte, ImmOrigin(origin_of(request))]:
+        """The query of `request` after the first '?', still percent-encoded, or empty without one.
+        Calls `ucall_server_request_query`."""
+        return self._view(self.core.library.symbols().server_request_query, "ucall_server_request_query", request).span[
+            ImmOrigin(origin_of(request))
+        ]()
+
+    def request_body(self, ref request: Request) raises Error -> Span[Byte, ImmOrigin(origin_of(request))]:
+        """The buffered body of `request`, decoded from chunked framing if it arrived that way.
+        Calls `ucall_server_request_body`.
+
+        Raises:
+            `Error` with `INVALID_ARGUMENT` on a streamed endpoint, whose body `request_body_chunk` pulls.
+        """
+        return self._view(self.core.library.symbols().server_request_body, "ucall_server_request_body", request).span[
+            ImmOrigin(origin_of(request))
+        ]()
+
+    def request_path_parameter(
+        self, ref request: Request, name: StringSlice
+    ) raises Error -> Span[Byte, ImmOrigin(origin_of(request))]:
+        """The value the endpoint's template captured under `name`, case-sensitive.
+        Calls `ucall_server_request_path_parameter`.
+
+        Raises:
+            `Error` with `NOT_FOUND` when the template has no such capture.
+        """
+        return self._named(
+            self.core.library.symbols().server_request_path_parameter, "ucall_server_request_path_parameter", request, name
+        ).span[ImmOrigin(origin_of(request))]()
+
+    def request_query_parameter(
+        self, ref request: Request, name: StringSlice
+    ) raises Error -> Span[Byte, ImmOrigin(origin_of(request))]:
+        """The value of query parameter `name`, case-sensitive and still percent-encoded.
+        Calls `ucall_server_request_query_parameter`.
+
+        Raises:
+            `Error` with `NOT_FOUND` when the query has no such parameter.
+        """
+        return self._named(
+            self.core.library.symbols().server_request_query_parameter, "ucall_server_request_query_parameter", request, name
+        ).span[ImmOrigin(origin_of(request))]()
+
+    def request_header(
+        self, ref request: Request, name: StringSlice
+    ) raises Error -> Span[Byte, ImmOrigin(origin_of(request))]:
+        """The value of header `name`, matched case-insensitively. Calls `ucall_server_request_header`.
+
+        Raises:
+            `Error` with `NOT_FOUND` when the request has no such header.
+        """
+        return self._named(
+            self.core.library.symbols().server_request_header, "ucall_server_request_header", request, name
+        ).span[ImmOrigin(origin_of(request))]()
+
+    def request_fields_count(self, request: Request) raises Error -> Int:
+        """Header field lines of `request` in arrival order, repeated names included.
+        Calls `ucall_server_request_fields_count`."""
+        self._refuse_foreign(request._identity)
+        return Int(self.core.library.symbols().server_request_fields_count(self.core.handle, request._handle))
+
+    def request_field(
+        self, ref request: Request, index: Int
+    ) raises Error -> Tuple[Span[Byte, ImmOrigin(origin_of(request))], Span[Byte, ImmOrigin(origin_of(request))]]:
+        """Header field line `index`: its name, lowercased as the parser keeps it, and its trimmed value.
+        Calls `ucall_server_request_field`.
+
+        Raises:
+            `Error` with `NOT_FOUND` past the last line.
+        """
+        self._refuse_foreign(request._identity)
+        var name = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
+        var value = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerRequestFieldArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                request._handle,
+                c_size_t(index),
+                name.unsafe_origin_cast[MutUntrackedOrigin](),
+                value.unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            self.core.library.symbols().server_request_field,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_request_field")
+        return (
+            name[unsafe_offset=0].span[ImmOrigin(origin_of(request))](),
+            value[unsafe_offset=0].span[ImmOrigin(origin_of(request))](),
+        )
+
+    def request_peer(self, request: Request) raises Error -> Peer:
+        """The interface `request` arrived on, the sender's authenticated key and its socket address,
+        readable after its connection closed. Calls `ucall_server_request_peer`."""
+        self._refuse_foreign(request._identity)
+        var index = stack_allocation[1, c_size_t]().unsafe_origin_cast[MutAnyOrigin]()
+        index[unsafe_offset=0] = c_size_t(0)
+        var key = stack_allocation[1, NoiseKey]().unsafe_origin_cast[MutAnyOrigin]()
+        key[unsafe_offset=0] = NoiseKey(0)
+        var address = stack_allocation[1, PeerAddress]().unsafe_origin_cast[MutAnyOrigin]()
+        address[unsafe_offset=0] = PeerAddress()
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerRequestPeerArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                request._handle,
+                index.unsafe_origin_cast[MutUntrackedOrigin](),
+                key.unsafe_origin_cast[MutUntrackedOrigin](),
+                address.unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            self.core.library.symbols().server_request_peer,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_request_peer")
+        return Peer(Int(index[unsafe_offset=0]), key[unsafe_offset=0], address[unsafe_offset=0])
+
+    def request_path_segments_count(self, request: Request) raises Error -> Int:
+        """Path components of `request` in order, as sent. Calls `ucall_server_request_path_segments_count`."""
+        self._refuse_foreign(request._identity)
+        return Int(self.core.library.symbols().server_request_path_segments_count(self.core.handle, request._handle))
+
+    def request_path_segment(self, ref request: Request, index: Int) raises Error -> Span[
+        Byte, ImmOrigin(origin_of(request))
+    ]:
+        """Path component `index`, still percent-encoded. Calls `ucall_server_request_path_segment`.
+
+        Raises:
+            `Error` with `NOT_FOUND` past the last component.
+        """
+        self._refuse_foreign(request._identity)
+        var segment = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerRequestPathSegmentArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                request._handle,
+                c_size_t(index),
+                segment.unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            self.core.library.symbols().server_request_path_segment,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_request_path_segment")
+        return segment[unsafe_offset=0].span[ImmOrigin(origin_of(request))]()
+
+    def request_parts_count(self, request: Request) raises Error -> Int:
+        """Parts in a `multipart/form-data` body, zero for any other body.
+        Calls `ucall_server_request_parts_count`."""
+        self._refuse_foreign(request._identity)
+        return Int(self.core.library.symbols().server_request_parts_count(self.core.handle, request._handle))
+
+    def request_part(self, ref request: Request, index: Int) raises Error -> RequestPart[ImmOrigin(origin_of(request))]:
+        """Part `index` of a `multipart/form-data` body, its payload undecoded. Calls `ucall_server_request_part`.
+
+        Raises:
+            `Error` with `INVALID_ARGUMENT` past the last part, or `MALFORMED` for a malformed body.
+        """
+        self._refuse_foreign(request._identity)
+        var name = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
+        var content_type = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
+        var data = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerRequestPartArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                request._handle,
+                c_size_t(index),
+                name.unsafe_origin_cast[MutUntrackedOrigin](),
+                content_type.unsafe_origin_cast[MutUntrackedOrigin](),
+                data.unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            self.core.library.symbols().server_request_part,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_request_part")
+        return RequestPart[ImmOrigin(origin_of(request))](
+            name[unsafe_offset=0].span[ImmOrigin(origin_of(request))](),
+            content_type[unsafe_offset=0].span[ImmOrigin(origin_of(request))](),
+            data[unsafe_offset=0].span[ImmOrigin(origin_of(request))](),
+        )
+
+    def request_body_chunk(self, mut request: Request, mut into: RequestBodyChunk) raises Error:
+        """Pulls the body bytes of `request` decoded since its last pull into `into`, empty once the
+        body ended; on a buffered endpoint the first pull is the whole body.
+        Calls `ucall_server_request_body_chunk`.
+
+        The pull is final at once with bytes already decoded, and otherwise finishes as the loop
+        receives them: awaited in a task, waited for on another thread, or polled through its
+        `status` between rounds of the thread polling its loop. Inside a handler, where nothing can
+        arrive while it runs, a pull finding nothing reads `WOULD_BLOCK` instead.
+
+        Raises:
+            `Error` with `INVALID_ARGUMENT` for another server's request.
+        """
+        self._refuse_foreign(request._identity)
+        _ = self.core.library.symbols().outcome_wait(into._outcome())
+        into.outcome = Outcome()
+        _cross(
+            ServerRequestViewArguments(
+                self.core.handle,
+                into._outcome().unsafe_origin_cast[MutUntrackedOrigin](),
+                request._handle,
+                into._data().unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            self.core.library.symbols().server_request_body_chunk,
+        )
+
+    # endregion Request Reads
+
+    # region Replies
+
+    def reply_content[
+        origin: ImmOrigin
+    ](self, var request: Request, status: HTTPStatus, headers: Span[BytesView[origin], _], body: Span[Byte, _]) raises Error:
+        """Replies to `request` with `status`, full header lines like "content-type: text/plain", and
+        `body`, final on return. Calls `ucall_server_reply_content`.
+
+        Content-Length, Date and Server are generated. A request whose reply is refused is answered
+        by its loop at the deadline, as one dropped is.
+
+        Raises:
+            `Error` if the reply is refused, or `CONNECTION_CLOSED` once the peer left.
+        """
+        self._refuse_foreign(request._identity)
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        var handle = _handle_in(stack_allocation[1, Address](), request._handle)
+        _cross(
+            ServerReplyContentArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                handle.unsafe_origin_cast[MutUntrackedOrigin](),
+                status,
+                _headers(headers),
+                c_size_t(len(headers)),
+                BytesView.of(body).arguments(),
+            ),
+            self.core.library.symbols().server_reply_content,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_reply_content")
+
+    def reply_content(self, var request: Request, status: HTTPStatus, body: Span[Byte, _]) raises Error:
+        """Replies to `request` with `status` and `body` and no header lines of its own.
+        Calls `ucall_server_reply_content`."""
+        self.reply_content(request^, status, Span[BytesView[ImmUntrackedOrigin], ImmUntrackedOrigin](), body)
+
+    def reply_error(self, var request: Request, status: HTTPStatus, message: StringSlice) raises Error:
+        """Replies to `request` with an error `status`, 400 or above, and a plain-text `message`,
+        final on return. Calls `ucall_server_reply_error`.
+
+        Raises:
+            `Error` as `reply_content` does.
+        """
+        self._refuse_foreign(request._identity)
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        var handle = _handle_in(stack_allocation[1, Address](), request._handle)
+        _cross(
+            ServerReplyErrorArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                handle.unsafe_origin_cast[MutUntrackedOrigin](),
+                status,
+                BytesView.of(message).arguments(),
+            ),
+            self.core.library.symbols().server_reply_error,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_reply_error")
+
+    def reply_vectored[
+        headers_origin: ImmOrigin, parts_origin: ImmOrigin
+    ](
+        self,
+        var request: Request,
+        status: HTTPStatus,
+        headers: Span[BytesView[headers_origin], _],
+        parts: Span[ReplyPart[parts_origin], _],
+        mut into: Deferred,
+    ) raises Error:
+        """Replies to `request` with `status`, full header lines, and `parts` concatenated into the
+        body, its Content-Length measured, into the slot `into`, which stays `DEFERRED` while a
+        memory, file or path part still sends. Calls `ucall_server_reply_vectored`.
+
+        A part failing before the head left replaces the reply with 404 for a missing, unreadable or
+        irregular file, 416 for a range past its end, or 500, and the slot reports the cause.
+
+        Raises:
+            `Error` if the reply is refused or fails at once.
+        """
+        self._refuse_foreign(request._identity)
+        var outcome = into._arm("ucall_server_reply_vectored")
+        var handle = _handle_in(stack_allocation[1, Address](), request._handle)
+        _cross(
+            ServerReplyVectoredArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                handle.unsafe_origin_cast[MutUntrackedOrigin](),
+                status,
+                _headers(headers),
+                c_size_t(len(headers)),
+                _parts(parts),
+                c_size_t(len(parts)),
+            ),
+            self.core.library.symbols().server_reply_vectored,
+        )
+        if into.status() != Status.DEFERRED:
+            into.wait()
+
+    def reply_begin[
+        origin: ImmOrigin
+    ](self, mut request: Request, status: HTTPStatus, headers: Span[BytesView[origin], _], mut into: Deferred) raises Error:
+        """Sends the status line and header lines of `request`'s reply, and opens a body appended
+        through `reply_append` until `reply_end`: chunked, or of the length a Content-Length header
+        declares. Calls `ucall_server_reply_begin`.
+
+        The slot `into` stays `DEFERRED` for the stream's whole life, so the memory and files its
+        parts name stay the caller's until then. It becomes final once the end and every part were
+        sent, or with the failure that cut the stream: a lost connection, a second stop, or no part
+        appended within the reply deadline, so a stream its holder abandons still ends.
+
+        Raises:
+            `Error` if the head is refused, or `CONNECTION_CLOSED` once the peer left, which ends
+            the reply and takes the request.
+        """
+        self._refuse_foreign(request._identity)
+        var outcome = into._arm("ucall_server_reply_begin")
+        var handle = _handle_in(stack_allocation[1, Address](), request._handle)
+        _cross(
+            ServerReplyBeginArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                handle.unsafe_origin_cast[MutUntrackedOrigin](),
+                status,
+                _headers(headers),
+                c_size_t(len(headers)),
+            ),
+            self.core.library.symbols().server_reply_begin,
+        )
+        request._handle = handle[unsafe_offset=0]
+        if into.status() != Status.DEFERRED:
+            into.wait()
+
+    def reply_append[origin: ImmOrigin](self, request: Request, parts: Span[ReplyPart[origin], _]) raises Error:
+        """Queues `parts` on the body of `request`'s begun reply together, or none of them.
+        Calls `ucall_server_reply_append`.
+
+        Raises:
+            `Error` with `WOULD_BLOCK`, queueing nothing, while the peer lags behind the parts
+            already queued; retry once it catches up.
+        """
+        self._refuse_foreign(request._identity)
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ServerReplyAppendArguments(
+                self.core.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                request._handle,
+                _parts(parts),
+                c_size_t(len(parts)),
+            ),
+            self.core.library.symbols().server_reply_append,
+        )
+        self.core.library._check(outcome[unsafe_offset=0], "ucall_server_reply_append")
+
+    def reply_end(self, var request: Request) raises Error:
+        """Ends the body of `request`'s begun reply, answering at once; the slot `reply_begin`
+        armed becomes final once every part was sent. Calls `ucall_server_reply_end`.
+
+        Raises:
+            `Error` with `MALFORMED` for a body short of its declared Content-Length, which closes
+            the connection after the bytes already sent.
+        """
+        self._refuse_foreign(request._identity)
+        var arguments = stack_allocation[1, ServerReplyEndArguments]().unsafe_origin_cast[MutAnyOrigin]()
+        var handle = _handle_in(stack_allocation[1, Address](), request._handle)
+        arguments[unsafe_offset=0] = ServerReplyEndArguments(self.core.handle, handle.unsafe_origin_cast[MutUntrackedOrigin]())
+        var status = self.core.library.symbols().server_reply_end(arguments)
+        self.core.library._check(Outcome(status, None), "ucall_server_reply_end")
+
+    def release(self, mut request: Request) raises Error:
+        """Answers `request` 500 at once, as no reply will, and takes it. Calls `ucall_server_release`.
+
+        Raises:
+            `Error` with `ALREADY_EXISTS` for a begun streamed reply, keeping `request` for
+            `reply_end`, or `CONNECTION_CLOSED` once the peer left.
+        """
+        self._refuse_foreign(request._identity)
+        var status = Status.of(self.core.library.symbols().server_release(self.core.handle, request._handle))
+        if status != Status.UNINITIALIZED and status != Status.ALREADY_EXISTS:
+            request._handle = NULL_ADDRESS
+        self.core.library._check(Outcome(status.code, None), "ucall_server_release")
+
+    # endregion Replies
 
 
 # endregion Server
@@ -1139,203 +1706,74 @@ struct Server:
 # region Batches
 
 
-@fieldwise_init
-struct _BatchState(Movable):
-    """What a batch endpoint's trampoline reads: the server its requests retain, and which of the
-    current batch's requests the handler took, grown once to the largest batch."""
+struct PooledBatchEndpoint(ImplicitlyCopyable):
+    """A pooled batch endpoint of the server that registered it, whose queue `Server.take_pooled_batch`
+    and `Server.take_pooled_batches` drain, one thread at a time."""
 
-    var shared: ArcPointer[_ServerCore]
-    var taken: List[Bool]
+    var _handle: Address
+    """The `ucall_http_batch_endpoint_t`, alive until the server is freed."""
+    var _identity: UInt64
+    """The identity of the server that registered it."""
 
-
-def _batch_trampoline[
-    handler: def(Batch) thin -> None
-](server: Address, requests: Pointer[Address, ImmUntrackedOrigin], count: c_size_t, context: Pointer[_BatchState, MutAnyOrigin]) abi("C"):
-    """The `ucall_received_http_batch_callback_t` of one batch endpoint, instantiated per handler."""
-    context[].taken.clear()
-    context[].taken.resize(Int(count), False)
-    handler(Batch(Int(context), requests, Int(count)))
-    for index in range(Int(count)):
-        if not context[].taken[index]:
-            _answer_internal(
-                context[].shared[], requests[unsafe_offset=index], "The request was dropped without a reply"
-            )
+    def __init__(out self, handle: Address, identity: UInt64):
+        self._handle = handle
+        self._identity = identity
 
 
-def _local_batch_trampoline[
-    handler: def(Batch) thin -> None
-](server: Address, requests: Pointer[Address, ImmUntrackedOrigin], count: c_size_t, context: Pointer[_BatchState, MutAnyOrigin]) abi("C"):
-    """The `ucall_received_http_batch_callback_t` of one local batch endpoint, instantiated per handler.
+struct LocalBatchEndpoint(ImplicitlyCopyable):
+    """A local batch endpoint of the server that registered it, fired by each event loop on its own
+    requests, whose counters only `Server.batch_endpoint_statistics` reads."""
 
-    Several loops may fire at once, so each batch tracks its taken requests in a state of its own.
-    """
-    var batch = _BatchState(context[].shared, List[Bool]())
-    _batch_trampoline[handler](server, requests, count, Pointer(to=batch).unsafe_origin_cast[MutAnyOrigin]())
+    var _handle: Address
+    """The `ucall_http_batch_endpoint_t`, alive until the server is freed."""
+    var _identity: UInt64
+    """The identity of the server that registered it."""
+
+    def __init__(out self, handle: Address, identity: UInt64):
+        self._handle = handle
+        self._identity = identity
 
 
-struct Batch(Sized):
-    """The requests of one due batch, from every event loop, valid in the handler in arrival order.
+struct Batch(Iterator, Movable, Sized):
+    """The requests of one due batch, from every event loop for a pooled endpoint or from one loop
+    for a local one, taken by value in arrival order by iterating.
 
-    Each request is taken at most once; whatever the handler leaves answers 500 once it returns.
+    It views the library's array for the handler's call alone, so the requests it hands out are the
+    only handles left; one the handler neither answers nor keeps is answered 504 at the deadline.
     """
 
-    var _state: Address
-    """The endpoint's `_BatchState`, read for the server and the taken flags."""
+    comptime Element = Request
+    """What iterating hands out."""
+
     var _requests: Pointer[Address, ImmUntrackedOrigin]
-    """The library's array of retained request handles, valid for the call."""
+    """The library's array of request handles, valid for the call."""
     var _count: Int
     """Requests in the batch."""
+    var _next: Int
+    """The next request iterating hands out."""
+    var _identity: UInt64
+    """The identity of the server whose endpoint fired."""
 
-    def __init__(out self, state: Address, requests: Pointer[Address, ImmUntrackedOrigin], count: Int):
-        self._state = state
+    def __init__(out self, requests: Pointer[Address, ImmUntrackedOrigin], count: Int, identity: UInt64):
         self._requests = requests
         self._count = count
+        self._next = 0
+        self._identity = identity
 
     def __len__(self) -> Int:
-        """Requests in the batch, taken or not."""
-        return self._count
+        """Requests not handed out yet."""
+        return self._count - self._next
 
-    def take(self, index: Int) raises Error -> DetachedRequest:
-        """Takes request `index` out of the batch, to reply to it here or on another thread. Binding-only.
+    def __iter__(var self) -> Self:
+        """The batch itself, consumed by iterating."""
+        return self^
 
-        Args:
-            index: The request's position in arrival order.
-
-        Returns:
-            The request, owned from here on.
-
-        Raises:
-            `Error` with `INVALID_ARGUMENT` past the last request, or `ALREADY_EXISTS` once taken.
-        """
-        if index < 0 or index >= self._count:
-            raise Error(Status.INVALID_ARGUMENT, "Batch.take")
-        var state = Pointer[_BatchState, MutAnyOrigin](unsafe_from_address=self._state)
-        if state[].taken[index]:
-            raise Error(Status.ALREADY_EXISTS, "Batch.take")
-        state[].taken[index] = True
-        return DetachedRequest(state[].shared, self._requests[unsafe_offset=index])
-
-
-struct PooledBatchEndpoint(Movable):
-    """One pooled batch endpoint, polled by one thread at a time and observable from any.
-
-    Requests from every event loop share its queue, so one thread drains what all of them received.
-    """
-
-    var _state: OwnedPointer[_BatchState]
-    """What the trampoline reads, at the heap address the library was handed."""
-    var _handle: Address
-    """The `ucall_http_batch_endpoint_t`, alive until the server is freed."""
-
-    def __init__(out self, var state: OwnedPointer[_BatchState], handle: Address):
-        self._state = state^
-        self._handle = handle
-
-    def take_batch(self, timeout_microseconds: Int = 0) raises Error:
-        """Runs the handler on this thread if a batch is due, waiting up to `timeout_microseconds` for one.
-        Calls `ucall_server_take_pooled_batch`.
-
-        Args:
-            timeout_microseconds: The longest wait; zero performs one nonblocking round.
-
-        Raises:
-            `Error` if the library refuses the round.
-        """
-        ref core = self._state[].shared[]
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerTakePooledBatchArguments(
-                core.handle, outcome.unsafe_origin_cast[MutUntrackedOrigin](), self._handle, c_size_t(timeout_microseconds)
-            ),
-            core.library.symbols().server_take_pooled_batch,
-        )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_take_pooled_batch")
-
-    def take_batches(self) raises Error:
-        """Runs the handler on this thread for every due batch until `Server.stop`.
-        Calls `ucall_server_take_pooled_batches`.
-
-        Raises:
-            `Error` if the library refuses the polling.
-        """
-        ref core = self._state[].shared[]
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerTakePooledBatchesArguments(
-                core.handle, outcome.unsafe_origin_cast[MutUntrackedOrigin](), self._handle
-            ),
-            core.library.symbols().server_take_pooled_batches,
-        )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_take_pooled_batches")
-
-    def statistics(self) raises Error -> BatchEndpointStatistics:
-        """A snapshot of the endpoint's counters, readable from any thread while it is polled.
-        Calls `ucall_server_batch_endpoint_statistics`.
-
-        Returns:
-            The counters since registration.
-
-        Raises:
-            `Error` if the library refuses the read.
-        """
-        ref core = self._state[].shared[]
-        var statistics = stack_allocation[1, BatchEndpointStatistics]().unsafe_origin_cast[MutAnyOrigin]()
-        statistics[unsafe_offset=0] = BatchEndpointStatistics()
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerBatchEndpointStatisticsArguments(
-                core.handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                self._handle,
-                statistics.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            core.library.symbols().server_batch_endpoint_statistics,
-        )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_batch_endpoint_statistics")
-        return statistics[unsafe_offset=0]
-
-
-struct LocalBatchEndpoint(Movable):
-    """One local batch endpoint whose event loops each fire their own batches, observable from any thread.
-
-    Nothing drains it: each loop runs the handler on its own requests inside `Server.take_call` or
-    `Server.take_calls`, so no batch mixes two loops.
-    """
-
-    var _state: OwnedPointer[_BatchState]
-    """What the trampoline reads, at the heap address the library was handed."""
-    var _handle: Address
-    """The `ucall_http_batch_endpoint_t`, alive until the server is freed."""
-
-    def __init__(out self, var state: OwnedPointer[_BatchState], handle: Address):
-        self._state = state^
-        self._handle = handle
-
-    def statistics(self) raises Error -> BatchEndpointStatistics:
-        """A snapshot of the endpoint's counters, readable from any thread while its loops run.
-        Calls `ucall_server_batch_endpoint_statistics`.
-
-        Returns:
-            The counters since registration.
-
-        Raises:
-            `Error` if the library refuses the read.
-        """
-        ref core = self._state[].shared[]
-        var statistics = stack_allocation[1, BatchEndpointStatistics]().unsafe_origin_cast[MutAnyOrigin]()
-        statistics[unsafe_offset=0] = BatchEndpointStatistics()
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerBatchEndpointStatisticsArguments(
-                core.handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                self._handle,
-                statistics.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            core.library.symbols().server_batch_endpoint_statistics,
-        )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_batch_endpoint_statistics")
-        return statistics[unsafe_offset=0]
+    def __next__(mut self) raises StopIteration -> Request:
+        """The next request in arrival order."""
+        if self._next == self._count:
+            raise StopIteration()
+        self._next += 1
+        return Request(self._requests[unsafe_offset=self._next - 1], self._identity)
 
 
 # endregion Batches
@@ -1367,534 +1805,160 @@ struct RequestPart[origin: Origin](ImplicitlyCopyable):
     """Its payload, undecoded."""
 
 
-trait RequestReads:
-    """The reads every received request offers, detached or not, each written once."""
+struct Request(Movable):
+    """A received request: a handle kept anywhere, moved to any thread and dropped freely, which the
+    verbs of its `Server` read and answer.
 
-    def _core(self) -> Pointer[_ServerCore, ImmUntrackedOrigin]:
-        """The server the request belongs to."""
-        ...
-
-    def _raw(self) -> Address:
-        """The retained `ucall_received_http_request_t`."""
-        ...
-
-    def _view(self, entry: ServerRequestView, symbol: StaticString) raises Error -> BytesView[ImmUntrackedOrigin]:
-        """One of the views sharing `ServerRequestViewArguments`."""
-        var core = self._core()
-        var view = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerRequestViewArguments(
-                core[].handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                self._raw(),
-                view.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            entry,
-        )
-        core[].library._check(outcome[unsafe_offset=0], symbol)
-        return view[unsafe_offset=0]
-
-    def _named(self, entry: ServerRequestNamed, name: StringSlice) -> Optional[BytesView[ImmUntrackedOrigin]]:
-        """One of the lookups sharing `ServerRequestNamedArguments`, `None` when the name is absent."""
-        var core = self._core()
-        var value = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerRequestNamedArguments(
-                core[].handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                self._raw(),
-                BytesView.of(name).arguments(),
-                value.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            entry,
-        )
-        if outcome[unsafe_offset=0].status != c_int(0):
-            return None
-        return value[unsafe_offset=0]
-
-    def verb(self) -> Verb:
-        """The HTTP method, which tells apart the requests of a `Verb.ANY` endpoint.
-        Calls `ucall_server_request_verb`."""
-        var core = self._core()
-        return Verb(core[].library.symbols().server_request_verb(core[].handle, self._raw()))
-
-    def path(ref self) raises Error -> Span[Byte, ImmOrigin(origin_of(self))]:
-        """The request path as sent, still percent-encoded, without the query. Calls `ucall_server_request_path`."""
-        return self._view(self._core()[].library.symbols().server_request_path, "ucall_server_request_path").span[
-            ImmOrigin(origin_of(self))
-        ]()
-
-    def query_string(ref self) raises Error -> Span[Byte, ImmOrigin(origin_of(self))]:
-        """The query after the first '?', still percent-encoded, or empty without one.
-        Calls `ucall_server_request_query`."""
-        return self._view(self._core()[].library.symbols().server_request_query, "ucall_server_request_query").span[
-            ImmOrigin(origin_of(self))
-        ]()
-
-    def body(ref self) raises Error -> Span[Byte, ImmOrigin(origin_of(self))]:
-        """The buffered body, decoded from chunked framing if it arrived that way.
-        Calls `ucall_server_request_body`.
-
-        Raises:
-            `Error` with `INVALID_ARGUMENT` on a streamed endpoint, whose body `body_chunk` pulls.
-        """
-        return self._view(self._core()[].library.symbols().server_request_body, "ucall_server_request_body").span[
-            ImmOrigin(origin_of(self))
-        ]()
-
-    def path_parameter(ref self, name: StringSlice) -> Optional[Span[Byte, ImmOrigin(origin_of(self))]]:
-        """The value the endpoint's template captured under `name`, case-sensitive.
-        Calls `ucall_server_request_path_parameter`."""
-        if case .Some(value) = self._named(self._core()[].library.symbols().server_request_path_parameter, name):
-            return value.span[ImmOrigin(origin_of(self))]()
-        return None
-
-    def query(ref self, name: StringSlice) -> Optional[Span[Byte, ImmOrigin(origin_of(self))]]:
-        """The value of query parameter `name`, case-sensitive and still percent-encoded.
-        Calls `ucall_server_request_query_parameter`."""
-        if case .Some(value) = self._named(self._core()[].library.symbols().server_request_query_parameter, name):
-            return value.span[ImmOrigin(origin_of(self))]()
-        return None
-
-    def header(ref self, name: StringSlice) -> Optional[Span[Byte, ImmOrigin(origin_of(self))]]:
-        """The value of header `name`, matched case-insensitively. Calls `ucall_server_request_header`."""
-        if case .Some(value) = self._named(self._core()[].library.symbols().server_request_header, name):
-            return value.span[ImmOrigin(origin_of(self))]()
-        return None
-
-    def fields_count(self) -> Int:
-        """Header field lines in arrival order, repeated names included.
-        Calls `ucall_server_request_fields_count`."""
-        var core = self._core()
-        return Int(core[].library.symbols().server_request_fields_count(core[].handle, self._raw()))
-
-    def field(ref self, index: Int) raises Error -> Tuple[Span[Byte, ImmOrigin(origin_of(self))], Span[Byte, ImmOrigin(origin_of(self))]]:
-        """Header field line `index`: its name, lowercased as the parser keeps it, and its trimmed value.
-        Calls `ucall_server_request_field`.
-
-        Raises:
-            `Error` with `NOT_FOUND` past the last line.
-        """
-        var core = self._core()
-        var name = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
-        var value = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerRequestFieldArguments(
-                core[].handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                self._raw(),
-                c_size_t(index),
-                name.unsafe_origin_cast[MutUntrackedOrigin](),
-                value.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            core[].library.symbols().server_request_field,
-        )
-        core[].library._check(outcome[unsafe_offset=0], "ucall_server_request_field")
-        return (name[unsafe_offset=0].span[ImmOrigin(origin_of(self))](), value[unsafe_offset=0].span[ImmOrigin(origin_of(self))]())
-
-    def peer(self) raises Error -> Peer:
-        """The interface the request arrived on, the sender's authenticated key and its socket address,
-        readable after its connection closed. Calls `ucall_server_request_peer`."""
-        var core = self._core()
-        var index = stack_allocation[1, c_size_t]().unsafe_origin_cast[MutAnyOrigin]()
-        index[unsafe_offset=0] = c_size_t(0)
-        var key = stack_allocation[1, NoiseKey]().unsafe_origin_cast[MutAnyOrigin]()
-        key[unsafe_offset=0] = NoiseKey(0)
-        var address = stack_allocation[1, PeerAddress]().unsafe_origin_cast[MutAnyOrigin]()
-        address[unsafe_offset=0] = PeerAddress()
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerRequestPeerArguments(
-                core[].handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                self._raw(),
-                index.unsafe_origin_cast[MutUntrackedOrigin](),
-                key.unsafe_origin_cast[MutUntrackedOrigin](),
-                address.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            core[].library.symbols().server_request_peer,
-        )
-        core[].library._check(outcome[unsafe_offset=0], "ucall_server_request_peer")
-        return Peer(Int(index[unsafe_offset=0]), key[unsafe_offset=0], address[unsafe_offset=0])
-
-    def path_segments_count(self) -> Int:
-        """Path components in order, as sent. Calls `ucall_server_request_path_segments_count`."""
-        var core = self._core()
-        return Int(core[].library.symbols().server_request_path_segments_count(core[].handle, self._raw()))
-
-    def path_segment(ref self, index: Int) -> Optional[Span[Byte, ImmOrigin(origin_of(self))]]:
-        """Path component `index`, still percent-encoded, or `None` past the last one.
-        Calls `ucall_server_request_path_segment`."""
-        var core = self._core()
-        var segment = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerRequestPathSegmentArguments(
-                core[].handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                self._raw(),
-                c_size_t(index),
-                segment.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            core[].library.symbols().server_request_path_segment,
-        )
-        if outcome[unsafe_offset=0].status != c_int(0):
-            return None
-        return segment[unsafe_offset=0].span[ImmOrigin(origin_of(self))]()
-
-    def parts_count(self) -> Int:
-        """Parts in a `multipart/form-data` body, zero for any other body.
-        Calls `ucall_server_request_parts_count`."""
-        var core = self._core()
-        return Int(core[].library.symbols().server_request_parts_count(core[].handle, self._raw()))
-
-    def part(ref self, index: Int) raises Error -> RequestPart[ImmOrigin(origin_of(self))]:
-        """Part `index` of a `multipart/form-data` body, its payload undecoded. Calls `ucall_server_request_part`.
-
-        Raises:
-            `Error` with `INVALID_ARGUMENT` past the last part, or `MALFORMED` for a malformed body.
-        """
-        var core = self._core()
-        var name = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
-        var content_type = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
-        var data = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerRequestPartArguments(
-                core[].handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                self._raw(),
-                c_size_t(index),
-                name.unsafe_origin_cast[MutUntrackedOrigin](),
-                content_type.unsafe_origin_cast[MutUntrackedOrigin](),
-                data.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            core[].library.symbols().server_request_part,
-        )
-        core[].library._check(outcome[unsafe_offset=0], "ucall_server_request_part")
-        return RequestPart[ImmOrigin(origin_of(self))](
-            name[unsafe_offset=0].span[ImmOrigin(origin_of(self))](),
-            content_type[unsafe_offset=0].span[ImmOrigin(origin_of(self))](),
-            data[unsafe_offset=0].span[ImmOrigin(origin_of(self))](),
-        )
-
-
-def _reply_content[
-    origin: ImmOrigin
-](core: _ServerCore, request: Address, status: HTTPStatus, headers: Span[BytesView[origin], _], body: Span[Byte, _]) -> Outcome:
-    """Crosses `ucall_server_reply_content`, final on return."""
-    var outcome = _outcome_in(stack_allocation[1, Outcome]())
-    var handle = _handle_in(stack_allocation[1, Address](), request)
-    _cross(
-        ServerReplyContentArguments(
-            core.handle,
-            outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-            handle.unsafe_origin_cast[MutUntrackedOrigin](),
-            status,
-            _headers(headers),
-            c_size_t(len(headers)),
-            BytesView.of(body).arguments(),
-        ),
-        core.library.symbols().server_reply_content,
-    )
-    return outcome[unsafe_offset=0]
-
-
-def _reply_error(core: _ServerCore, request: Address, status: HTTPStatus, message: StringSlice) -> Outcome:
-    """Crosses `ucall_server_reply_error`, final on return."""
-    var outcome = _outcome_in(stack_allocation[1, Outcome]())
-    var handle = _handle_in(stack_allocation[1, Address](), request)
-    _cross(
-        ServerReplyErrorArguments(
-            core.handle,
-            outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-            handle.unsafe_origin_cast[MutUntrackedOrigin](),
-            status,
-            BytesView.of(message).arguments(),
-        ),
-        core.library.symbols().server_reply_error,
-    )
-    return outcome[unsafe_offset=0]
-
-
-def _consumed(outcome: Outcome) -> Bool:
-    """Whether a reply that is final on return consumed its request: success and a closed connection do."""
-    var status = Status.of(outcome.status)
-    return status == Status.SUCCESS or status == Status.CONNECTION_CLOSED
-
-
-struct Request(Movable, RequestReads):
-    """One received request, owned by its handler on the polling thread.
-
-    `reply`, `reply_error` and `detach` consume it; one dropped without them answers 500. Reads
-    point into the received bytes with the request's origin.
+    A reply or `Server.release` takes it; one nobody answers is answered 504 by its event loop once
+    the reply deadline passed, a stop's drain included. A dropped request then holds its slot until
+    the server is freed, and a loop holding too many answers new requests 503. Its reads point
+    into the received bytes with the request's origin, and every verb refuses a request of another
+    server with `INVALID_ARGUMENT` before reading it.
     """
 
-    var _server: Pointer[Server, ImmUntrackedOrigin]
-    """The server whose route the request matched, alive while its loop is polled."""
-    var _request: Address
-    """The retained `ucall_received_http_request_t`."""
+    var _handle: Address
+    """The `ucall_received_http_request_t`."""
+    var _identity: UInt64
+    """The identity of the server that received it."""
 
-    def __init__(out self, server: Pointer[Server, ImmUntrackedOrigin], request: Address):
-        self._server = server
-        self._request = request
-
-    def __deinit__(deinit self):
-        """Answers 500 for a request no reply or detach consumed. Calls `ucall_server_reply_error`."""
-        _answer_internal(self._server[].shared[], self._request, "The request was dropped without a reply")
-
-    def _core(self) -> Pointer[_ServerCore, ImmUntrackedOrigin]:
-        return Pointer[_ServerCore, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=self._server[].shared[])))
-
-    def _raw(self) -> Address:
-        return self._request
-
-    def reply[
-        origin: ImmOrigin
-    ](deinit self, status: HTTPStatus, headers: Span[BytesView[origin], _], body: Span[Byte, _]) raises Error:
-        """Replies with `status`, full header lines like "content-type: text/plain", and `body`.
-        Calls `ucall_server_reply_content`.
-
-        A closed connection still consumes the request and raises `CONNECTION_CLOSED`; any other
-        refusal answers 500 before raising.
-
-        Args:
-            status: The response status; zero sends 200.
-            headers: Every header line; Content-Length, Date and Server are generated.
-            body: The response body.
-
-        Raises:
-            `Error` if the reply is refused.
-        """
-        ref core = self._server[].shared[]
-        var outcome = _reply_content(core, self._request, status, headers, body)
-        if not _consumed(outcome):
-            _answer_internal(core, self._request, "The reply was refused")
-        core.library._check(outcome, "ucall_server_reply_content")
-
-    def reply(deinit self, status: HTTPStatus, body: Span[Byte, _]) raises Error:
-        """Replies with `status` and `body` and no header lines of its own. Calls `ucall_server_reply_content`."""
-        Request(self._server, self._request).reply(status, Span[BytesView[ImmUntrackedOrigin], ImmUntrackedOrigin](), body)
-
-    def reply_error(deinit self, status: HTTPStatus, message: StringSlice) raises Error:
-        """Replies with an error `status`, 400 or above, and a plain-text `message`.
-        Calls `ucall_server_reply_error`.
-
-        Raises:
-            `Error` if the reply is refused, as `reply` does.
-        """
-        ref core = self._server[].shared[]
-        var outcome = _reply_error(core, self._request, status, message)
-        if not _consumed(outcome):
-            _answer_internal(core, self._request, "The reply was refused")
-        core.library._check(outcome, "ucall_server_reply_error")
-
-    def detach(deinit self) -> DetachedRequest:
-        """Hands the request to an owner that may move to any thread and reply after the handler
-        returned, gaining the replies that may finish later. Binding-only.
-
-        Returns:
-            The request, owned from here on.
-        """
-        return DetachedRequest(self._server[].shared, self._request)
+    def __init__(out self, handle: Address, identity: UInt64):
+        self._handle = handle
+        self._identity = identity
 
 
-struct DetachedRequest(Movable, RequestReads):
-    """A request taken off its polling thread, and the only owner of the verbs that may finish later:
-    `reply_parts`, `reply_stream` and `body_chunk`.
+def _requeue(handle: AnyCoroutine):
+    """Hands a suspended coroutine back to the runtime, which resumes it as soon as it can."""
+    _async_execute[NoneType](handle, -1)
 
-    It reads like the `Request` it came from, moves to any thread, and answers 500 when dropped
-    unreplied. Its replies hand back a `Deferred`, which stays deferred while a memory, file or path
-    part still sends, and waiting on one belongs off the polling thread, as that thread is the one
-    sending it.
+
+struct Deferred:
+    """The outcome of a reply that may finish after its verb returned, held inline where the event
+    loop writes it.
+
+    The caller declares one and hands it to `Server.reply_vectored` or `Server.reply_begin`, which
+    arm it in place after waiting for what it held, so it stays where it was declared while
+    `DEFERRED`; one slot serves reply after reply. `status` reads `DEFERRED` until the reply is
+    final without blocking, `await` yields to the runtime until then, and `wait` blocks until then;
+    both raise its failure. Dropping one that is not final waits for it, as does every wait on the
+    thread polling its loop, which is the one finishing it, so that thread polls until `status`
+    reads final instead.
     """
 
-    var _shared: ArcPointer[_ServerCore]
-    """The server, kept alive while the request is."""
-    var _request: Address
-    """The retained `ucall_received_http_request_t`."""
+    var library: Library
+    """The loaded library, held so the wait can still reach `ucall_outcome_wait`."""
+    var outcome: Outcome
+    """The outcome the event loop writes."""
+    var symbol: StaticString
+    """The entry point the reply went through, passed into its failure."""
 
-    def __init__(out self, shared: ArcPointer[_ServerCore], request: Address):
-        self._shared = shared
-        self._request = request
+    def __init__(out self, server: Server):
+        """A final, empty slot for replies of `server`."""
+        self.library = server.core.library
+        self.outcome = Outcome()
+        self.symbol = "ucall_outcome_wait"
 
     def __deinit__(deinit self):
-        """Answers 500 for a request dropped unreplied. Calls `ucall_server_reply_error`."""
-        _ = _reply_error(self._shared[], self._request, HTTPStatus.INTERNAL_ERROR, "The request was dropped without a reply")
-        _ = self._shared^
+        """Waits until the reply is final. Calls `ucall_outcome_wait`."""
+        _ = self.library.symbols().outcome_wait(self._outcome())
+        _ = self.library^
 
-    def _core(self) -> Pointer[_ServerCore, ImmUntrackedOrigin]:
-        return Pointer[_ServerCore, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=self._shared[])))
+    def _outcome(self) -> Pointer[Outcome, MutAnyOrigin]:
+        """The outcome, through the origin the event loop's writes need."""
+        return Pointer[Outcome, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.outcome)))
 
-    def _raw(self) -> Address:
-        return self._request
+    def _arm(mut self, symbol: StaticString) -> Pointer[Outcome, MutAnyOrigin]:
+        """Waits for the previous reply, and hands out the outcome for the next one."""
+        var outcome = self._outcome()
+        _ = self.library.symbols().outcome_wait(outcome)
+        outcome[] = Outcome()
+        self.symbol = symbol
+        return outcome
 
-    def reply[
-        origin: ImmOrigin
-    ](deinit self, status: HTTPStatus, headers: Span[BytesView[origin], _], body: Span[Byte, _]) raises Error:
-        """Replies with `status`, full header lines, and `body`, final on return. Calls `ucall_server_reply_content`.
+    def status(self) -> Status:
+        """`DEFERRED` until the reply is final, then its final status; never blocks. Calls `ucall_outcome_status`."""
+        return Status.of(self.library.symbols().outcome_status(self._outcome()))
 
-        A refusal that keeps the request answers 500 before raising.
-
-        Raises:
-            `Error` if the reply is refused.
-        """
-        ref core = self._shared[]
-        var outcome = _reply_content(core, self._request, status, headers, body)
-        if not _consumed(outcome):
-            _answer_internal(core, self._request, "The reply was refused")
-        var library = core.library
-        _ = self._shared^
-        library._check(outcome, "ucall_server_reply_content")
-
-    def reply(deinit self, status: HTTPStatus, body: Span[Byte, _]) raises Error:
-        """Replies with `status` and `body` and no header lines of its own. Calls `ucall_server_reply_content`."""
-        DetachedRequest(self._shared, self._request).reply(
-            status, Span[BytesView[ImmUntrackedOrigin], ImmUntrackedOrigin](), body
-        )
-        _ = self._shared^
-
-    def reply_error(deinit self, status: HTTPStatus, message: StringSlice) raises Error:
-        """Replies with an error `status` and a plain-text `message`, final on return.
-        Calls `ucall_server_reply_error`.
+    def wait(self) raises Error:
+        """Blocks until the reply is final, and raises its failure. Calls `ucall_outcome_wait`.
 
         Raises:
-            `Error` if the reply is refused.
+            `Error` carrying the reply's failure.
         """
-        ref core = self._shared[]
-        var outcome = _reply_error(core, self._request, status, message)
-        if not _consumed(outcome):
-            _answer_internal(core, self._request, "The reply was refused")
-        var library = core.library
-        _ = self._shared^
-        library._check(outcome, "ucall_server_reply_error")
+        var outcome = self._outcome()
+        _ = self.library.symbols().outcome_wait(outcome)
+        self.library._check(outcome[], self.symbol)
 
-    def reply_parts[
-        headers_origin: ImmOrigin, parts_origin: ImmOrigin
-    ](
-        deinit self,
-        status: HTTPStatus,
-        headers: Span[BytesView[headers_origin], _],
-        parts: Span[ReplyPart[parts_origin], _],
-        out deferred: Deferred,
-    ) raises Error:
-        """Replies with `status`, full header lines, and `parts` concatenated into the body, its
-        Content-Length measured. Calls `ucall_server_reply_vectored`.
+    @always_inline
+    def __await__(self) raises Error:
+        """Yields to the runtime until the reply is final, then raises its failure as `wait` does.
+        Calls `ucall_outcome_status`."""
+        while self.status() == Status.DEFERRED:
+            _suspend_async(_requeue)
+        self.wait()
 
-        A part failing before the head left replaces the reply with 404, 416 or 500, and the
-        `Deferred` reports the cause. A refusal on return answers 500 before raising.
 
-        Returns:
-            The reply, final at once for bytes alone and `DEFERRED` while a memory, file or path part
-            still sends, constructed in the caller's place.
+struct RequestBodyChunk:
+    """One pull of a request body, holding inline the outcome and the view the event loop writes.
+
+    The caller declares one and hands it to `Server.request_body_chunk`, which arms it in place
+    after waiting for the previous pull, so it stays where it was declared while `DEFERRED`; one
+    slot serves pull after pull. `status` reads `DEFERRED` until the bytes arrived without
+    blocking, `await` yields to the runtime until then, and `wait` blocks until then; both hand out
+    the bytes, valid until the next pull, or raise the failure. Dropping one that is not final waits
+    for it, as does every wait on the thread polling its loop, which is the one finishing it, so
+    that thread polls until `status` reads final instead.
+    """
+
+    var library: Library
+    """The loaded library, held so the wait can still reach `ucall_outcome_wait`."""
+    var outcome: Outcome
+    """The outcome the event loop writes."""
+    var data: BytesView[ImmUntrackedOrigin]
+    """The bytes the event loop points at once the outcome is final."""
+
+    def __init__(out self, server: Server):
+        """A final, empty slot for pulls of `server`'s requests."""
+        self.library = server.core.library
+        self.outcome = Outcome()
+        self.data = BytesView.empty()
+
+    def __deinit__(deinit self):
+        """Waits until the pull is final. Calls `ucall_outcome_wait`."""
+        _ = self.library.symbols().outcome_wait(self._outcome())
+        _ = self.library^
+
+    def _outcome(self) -> Pointer[Outcome, MutAnyOrigin]:
+        """The outcome, through the origin the event loop's writes need."""
+        return Pointer[Outcome, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.outcome)))
+
+    def _data(self) -> Pointer[BytesView[ImmUntrackedOrigin], MutAnyOrigin]:
+        """The view, through the origin the event loop's writes need."""
+        return Pointer[BytesView[ImmUntrackedOrigin], MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.data)))
+
+    def status(self) -> Status:
+        """`DEFERRED` until the bytes arrived, then the pull's final status; never blocks.
+        Calls `ucall_outcome_status`."""
+        return Status.of(self.library.symbols().outcome_status(self._outcome()))
+
+    def wait(ref self) raises Error -> Span[Byte, ImmOrigin(origin_of(self))]:
+        """Blocks until the bytes arrived, and hands them out. Calls `ucall_outcome_wait`.
 
         Raises:
-            `Error` if the reply is refused or fails at once.
+            `Error` with `CONNECTION_CLOSED` for a body cut short, `MALFORMED` for a malformed one,
+            or `WOULD_BLOCK` for a pull inside a handler that found nothing.
         """
-        ref core = self._shared[]
-        deferred = Deferred(core.library, "ucall_server_reply_vectored")
-        var handle = _handle_in(stack_allocation[1, Address](), self._request)
-        _cross(
-            ServerReplyVectoredArguments(
-                core.handle,
-                deferred._outcome().unsafe_origin_cast[MutUntrackedOrigin](),
-                handle.unsafe_origin_cast[MutUntrackedOrigin](),
-                status,
-                _headers(headers),
-                c_size_t(len(headers)),
-                _parts(parts),
-                c_size_t(len(parts)),
-            ),
-            core.library.symbols().server_reply_vectored,
-        )
-        _finish(core, self._request, deferred)
-        _ = self._shared^
+        var outcome = self._outcome()
+        _ = self.library.symbols().outcome_wait(outcome)
+        self.library._check(outcome[], "ucall_server_request_body_chunk")
+        return self._data()[].span[ImmOrigin(origin_of(self))]()
 
-    def reply_stream[
-        origin: ImmOrigin
-    ](deinit self, status: HTTPStatus, headers: Span[BytesView[origin], _]) raises Error -> ReplyStream:
-        """Sends the status line and header lines, and opens a body appended part by part: chunked,
-        or of the length a Content-Length header declares. Calls `ucall_server_reply_begin`.
-
-        A closed connection ends the reply and raises `CONNECTION_CLOSED`; any other failure answers
-        500 before raising.
-
-        Returns:
-            The open stream, which ends once dropped or `end` is called.
-
-        Raises:
-            `Error` if the head is refused.
-        """
-        ref core = self._shared[]
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        var handle = _handle_in(stack_allocation[1, Address](), self._request)
-        _cross(
-            ServerReplyBeginArguments(
-                core.handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                handle.unsafe_origin_cast[MutUntrackedOrigin](),
-                status,
-                _headers(headers),
-                c_size_t(len(headers)),
-            ),
-            core.library.symbols().server_reply_begin,
-        )
-        var begun = Status.of(outcome[unsafe_offset=0].status)
-        var library = core.library
-        if begun == Status.SUCCESS:
-            return ReplyStream(self._shared^, self._request)
-        if begun != Status.CONNECTION_CLOSED:
-            _answer_internal(core, self._request, "The reply was refused")
-        _ = self._shared^
-        library._check(outcome[unsafe_offset=0], "ucall_server_reply_begin")
-        raise Error(Status.INTERNAL, "ucall_server_reply_begin")
-
-    def body_chunk(ref self) raises Error -> Span[Byte, ImmOrigin(origin_of(self))]:
-        """Pulls the body bytes decoded since the last pull, waiting for them to arrive; empty once the
-        body ended. Calls `ucall_server_request_body_chunk` and `ucall_outcome_wait`.
-
-        On a buffered endpoint the first pull is the whole body. On the polling thread, where nothing
-        can arrive while it runs, a pull finding nothing raises `WOULD_BLOCK` instead.
-
-        Returns:
-            The bytes, valid until the next pull.
-
-        Raises:
-            `Error` with `CONNECTION_CLOSED` for a body cut short, or `MALFORMED` for a malformed one.
-        """
-        ref core = self._shared[]
-        var data = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerRequestViewArguments(
-                core.handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                self._request,
-                data.unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            core.library.symbols().server_request_body_chunk,
-        )
-        _ = core.library.symbols().outcome_wait(outcome)
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_request_body_chunk")
-        return data[unsafe_offset=0].span[ImmOrigin(origin_of(self))]()
-
-
-def _finish(core: _ServerCore, request: Address, deferred: Deferred) raises Error:
-    """Settles a reply that may finish later: the refusals that queued nothing answer 500, and a final
-    outcome is checked at once."""
-    var status = deferred.status()
-    if (
-        status == Status.UNINITIALIZED
-        or status == Status.INVALID_ARGUMENT
-        or status == Status.ALREADY_EXISTS
-        or status == Status.OUT_OF_MEMORY
-    ):
-        _answer_internal(core, request, "The reply was refused")
-    if status != Status.DEFERRED:
-        deferred.wait()
+    @always_inline
+    def __await__(ref self) raises Error -> Span[Byte, ImmOrigin(origin_of(self))]:
+        """Yields to the runtime until the bytes arrived, then hands them out as `wait` does.
+        Calls `ucall_outcome_status`."""
+        while self.status() == Status.DEFERRED:
+            _suspend_async(_requeue)
+        return self.wait()
 
 
 # endregion Requests
@@ -1904,7 +1968,8 @@ def _finish(core: _ServerCore, request: Address, deferred: Deferred) raises Erro
 
 @fieldwise_init
 struct FileRange(ImplicitlyCopyable, TrivialRegisterPassable):
-    """A byte range of a regular file the caller opened with `O_DIRECT`, `ucall_file_range_t` in C."""
+    """A byte range of a regular file the caller opened, which queuing switches to unbuffered reads:
+    `O_DIRECT` on Linux and FreeBSD, `F_NOCACHE` on macOS, and a reopen of its own on Windows."""
 
     var file_descriptor: c_int
     """The open file, which the caller owns and UCall never closes, valid until the reply is final."""
@@ -1953,7 +2018,7 @@ struct ReplyPart[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
 
         The origin keeps `bytes` alive only through the reply call, while the kernel may read them until
         the reply is final, so the caller keeps them alive and unchanged until the `Deferred` that
-        reply or the stream's `end` returns is final.
+        `reply_vectored` or `reply_begin` armed is final.
 
         Args:
             bytes: The content.
@@ -1965,7 +2030,7 @@ struct ReplyPart[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
 
     @staticmethod
     def file[part_origin: ImmOrigin = ImmUntrackedOrigin](range: FileRange) -> ReplyPart[part_origin]:
-        """A range of an `O_DIRECT` file, which the event loop reads after the call returns.
+        """A range of a caller's file, which the event loop reads unbuffered after the call returns.
 
         Parameters:
             part_origin: The origin of the parts it shares an array with.
@@ -2005,79 +2070,6 @@ struct ReplyPart[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
             offset,
             length,
         )
-
-
-struct ReplyStream(Movable):
-    """A reply whose head left and whose body is appended part by part, from one thread at a time,
-    until `end`; dropping it ends it, waiting for its memory and file parts to send."""
-
-    var _shared: ArcPointer[_ServerCore]
-    """The server, kept alive while the stream is."""
-    var _request: Address
-    """The request being replied to."""
-
-    def __init__(out self, var shared: ArcPointer[_ServerCore], request: Address):
-        self._shared = shared^
-        self._request = request
-
-    def __deinit__(deinit self):
-        """Ends the body, waiting for its memory and file parts. Calls `ucall_server_reply_end`."""
-        try:
-            var ended = _end(self._shared[], self._request)
-            ended.wait()
-        except:
-            pass
-        _ = self._shared^
-
-    def append[origin: ImmOrigin](self, parts: Span[ReplyPart[origin], _]) raises Error:
-        """Queues `parts` on the body together, or none of them. Calls `ucall_server_reply_append`.
-
-        Raises:
-            `Error` with `WOULD_BLOCK`, queueing nothing, while the peer lags behind the parts
-            already queued; retry once it catches up.
-        """
-        ref core = self._shared[]
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        _cross(
-            ServerReplyAppendArguments(
-                core.handle,
-                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                self._request,
-                _parts(parts),
-                c_size_t(len(parts)),
-            ),
-            core.library.symbols().server_reply_append,
-        )
-        core.library._check(outcome[unsafe_offset=0], "ucall_server_reply_append")
-
-    def end(deinit self, out deferred: Deferred) raises Error:
-        """Ends the body, consuming the request whatever the outcome. Calls `ucall_server_reply_end`.
-
-        Returns:
-            The end, `DEFERRED` while memory, file or path parts still send, constructed in the
-            caller's place.
-
-        Raises:
-            `Error` with `MALFORMED` for a body short of its declared Content-Length.
-        """
-        var shared = self._shared^
-        deferred = _end(shared[], self._request)
-
-
-def _end(core: _ServerCore, request: Address, out deferred: Deferred) raises Error:
-    """Crosses `ucall_server_reply_end`, checking a final outcome at once."""
-    deferred = Deferred(core.library, "ucall_server_reply_end")
-    var handle = _handle_in(stack_allocation[1, Address](), request)
-    _cross(
-        ServerReplyEndArguments(
-            core.handle,
-            deferred._outcome().unsafe_origin_cast[MutUntrackedOrigin](),
-            handle.unsafe_origin_cast[MutUntrackedOrigin](),
-        ),
-        core.library.symbols().server_reply_end,
-    )
-    if deferred.status() != Status.DEFERRED:
-        deferred.wait()
 
 
 # endregion Replies

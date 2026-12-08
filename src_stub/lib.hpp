@@ -31,6 +31,8 @@
 #include <utility>     // `std::exchange`
 #include <string_view> // `std::string_view`
 
+#include <forkunion/locks.hpp> // `lifetime_t`
+
 #include "ucall/ucall.h"
 #include "ucall/http/routes.hpp"       // `route_trie_t`, `route_search_t`
 #include "ucall/utilities/sockets.hpp" // `receive_queues_count`, `socket_duplicate_listener`
@@ -47,6 +49,9 @@ using util::byte_t;
  *  other class. */
 template <typename value_type_>
 using atomic_ref = fu::standard_atomic_ref<value_type_>;
+
+/** The serial class's waiter, which a close or free waits through. */
+using waiter_t = fu::standard_yield_t;
 
 /** The serial string kits, which every check below searches with. */
 using http_t = http::route_search_t;
@@ -79,11 +84,16 @@ template <typename handle_type_>
     return false;
 }
 
-/** Refuses an accessor's request or response: a @c NULL one as the engine does, and any other as
- *  a handle the stand-in never issued. */
-inline void refuse_exchange(void const* exchange, ucall_outcome_t* outcome) noexcept {
-    if (exchange) publish(outcome, ucall_status_invalid_argument_k, no_exchange_k);
-    else publish(outcome, ucall_status_invalid_argument_k);
+/** Whether an accessor's outputs and inputs pass the checks the engine makes before it reads the
+ *  request or response. */
+enum class outputs_t : std::uint8_t { valid_k, invalid_k };
+
+/** Refuses an accessor's request or response as the engine does: a @c NULL one as uninitialized,
+ *  invalid @p outputs as an invalid argument, and any other as a handle never issued. */
+inline void refuse_exchange(void const* exchange, outputs_t outputs, ucall_outcome_t* outcome) noexcept {
+    if (!exchange) publish(outcome, ucall_status_uninitialized_k);
+    else if (outputs == outputs_t::invalid_k) publish(outcome, ucall_status_invalid_argument_k);
+    else publish(outcome, ucall_status_invalid_argument_k, no_exchange_k);
 }
 
 /** Whether @p name is the spelling of a value no member of its enumeration takes. */
@@ -114,6 +124,22 @@ inline bool key_exchange_valid(ucall_key_exchange_t key_exchange) noexcept {
 
 inline bool send_policy_valid(ucall_send_policy_t send_policy) noexcept {
     return send_policy >= ucall_send_policy_automatic_k && send_policy <= ucall_send_policy_copying_k;
+}
+
+/** Whether @p backend names one, as the engine refuses before opening a queue. */
+inline bool backend_valid(ucall_io_backend_t backend) noexcept {
+    return backend >= ucall_io_backend_automatic_k && backend <= ucall_io_backend_windows_rio_k;
+}
+
+/** Whether @p body_delivery names one, as the engine refuses before routing. */
+inline bool body_delivery_valid(ucall_body_delivery_t body_delivery) noexcept {
+    return body_delivery == ucall_body_delivery_buffered_k || body_delivery == ucall_body_delivery_streamed_k;
+}
+
+/** Whether @p log names a format and a level, as the engine refuses before formatting. */
+inline bool log_valid(ucall_log_t const& log) noexcept {
+    return log.format >= ucall_log_format_human_k && log.format <= ucall_log_format_json_k &&
+           log.level >= ucall_log_level_debug_k && log.level <= ucall_log_level_fatal_k;
 }
 
 /** Whether @p address spells "host:port" as the engine splits it before resolving: a host, in
@@ -178,9 +204,11 @@ struct ucall_server_handle_t {
     /** The largest @c event_loops among the interfaces, past which a loop index is refused. */
     std::size_t event_loops {};
 
-    /** Clients bound to one of the loops, which @c ucall_server_free() waits out; touched through
-     *  @c atomic_ref, as clients are made and freed on any thread. */
-    std::size_t bound_clients {};
+    /** Closed by the first close, which any thread may run. */
+    uc::fu::lifetime_t lifetime {};
+
+    /** A number no other server of this process was given, as the engine numbers its servers. */
+    std::uint64_t identity {};
 
     ucall_stub_template_t* templates {};
     ucall_http_batch_endpoint_handle_t* batch_endpoints {};
@@ -202,5 +230,20 @@ struct ucall_client_handle_t {
     ucall_client_options_t config {};
     ucall_noise_key_t private_key {};
 
+    /** Closed by the first close, which any thread may run. */
+    uc::fu::lifetime_t lifetime {};
+
     ~ucall_client_handle_t() noexcept { uc::stub::secure_zero(private_key); }
 };
+
+/** Whether @p client, or the server it is bound to, was closed, so its calls and takes refuse. */
+inline bool was_closed(ucall_client_handle_t& client) noexcept {
+    return client.lifetime.closed<uc::stub::atomic_ref>() ||
+           (client.config.server && client.config.server->lifetime.closed<uc::stub::atomic_ref>());
+}
+
+/** Closes @p lifetime once; the stand-in holds nothing a close releases. */
+inline void close_lifetime(uc::fu::lifetime_t& lifetime) noexcept {
+    if (lifetime.close<uc::stub::waiter_t, uc::stub::atomic_ref>())
+        lifetime.settle<uc::stub::waiter_t, uc::stub::atomic_ref>();
+}

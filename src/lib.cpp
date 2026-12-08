@@ -17,8 +17,6 @@
 
 using namespace unum::ucall;
 
-static_assert(sizeof(void*) != 8 || sizeof(ucall_reply_part_t) == 48, "a reply part is 48 bytes on 64-bit targets");
-
 namespace unum::ucall {
 
 using http::received_response_t;
@@ -59,6 +57,10 @@ static void forward_to_api(arguments_type_* arguments) noexcept {
     if (admit(owner, arguments->outcome) != ucall_status_success_k) return;
     (owner->api->*verb_)(arguments);
 }
+
+/** The identity the next server takes, counted through the ladder floor's reference, which every
+ *  machine running this build admits; a number, not a shared pool or handle. */
+constinit std::uint64_t next_server_identity = 1;
 
 template <typename init_type_>
 static void init_network(init_type_* arguments) noexcept {
@@ -125,6 +127,9 @@ void ucall_server_init(ucall_server_init_t* arguments) {
         return;
     }
     init_network(arguments);
+    using identity_ref_t = cpu_traits<cpu_ladder_floor_k>::atomic_ref<std::uint64_t>;
+    if (ucall_server_t const server = *arguments->server)
+        server->identity = identity_ref_t {next_server_identity}.fetch_add(1, std::memory_order_relaxed);
 }
 
 void ucall_client_init(ucall_client_init_t* arguments) {
@@ -200,9 +205,19 @@ void ucall_server_stop(ucall_server_t server) {
     if (!server) return;
     server->api->stop(server);
 }
+void ucall_server_close(ucall_server_t server) {
+    if (!server) return;
+    server->api->close(server);
+}
+uint64_t ucall_server_identity(ucall_server_t server) { return server ? server->identity : 0; }
+ucall_server_options_t const* ucall_server_options(ucall_server_t server) { return server ? server->options : nullptr; }
 void ucall_client_free(ucall_client_t client) {
     if (!client) return;
     client->api->free(client);
+}
+void ucall_client_close(ucall_client_t client) {
+    if (!client) return;
+    client->api->close(client);
 }
 
 void ucall_server_add_http_endpoint(ucall_server_add_http_endpoint_t* arguments) {
@@ -247,7 +262,8 @@ void ucall_client_call(ucall_client_call_t* arguments) {
 void ucall_client_response_header(ucall_client_response_header_t* arguments) {
     if (!arguments) return;
     if (arguments->value) *arguments->value = {};
-    if (!arguments->response || !arguments->value || !response_http_t::valid_view(arguments->name) ||
+    if (admit(arguments->response, arguments->outcome) != ucall_status_success_k) return;
+    if (!arguments->value || !response_http_t::valid_view(arguments->name) ||
         !response_http_t::http_token(text_view(arguments->name))) {
         publish(arguments->outcome, ucall_status_invalid_argument_k);
         return;
@@ -270,7 +286,8 @@ void ucall_client_response_field(ucall_client_response_field_t* arguments) {
     if (!arguments) return;
     if (arguments->name) *arguments->name = {};
     if (arguments->value) *arguments->value = {};
-    if (!arguments->response || !arguments->name || !arguments->value) {
+    if (admit(arguments->response, arguments->outcome) != ucall_status_success_k) return;
+    if (!arguments->name || !arguments->value) {
         publish(arguments->outcome, ucall_status_invalid_argument_k);
         return;
     }
@@ -289,8 +306,9 @@ void ucall_client_response_field(ucall_client_response_field_t* arguments) {
 void ucall_client_response_body(ucall_client_response_body_t* arguments) {
     if (!arguments) return;
     if (arguments->body) *arguments->body = {};
+    if (admit(arguments->response, arguments->outcome) != ucall_status_success_k) return;
     auto* response = static_cast<received_response_t*>(arguments->response);
-    if (!response || !arguments->body || response->body_chunk) {
+    if (!arguments->body || response->body_chunk) {
         publish(arguments->outcome, ucall_status_invalid_argument_k);
         return;
     }
@@ -302,9 +320,10 @@ void ucall_client_response_body_chunk(ucall_client_response_body_chunk_t* argume
     if (!arguments) return;
     if (arguments->data) *arguments->data = {};
     if (admit(arguments->client, arguments->outcome) != ucall_status_success_k) return;
+    if (admit(arguments->response, arguments->outcome) != ucall_status_success_k) return;
     // The response pulls through its own instantiation, never through a client that may be gone.
     auto* response = static_cast<received_response_t*>(arguments->response);
-    if (!response || !arguments->data || !response->body_chunk) {
+    if (!arguments->data || !response->body_chunk) {
         publish(arguments->outcome, ucall_status_invalid_argument_k);
         return;
     }
@@ -367,8 +386,15 @@ void ucall_server_reply_append(ucall_server_reply_append_t* arguments) {
     forward_to_api<&ucall_server_handle_t::api_t::reply_append>(arguments);
 }
 
-void ucall_server_reply_end(ucall_server_reply_end_t* arguments) {
-    forward_to_api<&ucall_server_handle_t::api_t::reply_end>(arguments);
+ucall_status_t ucall_server_reply_end(ucall_server_reply_end_t* arguments) {
+    if (!arguments) return ucall_status_invalid_argument_k;
+    if (!arguments->server) return ucall_status_uninitialized_k;
+    return arguments->server->api->reply_end(arguments);
+}
+
+ucall_status_t ucall_server_release(ucall_server_t server, ucall_received_http_request_t request) {
+    if (!server) return ucall_status_uninitialized_k;
+    return server->api->release(server, request);
 }
 
 } // extern "C"

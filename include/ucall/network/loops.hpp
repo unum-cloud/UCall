@@ -467,7 +467,8 @@ struct event_loop {
      *  outlive their closed connections, @c orphaned_exchanges, until answered. */
     std::size_t max_exchanges {};
 
-    /** Exchanges whose connection closed before their reply ended, which the loop still answers. */
+    /** Exchanges whose connection closed before their reply ended, which the loop still answers,
+     *  and those it answered in place of a holder that has not handed them back yet. */
     std::size_t orphaned_exchanges {};
 
     /** Lingers and closes waiting for releases, in the order they started, which is deadline order
@@ -480,6 +481,10 @@ struct event_loop {
 
     /** When the oldest partial local batch waiting here falls due; zero while none waits. */
     std::uint64_t batch_due {};
+
+    /** When the oldest request this loop handed out may fall past the reply deadline; zero while
+     *  none was handed out since the last look. */
+    std::uint64_t reply_due {};
     void notify() noexcept {
         // A running loop meets what was listed before it sleeps, so only a sleeper is written.
         if (atomic_ref<wake_state_t> {wake_state}.exchange(wake_state_t::notified_k, std::memory_order_acq_rel) ==
@@ -492,22 +497,39 @@ struct event_loop {
         return is_current_thread(atomic_ref<polling_thread_t const> {polling_thread}.load(std::memory_order_relaxed));
     }
     ~event_loop() noexcept {
+        // The free comes after every request handed out was answered or dropped.
+        orphaned_exchanges = 0;
+        release();
+    }
+
+    /** Closes every socket and returns every buffer the loop holds, its queue too unless bound
+     *  clients still share it, and every request record unless one handed out outlived its peer; a
+     *  closed server's release calls it, and so does the destructor, which finds the rest. */
+    void release() noexcept {
         queue.stop();
         if (wake.descriptors[0] < 0 && wake.request.descriptor >= 0) queue.close_socket(wake.request.descriptor);
+        std::destroy_at(&wake);
+        std::construct_at(&wake);
         if (metrics.state != metrics_state_t::closed_k) queue.close_socket(metrics.send_request.descriptor);
+        std::destroy_at(&metrics);
+        std::construct_at(&metrics, allocator);
         for (auto& order : interface_orders)
-            for (descriptor_t waiting : {order.parked, order.queued})
-                if (waiting >= 0) queue.close_socket(waiting);
+            for (descriptor_t* waiting : {&order.parked, &order.queued})
+                if (*waiting >= 0) queue.close_socket(std::exchange(*waiting, -1));
         for (auto& connection : connections)
             if (connection.transport.descriptor >= 0) queue.close_socket(connection.transport.descriptor);
-        while (exchanges) {
+        // Requests handed out whose peers left stay answerable until the free.
+        while (exchanges && !orphaned_exchanges) {
             auto* next = exchanges->next;
             allocator_delete<server_exchange_t, allocator_t> {allocator}(exchanges);
             exchanges = next;
         }
+        if (!exchanges) free_exchanges = nullptr;
         for (span<byte_t> run : file_windows.window_runs)
             rebound_allocator<typename file_window_pool_t::page_t> {allocator}.deallocate(
                 reinterpret_cast<typename file_window_pool_t::page_t*>(run.data()), run.size() / page_bytes_k);
+        std::destroy_at(&file_windows);
+        std::construct_at(&file_windows, allocator);
         for (auto& acceptor : interface_acceptors) {
             if (acceptor.request.descriptor >= 0) {
                 if (acceptor.stage == interface_acceptor_t::stage_t::unimported_k)
@@ -522,9 +544,18 @@ struct event_loop {
         if (!interface_acceptors.empty())
             rebound_allocator<interface_acceptor_t> {allocator}.deallocate(interface_acceptors.data(),
                                                                            interface_acceptors.size());
+        interface_acceptors = {};
         std::destroy(connections.begin(), connections.end());
         if (!connections.empty())
             rebound_allocator<connection_t> {allocator}.deallocate(connections.data(), connections.size());
+        connections = {};
+        idle = ready = oldest_handshake = newest_handshake = nullptr;
+        open_connections = 0;
+        std::destroy_at(&completions);
+        std::construct_at(&completions, rebound_allocator<io_completion_t> {allocator});
+        if (bound_clients) return;
+        std::destroy_at(&queue);
+        std::construct_at(&queue, allocator);
     }
 };
 

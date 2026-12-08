@@ -40,6 +40,7 @@ using utilities::direct_alignment_of;
 using utilities::file_geometry_t;
 using utilities::invalid_native_file_k;
 using utilities::io_vector_t;
+using utilities::monotonic_ns;
 using utilities::native_file_of;
 using utilities::native_file_t;
 using utilities::page_size;
@@ -181,7 +182,6 @@ struct replies {
         // read the caller's memory through it.
         segment->caller_bytes = {std::bit_cast<byte_t*>(data.data()), data.size()};
         batch.bytes += data.size();
-        ++exchange.memory_parts;
         return chunked ? frame_batch_segment(exchange, batch, {"\r\n"}) : ucall_status_success_k;
     }
 
@@ -398,15 +398,15 @@ struct replies {
         push_segment(exchange, exchange.end_segment);
     }
 
-    /** Opens a streamed reply: claims the exchange, picks its body's framing, queues the head. */
-    static ucall_status_t begin_reply(server_exchange_t& exchange, unsigned status,
+    /** Opens a streamed reply: claims the exchange, picks its body's framing, queues the head,
+     *  and keeps @p outcome deferred for the stream's life, which the loop makes final. */
+    static ucall_status_t begin_reply(server_exchange_t& exchange, ucall_outcome_t* outcome, unsigned status,
                                       span<ucall_bytes_view_t const> headers) noexcept {
         auto state = atomic_ref<std::uint32_t> {exchange.shared.state};
         if (state.fetch_test_and_set_bit(bit_of(claimed_k), std::memory_order_acq_rel))
             return ucall_status_already_exists_k;
         exchange.reply_status = static_cast<std::uint16_t>(status);
         exchange.declared = exchange.streamed = 0;
-        exchange.memory_parts = 0;
         exchange.framing = reply_framing_t::bodiless_k;
         exchange.reply_head = reply_head_t::pushed_k;
         // A peer that left takes no body, so the reply ends here, as a whole reply's would.
@@ -442,8 +442,16 @@ struct replies {
         }
         exchange.framing = head_request ? reply_framing_t::bodiless_k : framing;
         exchange.declared = declared.value_or(0);
+        publish<atomic_ref>(outcome, ucall_status_deferred_k);
+        exchange.outcome = outcome;
+        if (state.fetch_or(stream_open_k, std::memory_order_acq_rel) & detached_k) {
+            exchange.outcome = nullptr;
+            state.set_bits(replied_k, std::memory_order_release);
+            abandon_reply(exchange);
+            return ucall_status_connection_closed_k;
+        }
         push_segment(exchange, exchange.head_segment);
-        return ucall_status_success_k;
+        return ucall_status_deferred_k;
     }
 
     /** A free chunk segment for @p exchange's replier: its own, then those the loop released, else
@@ -505,9 +513,8 @@ struct replies {
     }
 
     /** Closes the open reply with its last chunk, closing the connection after a body cut short of
-     *  its declared length. With file segments still unsent, @p outcome reads deferred until the
-     *  loop sent them, then reports what the call would have. */
-    static ucall_status_t end_reply(server_exchange_t& exchange, ucall_outcome_t* outcome) noexcept {
+     *  its declared length; the outcome its begin received reports how the stream ended. */
+    static ucall_status_t end_reply(server_exchange_t& exchange) noexcept {
         auto state = atomic_ref<std::uint32_t> {exchange.shared.state};
         std::uint32_t const current = state.load(std::memory_order_acquire);
         if (!(current & claimed_k) || (current & replied_k)) return ucall_status_invalid_argument_k;
@@ -523,16 +530,7 @@ struct replies {
             end_segment.bytes.clear();
             exchange.message.connection = http_connection_t::close_k;
         }
-        // The loop may still read a caller-owned descriptor, and the kernel caller memory, so the
-        // loop reports how the reply ended, unless the peer left, when neither reads any longer.
-        if (!(state.load(std::memory_order_acquire) & detached_k) &&
-            (exchange.memory_parts ||
-             atomic_ref<std::uint32_t> {exchange.shared.unsent_file_segments}.load(std::memory_order_acquire))) {
-            publish<atomic_ref>(outcome, ucall_status_deferred_k);
-            exchange.outcome = outcome;
-            result = ucall_status_deferred_k;
-        }
-        if ((state.fetch_or(replied_k, std::memory_order_release) & detached_k) && result != ucall_status_deferred_k)
+        if (state.fetch_or(replied_k, std::memory_order_release) & detached_k)
             result = ucall_status_connection_closed_k;
         push_segment(exchange, end_segment);
         return result;
@@ -646,6 +644,8 @@ struct replies {
         exchange.newest_segment = segments.newest;
         exchange.stage = exchange.newest_segment == &exchange.end_segment ? exchange_stage_t::ended_k
                                                                           : exchange_stage_t::collected_k;
+        // An open stream's reply deadline runs from the last part its replier pushed.
+        if (exchange.stage == exchange_stage_t::collected_k) exchange.progressed = monotonic_ns();
         // File segments are linked ahead of their own segments, so this meets each adopted above.
         adopted_records<file_segment_t> const file_segments = adopt_chain(
             atomic_ref<file_segment_t*> {exchange.shared.pushed_file_segments}, exchange.newest_file_segment);
@@ -785,12 +785,21 @@ struct replies {
                                                                          std::memory_order_relaxed);
             }
             serving_t::finish_pull(*exchange, ucall_status_connection_closed_k);
-            if (exchange->stage == exchange_stage_t::ended_k)
+            // One its loop answered or cut parks there, ended or not.
+            if (exchange->stage == exchange_stage_t::ended_k ||
+                (atomic_ref<std::uint32_t> {exchange->shared.state}.load(std::memory_order_acquire) & expired_k))
                 serving_t::recycle_exchange(event_loop, *exchange, ucall_status_connection_closed_k);
             else {
                 ++event_loop.orphaned_exchanges;
-                atomic_ref<std::uint32_t> {exchange->shared.state}.set_bits(detached_k, std::memory_order_release);
+                auto const previous = atomic_ref<std::uint32_t> {exchange->shared.state}.fetch_or(
+                    detached_k, std::memory_order_acq_rel);
                 release_all_segments(*exchange);
+                // Nothing of the reply is read any longer, so an open stream's outcome is final
+                // now, whether or not its holder ever ends it.
+                if (previous & stream_open_k)
+                    publish_reply_outcome(*exchange, exchange->ended_status != ucall_status_deferred_k
+                                                         ? exchange->ended_status
+                                                         : ucall_status_connection_closed_k);
             }
             exchange = next;
         }

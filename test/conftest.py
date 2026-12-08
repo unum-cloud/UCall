@@ -1,5 +1,5 @@
 """The hooks and fixtures the Python suites share: the report header, the backend sweep, and the
-loopback interfaces, polling threads and unbuffered directories servers need.
+loopback interfaces, polling pools and unbuffered directories servers need.
 
 File: test/conftest.py
 Author: Ash Vardanian
@@ -7,6 +7,7 @@ Date: October 19, 2026
 """
 
 import collections
+import concurrent.futures
 import contextlib
 import enum
 import os
@@ -15,7 +16,6 @@ import random
 import shutil
 import sys
 import tempfile
-import threading
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -115,36 +115,49 @@ def loopback() -> Callable[..., ucall.Interface]:
 
 @pytest.fixture
 def serving() -> Callable[[ucall.Server], contextlib.AbstractContextManager[str]]:
-    """Polls every event loop and drains every pooled batch endpoint on threads of the test's own, yielding the base URL."""
+    """Polls every event loop and drains every pooled batch endpoint on a pool of the test's own, one worker each,
+    yielding the base URL."""
 
     @contextlib.contextmanager
     def serve(server: ucall.Server) -> Iterator[str]:
-        threads = [threading.Thread(target=server.take_calls, args=(loop,)) for loop in range(server.event_loops)]
-        threads += [threading.Thread(target=endpoint.take_batches) for endpoint in server.pooled_batch_endpoints]
-        for thread in threads:
-            thread.start()
-        try:
-            yield f"http://{server.addresses[0]}"
-        finally:
-            server.stop()
-            for thread in threads:
-                thread.join()
+        endpoints = server.pooled_batch_endpoints
+        with concurrent.futures.ThreadPoolExecutor(max_workers=server.event_loops + len(endpoints)) as pool:
+            for loop in range(server.event_loops):
+                pool.submit(server.take_calls, loop)
+            for endpoint in endpoints:
+                pool.submit(server.take_pooled_batches, endpoint)
+            try:
+                yield f"http://{server.addresses[0]}"
+            finally:
+                server.stop()
 
     return serve
 
 
 @pytest.fixture
 def direct_directory(tmp_path: pathlib.Path) -> Iterator[pathlib.Path]:
-    """A directory whose files open with `os.O_DIRECT`: under `UCALL_TEST_DIRECT_DIRECTORY`, else `tmp_path`."""
+    """A directory whose files the event loop reads unbuffered: under `UCALL_TEST_DIRECT_DIRECTORY`, else `tmp_path`.
+
+    The loop switches every file it reads to unbuffered reads, `O_DIRECT` on Linux and FreeBSD and `F_NOCACHE` on
+    macOS, so the probe makes the same switch; Windows reopens the file unbuffered itself, which any disk allows.
+    """
     base = os.environ.get("UCALL_TEST_DIRECT_DIRECTORY")
     directory = pathlib.Path(tempfile.mkdtemp(prefix="ucall-direct-", dir=base)) if base else tmp_path
     probe = directory / "probe.bin"
     probe.write_bytes(bytes(1 << 16))
     try:
-        os.close(os.open(probe, os.O_RDONLY | os.O_DIRECT))
+        direct = os.O_DIRECT if sys.platform.startswith(("linux", "freebsd")) else 0
+        descriptor = os.open(probe, os.O_RDONLY | direct)
+        try:
+            if sys.platform == "darwin":
+                from fcntl import F_NOCACHE, fcntl
+
+                fcntl(descriptor, F_NOCACHE, 1)
+        finally:
+            os.close(descriptor)
     except OSError as error:
         pytest.skip(
-            f"O_DIRECT is refused on this machine at {directory}: {error.strerror}; "
+            f"unbuffered reads are refused on this machine at {directory}: {error.strerror}; "
             "set UCALL_TEST_DIRECT_DIRECTORY to a disk"
         )
     finally:

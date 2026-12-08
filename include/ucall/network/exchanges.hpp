@@ -158,8 +158,19 @@ struct endpoint {
  *  stream, and once the connection left, so the kernel reads none of its memory any longer. A
  *  listing is the loop's promise to look at the exchange once, and survives the exchange's
  *  recycling. The peer left once its connection started closing, well before that connection
- *  left, and from then on nothing waits for the reply. */
-enum exchange_state_t : std::uint32_t { claimed_k = 1, replied_k = 2, detached_k = 4, listed_k = 8, peer_left_k = 16 };
+ *  left, and from then on nothing waits for the reply. Expired while the loop answered a request
+ *  its holder kept past the deadline or a stop, until the holder hands it back, so its record is
+ *  recycled only then. A stream opened once its begin stored the outcome, and whichever of the
+ *  begin and the detach sees the other's bit makes that outcome final. */
+enum exchange_state_t : std::uint32_t {
+    claimed_k = 1,
+    replied_k = 2,
+    detached_k = 4,
+    listed_k = 8,
+    peer_left_k = 16,
+    expired_k = 32,
+    stream_open_k = 64
+};
 
 /** What a streamed body's reader asked of the loop: nothing, to read on with no pull left behind,
  *  or to finish a pull whose view and outcome it published. */
@@ -325,15 +336,15 @@ struct server_exchange : ucall_received_http_request_handle_t {
     /** When the request was dispatched, for batch expiry and latency lines. */
     std::uint64_t arrived {};
 
+    /** When the loop last adopted parts of the open streamed reply, from which its reply deadline
+     *  runs; only the loop writes it. */
+    std::uint64_t progressed {};
+
     /** The status its reply began with, zero before one did. */
     std::uint16_t reply_status {};
 
     /** Reply body bytes, counted later by the event loop, as any thread may reply. */
     std::size_t copied {};
-
-    /** Memory parts its replier queued since the reply began, which keep a stream's end deferred
-     *  until the kernel let go of them; only the replier touches it. */
-    std::size_t memory_parts {};
 
     /** A stream's status line and headers, or a measured reply's head, which a refusal replaces
      *  whole. The loop learns a reply ended by adopting @c end_segment, and only the chunks between
@@ -485,7 +496,8 @@ struct server_exchange : ucall_received_http_request_handle_t {
         /** Queues it for its event loop while listed. */
         replied_link_t replied_link {};
     } shared;
-    static_assert(sizeof(shared_t) == fu::default_alignment_k);
+    static_assert(sizeof(shared_t) == fu::default_alignment_k,
+                  "the loop and the replier share this block, so it fills one line and false-shares nothing");
 };
 
 } // namespace unum::ucall::network

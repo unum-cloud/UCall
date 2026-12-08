@@ -63,7 +63,8 @@ struct client_options_t {
     /** The largest response a call buffers; zero takes the largest receive buffer. */
     std::size_t max_response_bytes = 0;
 
-    /** A server whose event loop drives this client, polled on that loop's thread only. */
+    /** A server whose event loop drives this client, polled on that loop's thread only; destroy
+     *  the client before it. */
     server_t const* server = nullptr;
 
     /** Which of @c server's event loops. */

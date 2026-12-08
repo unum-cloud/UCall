@@ -25,16 +25,15 @@ static int bind_keyword(char const* verb, PyObject* name, PyObject* value, Py_ss
     return 0;
 }
 
-/** Binds positional values, refusing more than @p positional_max of them. */
-static int bind_positional(char const* verb, PyObject* const* values, Py_ssize_t values_count,
-                           Py_ssize_t positional_max, ucall_py_argument_t const* arguments, size_t count) {
+/** Empties every slot, refusing past @p positional_max positional values the caller binds. */
+static int check_positional(char const* verb, Py_ssize_t values_count, Py_ssize_t positional_max,
+                            ucall_py_argument_t const* arguments, size_t count) {
     if (values_count > positional_max) {
         PyErr_Format(PyExc_TypeError, "%s() takes at most %zd positional arguments, received %zd", verb, positional_max,
                      values_count);
         return -1;
     }
     for (size_t position = 0; position != count; ++position) *arguments[position].value = NULL;
-    for (Py_ssize_t position = 0; position != values_count; ++position) *arguments[position].value = values[position];
     return 0;
 }
 
@@ -51,10 +50,12 @@ int ucall_py_parse_fast(char const* verb, PyObject* const* values, Py_ssize_t va
                         Py_ssize_t required, Py_ssize_t positional_max, ucall_py_argument_t const* arguments,
                         size_t count) {
     Py_ssize_t const positional_count = PyVectorcall_NARGS(values_count);
-    if (bind_positional(verb, values, positional_count, positional_max, arguments, count) != 0) return -1;
-    Py_ssize_t const names_count = names ? PyTuple_GET_SIZE(names) : 0;
+    if (check_positional(verb, positional_count, positional_max, arguments, count) != 0) return -1;
+    for (Py_ssize_t position = 0; position != positional_count; ++position)
+        *arguments[position].value = values[position];
+    Py_ssize_t const names_count = names ? PyTuple_Size(names) : 0;
     for (Py_ssize_t index = 0; index != names_count; ++index)
-        if (bind_keyword(verb, PyTuple_GET_ITEM(names, index), values[positional_count + index], required, arguments,
+        if (bind_keyword(verb, PyTuple_GetItem(names, index), values[positional_count + index], required, arguments,
                          count) != 0)
             return -1;
     return check_required(verb, required, arguments);
@@ -62,9 +63,10 @@ int ucall_py_parse_fast(char const* verb, PyObject* const* values, Py_ssize_t va
 
 int ucall_py_parse_tuple(char const* verb, PyObject* positional, PyObject* keywords, Py_ssize_t required,
                          Py_ssize_t positional_max, ucall_py_argument_t const* arguments, size_t count) {
-    Py_ssize_t const positional_count = positional ? PyTuple_GET_SIZE(positional) : 0;
-    PyObject* const* const values = positional_count ? &PyTuple_GET_ITEM(positional, 0) : NULL;
-    if (bind_positional(verb, values, positional_count, positional_max, arguments, count) != 0) return -1;
+    Py_ssize_t const positional_count = positional ? PyTuple_Size(positional) : 0;
+    if (check_positional(verb, positional_count, positional_max, arguments, count) != 0) return -1;
+    for (Py_ssize_t position = 0; position != positional_count; ++position)
+        *arguments[position].value = PyTuple_GetItem(positional, position);
     Py_ssize_t cursor = 0;
     PyObject *name = NULL, *value = NULL;
     while (keywords && PyDict_Next(keywords, &cursor, &name, &value))
@@ -75,7 +77,9 @@ int ucall_py_parse_tuple(char const* verb, PyObject* positional, PyObject* keywo
 int ucall_py_size_from_object(PyObject* object, char const* field, size_t* output) {
     if (!object) return 0;
     if (!PyLong_Check(object)) {
-        PyErr_Format(PyExc_TypeError, "'%s' must be a non-negative int, got %s", field, Py_TYPE(object)->tp_name);
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(object));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'%s' must be a non-negative int, got %U", field, type_name);
+        Py_XDECREF(type_name);
         return -1;
     }
     size_t const value = PyLong_AsSize_t(object);
@@ -94,20 +98,22 @@ int ucall_py_text_from_object(PyObject* object, char const* field, ucall_bytes_v
         return 0;
     }
     if (PyBytes_Check(object)) {
-        view->data = (ucall_byte_t const*)PyBytes_AS_STRING(object);
-        view->length = (size_t)PyBytes_GET_SIZE(object);
+        view->data = (ucall_byte_t const*)PyBytes_AsString(object);
+        view->length = (size_t)PyBytes_Size(object);
         return 0;
     }
-    PyErr_Format(PyExc_TypeError, "'%s' must be str or bytes, got %s", field, Py_TYPE(object)->tp_name);
+    PyObject* const type_name = ucall_py_type_name(Py_TYPE(object));
+    if (type_name) PyErr_Format(PyExc_TypeError, "'%s' must be str or bytes, got %U", field, type_name);
+    Py_XDECREF(type_name);
     return -1;
 }
 
 int ucall_py_key_from_object(PyObject* object, char const* field, ucall_noise_key_t key) {
-    if (!PyBytes_Check(object) || PyBytes_GET_SIZE(object) != (Py_ssize_t)sizeof(ucall_noise_key_t)) {
+    if (!PyBytes_Check(object) || PyBytes_Size(object) != (Py_ssize_t)sizeof(ucall_noise_key_t)) {
         PyErr_Format(PyExc_ValueError, "'%s' must be %zu bytes", field, sizeof(ucall_noise_key_t));
         return -1;
     }
-    memcpy(key, PyBytes_AS_STRING(object), sizeof(ucall_noise_key_t));
+    memcpy(key, PyBytes_AsString(object), sizeof(ucall_noise_key_t));
     return 0;
 }
 
@@ -123,9 +129,10 @@ int ucall_py_header_lines_from_object(PyObject* object, ucall_py_header_lines_t*
     lines->views = NULL;
     lines->count = 0;
     if (!object) return 0;
-    lines->sequence = PySequence_Fast(object, "'headers' must be a sequence of \"name: value\" lines");
+    // A snapshot, so the caller mutating its list cannot free a line the views still read.
+    lines->sequence = PySequence_Tuple(object);
     if (!lines->sequence) return -1;
-    Py_ssize_t const count = PySequence_Fast_GET_SIZE(lines->sequence);
+    Py_ssize_t const count = PyTuple_Size(lines->sequence);
     if (!count) return 0;
     lines->views = PyMem_Calloc((size_t)count, sizeof(ucall_bytes_view_t));
     if (!lines->views) {
@@ -135,12 +142,25 @@ int ucall_py_header_lines_from_object(PyObject* object, ucall_py_header_lines_t*
     }
     lines->count = (size_t)count;
     for (Py_ssize_t index = 0; index != count; ++index)
-        if (ucall_py_text_from_object(PySequence_Fast_GET_ITEM(lines->sequence, index), "headers",
-                                      &lines->views[index]) != 0) {
+        if (ucall_py_text_from_object(PyTuple_GetItem(lines->sequence, index), "headers", &lines->views[index]) != 0) {
             ucall_py_header_lines_release(lines);
             return -1;
         }
     return 0;
+}
+
+PyObject* ucall_py_type_name(PyTypeObject* type) {
+    PyObject* const qualname = PyType_GetQualName(type);
+    if (!qualname) return NULL;
+    PyObject* const module = PyObject_GetAttrString((PyObject*)type, "__module__");
+    if (!module) PyErr_Clear();
+    PyObject* const name = module && PyUnicode_Check(module) &&
+                                   PyUnicode_CompareWithASCIIString(module, "builtins") != 0
+                               ? PyUnicode_FromFormat("%U.%U", module, qualname)
+                               : Py_NewRef(qualname);
+    Py_XDECREF(module);
+    Py_DECREF(qualname);
+    return name;
 }
 
 PyObject* ucall_py_text_to_object(ucall_bytes_view_t view) {
@@ -163,23 +183,19 @@ static char const* enum_spelling(ucall_py_enum_mirror_t const* mirror, long valu
     return strcmp(spelled, "unrecognized") == 0 ? NULL : spelled;
 }
 
-/** Writes the member name of @p spelled to @p member, "out-of-memory" becoming "OUT_OF_MEMORY". */
-static void enum_member_name(char const* spelled, char* member, size_t capacity) {
-    size_t length = 0;
-    for (; spelled[length] && length + 1 != capacity; ++length) {
-        char const letter = spelled[length];
-        member[length] = letter == '-' ? '_' : letter >= 'a' && letter <= 'z' ? (char)(letter - 'a' + 'A') : letter;
-    }
-    member[length] = '\0';
-}
-
 static int enum_register(PyObject* module, PyObject* int_enum, PyObject* keywords, ucall_py_enum_mirror_t* mirror) {
     PyObject* members = PyDict_New();
     for (long value = mirror->first; members && value <= mirror->last; ++value) {
         char const* const spelled = enum_spelling(mirror, value);
         if (!spelled) continue;
+        // The member name upper-cases the C spelling, "out-of-memory" becoming "OUT_OF_MEMORY"
         char member[32];
-        enum_member_name(spelled, member, sizeof(member));
+        size_t length = 0;
+        for (; spelled[length] && length + 1 != sizeof(member); ++length) {
+            char const letter = spelled[length];
+            member[length] = letter == '-' ? '_' : letter >= 'a' && letter <= 'z' ? (char)(letter - 'a' + 'A') : letter;
+        }
+        member[length] = '\0';
         PyObject* const number = PyLong_FromLong(value);
         if (!number || PyDict_SetItemString(members, member, number) != 0) Py_CLEAR(members);
         Py_XDECREF(number);
@@ -213,37 +229,17 @@ int ucall_py_enums_register(PyObject* module) {
 
 int ucall_py_enum_from_object(PyObject* object, char const* field, ucall_py_enum_mirror_t const* mirror, int* value) {
     if (!object) return 0;
-    PyObject* named = NULL;
-    if (PyUnicode_Check(object)) {
-        char const* const spelled = PyUnicode_AsUTF8(object);
-        if (!spelled) return -1;
-        char member[32];
-        enum_member_name(spelled, member, sizeof(member));
-        PyObject* const key = PyUnicode_FromString(member);
-        named = key ? PyObject_GetItem(mirror->type, key) : NULL;
-        Py_XDECREF(key);
-        if (!named) {
-            if (PyErr_ExceptionMatches(PyExc_KeyError)) {
-                PyErr_Clear();
-                PyErr_Format(PyExc_ValueError, "'%s' takes a ucall.%s, and %R names none", field, mirror->name, object);
-            }
-            return -1;
-        }
-        object = named;
-    }
     if (!PyLong_Check(object) || PyBool_Check(object)) {
-        Py_XDECREF(named);
-        PyErr_Format(PyExc_TypeError, "'%s' takes a ucall.%s, got %s", field, mirror->name, Py_TYPE(object)->tp_name);
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(object));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'%s' takes a ucall.%s, got %U", field, mirror->name, type_name);
+        Py_XDECREF(type_name);
         return -1;
     }
     int overflow = 0;
     long const read = PyLong_AsLongAndOverflow(object, &overflow);
-    Py_XDECREF(named);
     if (read == -1 && PyErr_Occurred()) return -1;
-    if (overflow || !enum_spelling(mirror, read)) {
-        PyErr_Format(PyExc_ValueError, "'%s' takes a ucall.%s, and %ld is none", field, mirror->name, read);
-        return -1;
-    }
+    if (overflow || read < INT_MIN || read > INT_MAX)
+        return PyErr_Format(PyExc_OverflowError, "the '%s' option is past a C int", field), -1;
     *value = (int)read;
     return 0;
 }
@@ -251,9 +247,19 @@ int ucall_py_enum_from_object(PyObject* object, char const* field, ucall_py_enum
 PyObject* ucall_py_enum_to_object(ucall_py_enum_mirror_t const* mirror, long value) {
     PyObject* const number = PyLong_FromLong(value);
     if (!number || !enum_spelling(mirror, value)) return number;
-    PyObject* const member = PyObject_CallOneArg(mirror->type, number);
+    PyObject* const member = PyObject_Vectorcall(mirror->type, &number, 1, NULL);
     Py_DECREF(number);
     return member;
+}
+
+int ucall_py_class_from_object(PyObject* object, char const* field, ucall_py_enum_mirror_t const* classes, int* value) {
+    *value = 0;
+    if (!object || object == Py_None) return 0;
+    return ucall_py_enum_from_object(object, field, classes, value);
+}
+
+PyObject* ucall_py_class_to_object(ucall_py_enum_mirror_t const* classes, int value) {
+    return value ? ucall_py_enum_to_object(classes, value) : Py_NewRef(Py_None);
 }
 
 PyObject* ucall_py_raise_status(ucall_status_t status, char const* message) {
@@ -307,46 +313,15 @@ int ucall_py_log_from_objects(PyObject* callback, PyObject* level, PyObject* for
         return -1;
     if (callback == Py_None) callback = NULL;
     if (callback && !PyCallable_Check(callback)) {
-        PyErr_Format(PyExc_TypeError, "'log' must be callable, got %s", Py_TYPE(callback)->tp_name);
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(callback));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'log' must be callable, got %U", type_name);
+        Py_XDECREF(type_name);
         return -1;
     }
-    if (callback)
-        *log = (ucall_log_t) {ucall_py_log, callback, (ucall_log_format_t)format_value, (ucall_log_level_t)level_value};
+    // Written even without a callback, so the library refuses a level or a format it lacks.
+    *log = (ucall_log_t) {callback ? ucall_py_log : NULL, callback, (ucall_log_format_t)format_value,
+                          (ucall_log_level_t)level_value};
     return 0;
-}
-
-static char const doc_status_from_name[] =                             //
-    "from_name(name, /)\n"                                             //
-    "\n"                                                               //
-    "The `Status` spelled `name`, as `ucall_status_name` spells it.\n" //
-    "\n"                                                               //
-    "Raises:\n"                                                        //
-    "  ValueError: No status is spelled `name`.\n"                     //
-    "\n"                                                               //
-    "Example:\n"                                                       //
-    "  >>> ucall.Status.from_name(\"out-of-memory\")\n"                //
-    "  <Status.OUT_OF_MEMORY: 2>";
-
-static PyObject* api_status_from_name([[maybe_unused]] PyObject* type, PyObject* name) {
-    Py_ssize_t length = 0;
-    char const* const spelled = PyUnicode_AsUTF8AndSize(name, &length);
-    if (!spelled) return NULL;
-    ucall_status_t status = ucall_status_success_k;
-    if (ucall_status_from_name((ucall_bytes_view_t) {(ucall_byte_t const*)spelled, (size_t)length}, &status) !=
-        ucall_status_success_k)
-        return PyErr_Format(PyExc_ValueError, "no ucall.Status is spelled %R", name);
-    return ucall_py_enum_to_object(&ucall_py_status_enum, (long)status);
-}
-
-static PyMethodDef status_from_name_method = {"from_name", api_status_from_name, METH_O | METH_CLASS,
-                                              doc_status_from_name};
-
-/** Gives the @c Status mirror its @c from_name class method. */
-static int status_methods_register(void) {
-    PyObject* const method = PyDescr_NewClassMethod((PyTypeObject*)ucall_py_status_enum.type, &status_from_name_method);
-    int const added = method ? PyObject_SetAttrString(ucall_py_status_enum.type, "from_name", method) : -1;
-    Py_XDECREF(method);
-    return added;
 }
 
 #pragma endregion Enums and Errors
@@ -373,60 +348,63 @@ static PyMethodDef module_methods[] = {
 
 PyObject* ucall_py_json_dumps = NULL;
 
-static char const doc_module[] =                                                                      //
-    "Native HTTP and Noise networking with caller-owned polling and request batching.\n"              //
-    "\n"                                                                                              //
-    "A `Server` answers on one or more `Interface`s, and a `Client` calls other servers. Neither\n"   //
-    "starts a thread: the application polls each event loop with `Server.take_calls`, drains each\n"  //
-    "`PooledBatchEndpoint` with `take_batches`, and drives each `Client` from the thread that made\n" //
-    "it. Handlers registered with `Server.get` and its siblings bind typed parameters from the\n"     //
-    "path, the query and a JSON body, and what they return becomes the reply.\n"                      //
-    "\n"                                                                                              //
-    "Example:\n"                                                                                      //
-    "  >>> import threading, ucall\n"                                                                 //
-    "  >>> server = ucall.Server(ucall.Interface(\"127.0.0.1:0\"))\n"                                 //
-    "  >>> @server.get(\"/sum\")\n"                                                                   //
-    "  ... def sum(a: int, b: int):\n"                                                                //
-    "  ...     return a + b\n"                                                                        //
-    "  >>> thread = threading.Thread(target=server.run)\n"                                            //
-    "  >>> thread.start()\n"                                                                          //
-    "  >>> client = ucall.Client(max_concurrent_connections=1)\n"                                     //
-    "  >>> bytes(client.get(f\"http://{server.addresses[0]}/sum?a=1&b=2\").body)\n"                   //
-    "  b'3'\n"                                                                                        //
-    "  >>> server.stop()\n"                                                                           //
-    "  >>> thread.join()";
+static char const doc_module[] =                                                                         //
+    "Native HTTP and Noise networking with caller-owned polling and request batching.\n"                 //
+    "\n"                                                                                                 //
+    "A `Server` answers on one or more `Interface`s, and a `Client` calls other servers. Neither\n"      //
+    "starts a thread: the application polls each event loop with `Server.take_calls`, drains each\n"     //
+    "`PooledBatchEndpoint` with `Server.take_pooled_batches`, and drives each `Client` from the\n"       //
+    "thread that made it. Handlers registered with `Server.get` and its siblings bind typed\n"           //
+    "parameters from the path, the query and a JSON body, and what they return becomes the reply.\n"     //
+    "\n"                                                                                                 //
+    "Example:\n"                                                                                         //
+    "  >>> import concurrent.futures, ucall\n"                                                           //
+    "  >>> server = ucall.Server(ucall.Interface(\"127.0.0.1:0\"))\n"                                    //
+    "  >>> @server.get(\"/sum\")\n"                                                                      //
+    "  ... def sum(a: int, b: int):\n"                                                                   //
+    "  ...     return a + b\n"                                                                           //
+    "  >>> with concurrent.futures.ThreadPoolExecutor(max_workers=server.event_loops) as pool:\n"        //
+    "  ...     polling = [pool.submit(server.take_calls, loop) for loop in range(server.event_loops)]\n" //
+    "  ...     client = ucall.Client(max_concurrent_connections=1)\n"                                    //
+    "  ...     print(bytes(client.get(f\"http://{server.addresses[0]}/sum?a=1&b=2\").body))\n"           //
+    "  ...     server.stop()\n"                                                                          //
+    "  b'3'";
 
-/** Every type the module readies and its name there; a nameless row stays internal. */
+/** Every type the module makes and its name there; a nameless row stays internal. */
 static struct {
 
     /** The attribute the type answers to on the module, or NULL to leave it unnamed. */
     char const* name;
 
-    /** The type to ready. */
-    PyTypeObject* type;
+    /** Where the type lands once made. */
+    PyTypeObject** type;
+
+    /** What the type is made from. */
+    PyType_Spec* spec;
+
+    /** The base class, or NULL for @c object. */
+    PyObject** base;
 } const module_types[] = {
-    {"Error", &ErrorType},
-    {"Interface", &InterfaceType},
-    {"Metrics", &MetricsType},
-    {"Server", &ServerType},
-    {"Request", &RequestType},
-    {"DetachedRequest", &DetachedRequestType},
-    {"RequestPart", &RequestPartType},
-    {"BodyChunks", &BodyChunksType},
-    {"File", &FileType},
-    {"Path", &PathType},
-    {"Memory", &MemoryType},
-    {"Deferred", &DeferredType},
-    {"ReplyStream", &ReplyStreamType},
-    {"PooledBatchEndpoint", &PooledBatchEndpointType},
-    {"LocalBatchEndpoint", &LocalBatchEndpointType},
-    {"Client", &ClientType},
-    {"Completed", &CompletedType},
-    {"Response", &ResponseType},
-    {"ResponseBodyChunks", &ResponseBodyChunksType},
-    {NULL, &EndpointType},
-    {NULL, &RequestBytesType},
-    {NULL, &ResponseBytesType},
+    {"Error", &ErrorType, &ErrorSpec, &PyExc_RuntimeError},
+    {"Interface", &InterfaceType, &InterfaceSpec, NULL},
+    {"Metrics", &MetricsType, &MetricsSpec, NULL},
+    {"Server", &ServerType, &ServerSpec, NULL},
+    {"Request", &RequestType, &RequestSpec, NULL},
+    {"RequestPart", &RequestPartType, &RequestPartSpec, NULL},
+    {"BodyChunks", &BodyChunksType, &BodyChunksSpec, NULL},
+    {"File", &FileType, &FileSpec, NULL},
+    {"Path", &PathType, &PathSpec, NULL},
+    {"Memory", &MemoryType, &MemorySpec, NULL},
+    {"Deferred", &DeferredType, &DeferredSpec, NULL},
+    {"PooledBatchEndpoint", &PooledBatchEndpointType, &PooledBatchEndpointSpec, NULL},
+    {"LocalBatchEndpoint", &LocalBatchEndpointType, &LocalBatchEndpointSpec, NULL},
+    {"Client", &ClientType, &ClientSpec, NULL},
+    {"Completed", &CompletedType, &CompletedSpec, NULL},
+    {"Response", &ResponseType, &ResponseSpec, NULL},
+    {"ResponseBodyChunks", &ResponseBodyChunksType, &ResponseBodyChunksSpec, NULL},
+    {NULL, &EndpointType, &EndpointSpec, NULL},
+    {NULL, &RequestBytesType, &RequestBytesSpec, NULL},
+    {NULL, &ResponseBytesType, &ResponseBytesSpec, NULL},
 };
 
 /** The module, named as the extension is built, so @c lib.__name__ agrees with its file. */
@@ -447,26 +425,26 @@ static int json_import(void) {
 }
 
 PyMODINIT_FUNC PyInit_lib(void) {
-    ErrorType.tp_base = (PyTypeObject*)PyExc_RuntimeError;
-    size_t const types_count = sizeof(module_types) / sizeof(module_types[0]);
-    for (size_t type_index = 0; type_index != types_count; ++type_index)
-        if (PyType_Ready(module_types[type_index].type) < 0) return NULL;
     if (json_import() != 0) return NULL;
 
     PyObject* const module = PyModule_Create(&module_definition);
     if (!module) return NULL;
     // Module-level objects are written here, before anyone imports the module, and only read after.
     if (ucall_py_module_without_lock(module) < 0) goto failed;
-    if (ucall_py_enums_register(module) < 0 || status_methods_register() < 0 || ucall_py_errors_register(module) < 0 ||
+    for (size_t type_index = 0; type_index != sizeof(module_types) / sizeof(module_types[0]); ++type_index) {
+        PyObject** const base = module_types[type_index].base;
+        PyObject* const type = PyType_FromModuleAndSpec(module, module_types[type_index].spec, base ? *base : NULL);
+        if (!type) goto failed;
+        *module_types[type_index].type = (PyTypeObject*)type;
+        char const* const name = module_types[type_index].name;
+        if (name && PyModule_AddObjectRef(module, name, type) < 0) goto failed;
+    }
+    if (ucall_py_enums_register(module) < 0 || ucall_py_errors_register(module) < 0 ||
         PyModule_AddFunctions(module, ucall_py_noise_methods) < 0 ||
         PyModule_AddFunctions(module, module_methods) < 0 ||
         PyModule_AddStringConstant(module, "__version__", ucall_version_name()) < 0 ||
         PyModule_AddStringConstant(module, "DEFAULT_ADDRESS", ucall_py_default_address_k) < 0)
         goto failed;
-    for (size_t type_index = 0; type_index != types_count; ++type_index) {
-        char const* const name = module_types[type_index].name;
-        if (name && PyModule_AddObjectRef(module, name, (PyObject*)module_types[type_index].type) < 0) goto failed;
-    }
     return module;
 
 failed:

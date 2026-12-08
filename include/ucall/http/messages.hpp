@@ -511,7 +511,7 @@ struct received_response_t : ucall_received_http_response_handle_t {
 /** The text a byte vector holds, pointing into it. */
 template <typename element_type_, typename allocator_type_>
 std::string_view text_view(st::vector<element_type_, allocator_type_> const& bytes) noexcept {
-    static_assert(sizeof(element_type_) == 1);
+    static_assert(sizeof(element_type_) == 1, "the vector's bytes are read as text, one character per element");
     return text_view(bytes_of(bytes.data(), bytes.size()));
 }
 
@@ -770,13 +770,15 @@ struct messages {
      *  @p message, noting the fields seen so far: complete, or why a repeated or malformed field
      *  refuses the head. */
     static http_parse_t http_header_field(std::string_view name, std::string_view value, std::string_view version,
-                                          http_message_t& message, bool& has_length, bool& has_transfer, bool& has_host,
-                                          bool& has_close) noexcept {
+                                          http_message_t& message, bool& has_length, bool& length_overflow,
+                                          bool& has_transfer, bool& has_host, bool& has_close) noexcept {
         if (equal(name, "content-length")) {
             if (has_length || value.empty()) return http_parse_t::malformed_k;
             auto result = std::from_chars(value.data(), value.data() + value.size(), message.content_length);
-            if (result.ec != std::errc {} || result.ptr != value.data() + value.size())
+            if (result.ptr != value.data() + value.size() ||
+                (result.ec != std::errc {} && result.ec != std::errc::result_out_of_range))
                 return http_parse_t::malformed_k;
+            length_overflow = result.ec == std::errc::result_out_of_range;
             has_length = true;
         }
         else if (equal(name, "transfer-encoding")) {
@@ -845,7 +847,7 @@ struct messages {
                 return http_parse_t::malformed_k;
             if (version != "HTTP/1.1" && version != "HTTP/1.0") return http_parse_t::unsupported_version_k;
             message.connection = version == "HTTP/1.1" ? http_connection_t::keep_alive_k : http_connection_t::close_k;
-            bool has_length = false, has_transfer = false, has_host = false, has_close = false;
+            bool has_length = false, length_overflow = false, has_transfer = false, has_host = false, has_close = false;
             std::size_t start = first_end + 2;
             while (start < end) {
                 auto line_end = find(text, "\r\n", start), colon = find(text, ':', start);
@@ -860,7 +862,7 @@ struct messages {
                     lowercase_ascii(
                         {reinterpret_cast<char*>(bytes.data()) + (value.data() - text.data()), value.size()});
                 if (http_parse_t const applied = http_header_field(name, value, version, message, has_length,
-                                                                   has_transfer, has_host, has_close);
+                                                                   length_overflow, has_transfer, has_host, has_close);
                     applied != http_parse_t::complete_k)
                     return applied;
                 start = line_end + 2;
@@ -870,12 +872,18 @@ struct messages {
             // RFC 9112 6.1: a 1.0 hop between would not decode chunks, so the framing is faulty.
             if (has_transfer && version == "HTTP/1.0") return http_parse_t::malformed_k;
             if (role == http_role_t::request_k && version == "HTTP/1.1" && !has_host) return http_parse_t::malformed_k;
-            message.headers_length = end + 4;
-            message.cursor = message.headers_length;
-            message.framing = has_transfer ? http_framing_t::chunked_k : http_framing_t::length_k;
             bool const bodiless = role == http_role_t::head_response_k ||
                                   (message.status >= 100 && message.status < 200) || message.status == 204 ||
                                   message.status == 304;
+            std::size_t const head_length = end + 4;
+            // Refuse an unrepresentable length before recording `headers_length`, so streamed paths
+            // never dispatch it.
+            if (!bodiless && !has_transfer && has_length &&
+                (length_overflow || message.content_length > (std::numeric_limits<std::size_t>::max)() - head_length))
+                return http_parse_t::overflow_k;
+            message.headers_length = head_length;
+            message.cursor = message.headers_length;
+            message.framing = has_transfer ? http_framing_t::chunked_k : http_framing_t::length_k;
             if (bodiless) {
                 message.framing = http_framing_t::length_k;
                 message.content_length = 0;
@@ -1003,7 +1011,7 @@ struct messages {
     template <typename element_type_, typename allocator_type_>
     [[nodiscard]] static ucall_status_t append_text(st::vector<element_type_, allocator_type_>& bytes,
                                                     std::initializer_list<std::string_view> texts) noexcept {
-        static_assert(sizeof(element_type_) == 1);
+        static_assert(sizeof(element_type_) == 1, "texts are copied in byte for byte, one character per element");
         std::size_t offset = bytes.size(), length = offset;
         for (std::string_view const text : texts) {
             if (text.size() > (std::numeric_limits<std::size_t>::max)() - length) return ucall_status_overflow_k;

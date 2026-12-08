@@ -411,8 +411,9 @@ pub enum PercentMode {
     Query,
 }
 
-/// Decodes the `%XX` escapes of `encoded`, like a [`Request::query`](crate::Request::query) value,
-/// and `+` as a space in [`PercentMode::Query`].
+/// Decodes the `%XX` escapes of `encoded`, like a value
+/// [`Server::request_query_parameter`](crate::Server::request_query_parameter) reads, and `+` as
+/// a space in [`PercentMode::Query`].
 ///
 /// Fails with [`Status::InvalidArgument`] on a `%` without two hexadecimal digits.
 ///
@@ -914,7 +915,7 @@ unsafe extern "C" fn authorize_trampoline<F: Fn(&NoiseKey) -> bool + Sync>(
 }
 
 /// When a body is handed over: once it is buffered, or at headers time, with the body pulled
-/// through [`DetachedRequest::body_chunk`](crate::DetachedRequest::body_chunk) on a server and
+/// through [`Server::request_body_chunk`](crate::Server::request_body_chunk) on a server and
 /// [`Response::body_chunk`](crate::Response::body_chunk) on a client.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
 pub enum BodyDelivery {

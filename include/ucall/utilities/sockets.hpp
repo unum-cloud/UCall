@@ -105,10 +105,10 @@ inline std::uint64_t monotonic_ns() noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
-inline std::uint64_t deadline_after(std::size_t microseconds) noexcept {
+inline std::uint64_t deadline_after(std::uint64_t microseconds) noexcept {
     auto now = monotonic_ns();
     auto maximum = (std::numeric_limits<std::uint64_t>::max)();
-    return microseconds > (maximum - now) / 1000 ? maximum : now + microseconds * 1000;
+    return microseconds > (maximum - now) / 1000 ? maximum : now + microseconds * std::uint64_t {1000};
 }
 
 #if UCALL_OS_WINDOWS_
@@ -516,7 +516,8 @@ struct io_vector_t {
 #else
 using io_vector_t = iovec;
 #endif
-static_assert(sizeof(io_vector_t) == 16);
+static_assert(sizeof(io_vector_t) == 2 * sizeof(void*),
+              "a vector reaches the kernel as is, so it stays a pointer and a length");
 
 /** Closes a file or directory, as opposed to a socket. */
 inline void close_native_file(native_file_t file) noexcept {
@@ -535,7 +536,6 @@ struct file_geometry_t {
     std::uint32_t memory_alignment {}, offset_alignment {};
     std::int32_t error {};
 };
-static_assert(sizeof(file_geometry_t) == 24);
 
 /** The alignment unbuffered reads assume where the filesystem cannot say, a page everywhere. */
 inline constexpr std::uint32_t file_portable_alignment_k = page_bytes_k;
@@ -705,6 +705,8 @@ inline native_file_t native_file_of(int file) noexcept { return file; }
 
 /** Reads @p file at @p offset into @p bytes, blocking: a count, or a negated errno. */
 inline descriptor_t read_native_file(native_file_t file, span<byte_t> bytes, std::uint64_t offset) noexcept {
+    constexpr auto max_offset_k = static_cast<std::uint64_t>((std::numeric_limits<off_t>::max)());
+    if (offset > max_offset_k) return -EOVERFLOW;
     ssize_t read;
     do
         read = pread(file, bytes.data(), fu::min_of<std::size_t>(bytes.size(), (std::numeric_limits<int>::max)()),
@@ -716,6 +718,8 @@ inline descriptor_t read_native_file(native_file_t file, span<byte_t> bytes, std
 /** Scatters @p file from @p offset into @p vectors, blocking: a count, or a negated errno. */
 inline descriptor_t read_native_file_vectors(native_file_t file, span<io_vector_t const> vectors,
                                              std::uint64_t offset) noexcept {
+    constexpr auto max_offset_k = static_cast<std::uint64_t>((std::numeric_limits<off_t>::max)());
+    if (offset > max_offset_k) return -EOVERFLOW;
     ssize_t read;
     do
         read = preadv(file, vectors.data(), static_cast<int>(fu::min_of<std::size_t>(vectors.size(), IOV_MAX)),

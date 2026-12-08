@@ -36,6 +36,7 @@ using tunnel::x25519_derive_public;
 using utilities::allocate_unique;
 using utilities::allocator_delete;
 using utilities::bytes_view;
+using utilities::close_native_file;
 using utilities::current_polling_thread;
 using utilities::datagram_open;
 using utilities::deadline_after;
@@ -84,6 +85,7 @@ struct server : ucall_server_handle_t {
     using owner = typename network_t::template owner<value_type_>;
     template <typename value_type_>
     using atomic_ref = typename network_t::template atomic_ref<value_type_>;
+    using lifetime_call_t = lifetime_call<waiter_t, atomic_ref>;
 
     /** The comb every handshake derives its ephemeral key from, built once at init. */
     x25519_fixed_base_t fixed_base {};
@@ -134,8 +136,9 @@ struct server : ucall_server_handle_t {
     /** Event loops retired for good; once all are, a drained server takes no more deposits. */
     std::uint32_t retired_event_loops {};
 
-    /** Set by the first poll, after which registrations refuse; apart from what dispatch reads. */
-    alignas(fu::default_alignment_k) std::uint32_t polling_started {};
+    /** Open, held by the one registration running, or closed for good by the first loop to open
+     *  or the first stop; apart from what dispatch reads. */
+    alignas(fu::default_alignment_k) registration_t registration {};
 
     /** The metric prefix then every tag, back to back, as the resolved configuration views. */
     vector<char> metrics_text {};
@@ -287,7 +290,8 @@ struct server : ucall_server_handle_t {
         if (arguments->server) *arguments->server = nullptr;
         auto* requested = arguments->options;
         if (!arguments->outcome || !arguments->server || !requested || !requested->interfaces ||
-            !requested->interfaces_count) {
+            !requested->interfaces_count || !formatting_t::backend_valid(requested->backend) ||
+            !formatting_t::log_valid(requested->log)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -544,11 +548,14 @@ struct server : ucall_server_handle_t {
         server->config.metrics_tags = server->metrics_tag_views.data();
         if (!server->config.metrics_sample_rate) server->config.metrics_sample_rate = 1.f;
         if (!server->config.metrics_interval_microseconds) server->config.metrics_interval_microseconds = 1'000'000;
+        if (!server->config.reply_timeout_microseconds)
+            server->config.reply_timeout_microseconds = reply_timeout_microseconds_default_k;
         if (arguments->resolved) *arguments->resolved = server->config;
         // The caller's own views end with this call, so the kept copies let go of them.
         server->config.metrics_address = {};
         for (auto& settings : server->resolved) settings.listen_descriptor = nullptr;
         server->api = &server_api_k;
+        server->options = &server->config;
         char digits[std::numeric_limits<std::size_t>::digits10 + 1];
         for (auto const& network_interface : server->network_interfaces)
             formatting_t::log_line(server->config.log, ucall_log_level_info_k, "serving",
@@ -559,14 +566,111 @@ struct server : ucall_server_handle_t {
         publish<atomic_ref>(arguments->outcome, ucall_status_success_k);
     }
 
+    /** Advances @p server one stage unless that passes @p last, and wakes every polling owner. */
+    static void advance_stage(server_t& server, server_stage_t last) noexcept {
+        // Waking the batch owners walks the batch endpoints, which no registration may grow after.
+        close_registration(server);
+        atomic_ref<std::uint32_t> {server.stage}.fetch_add_if_at_most(1, std::to_underlying(last),
+                                                                      std::memory_order_release);
+        for (auto& event_loop : server.event_loops) event_loop->notify();
+        for (auto* endpoint : server.batch_endpoints) endpoint->wake.notify();
+    }
+
     /** The first stop drains, letting the replies in flight finish; any later one cuts them. */
     static void server_stop(ucall_server_t handle) noexcept {
         if (!handle) return;
         auto& server = *static_cast<server_t*>(handle);
-        atomic_ref<std::uint32_t> {server.stage}.fetch_add_if_at_most(1, std::to_underlying(server_stage_t::cutting_k),
-                                                                      std::memory_order_release);
-        for (auto& event_loop : server.event_loops) event_loop->notify();
-        for (auto* endpoint : server.batch_endpoints) endpoint->wake.notify();
+        advance_stage(server, server_stage_t::cutting_k);
+    }
+
+    /** Drains: each loop answers the requests it handed out, then retires, polled here once no take
+     *  on another thread polls it, or on that thread's next take where only it may enter the ring,
+     *  and no retired loop opens again. Then refuses later statistics, registrations and binds,
+     *  waits out those inside and the loops still open, and releases what the loops and the server
+     *  hold at once. */
+    static void server_close(ucall_server_t handle) noexcept {
+        auto& server = *static_cast<server_t*>(handle);
+        // The drain counts as a call, so a concurrent close releases only once it returned.
+        if (lifetime_call_t const draining {server.lifetime}; draining.entered()) {
+            advance_stage(server, server_stage_t::draining_k);
+            retire_event_loops(server);
+        }
+        if (!server.lifetime.template close<waiter_t, atomic_ref>()) return;
+        release_server(server);
+        server.lifetime.template settle<waiter_t, atomic_ref>();
+    }
+
+    /** Polls each loop of a stopping @p server until it retires, after any take polling it on
+     *  another thread returned; a loop never opened retires at once. While the server drains, a
+     *  ring only another thread may enter is never claimed, so that thread's takes go on and retire
+     *  it, which the lifetime close waits for; a cut, as every free makes, polls it here too. */
+    static void retire_event_loops(server_t& server) noexcept {
+        // Only a single-issuer backend's queue is read unclaimed: it grows in place, so a bind
+        // regrowing a loop never replaces the queue under this read, and its issuer is atomic.
+        bool const single_issuer = queue_t::single_issuer(server.config.backend);
+        for (auto& event_loop : server.event_loops) {
+            auto const left_to_owner = [&]() noexcept {
+                return single_issuer && serving_t::server_stage(server) == server_stage_t::draining_k &&
+                       !event_loop->queue.enterable_here();
+            };
+            bool claimed = false;
+            while (!left_to_owner() && !(claimed = claim_polling(event_loop->polling_thread)))
+                fu::standard_yield_t {}(event_loop->polling_thread, polling_thread_t {}, std::size_t {0});
+            if (!claimed) continue;
+            // The take waited out may have entered the ring first.
+            if (!left_to_owner()) {
+                if (event_loop->stage == event_loop_stage_t::unopened_k)
+                    serving_t::retire_event_loop(server, *event_loop);
+                while (event_loop->stage != event_loop_stage_t::retired_k)
+                    server_poll(server, *event_loop, io_wait_t::blocking_k);
+            }
+            release_polling(event_loop->polling_thread);
+        }
+    }
+
+    /** Settles the calls the bound clients still have in flight, which no verb of theirs reads
+     *  once the server closed, then releases what every retired loop holds and what they shared:
+     *  the routes, the reply directories and each batch endpoint's buffers. A batch endpoint keeps
+     *  its record and wakeup, which a later stop notifies, and one whose polling owner is still
+     *  inside keeps its buffers for the free. */
+    static void release_server(server_t& server) noexcept {
+        for (auto& event_loop : server.event_loops)
+            for (client_t* client = event_loop->bound_clients; client; client = client->next_bound)
+                client_t::settle_calls(*client);
+        for (auto& event_loop : server.event_loops) event_loop->release();
+        std::destroy_at(&server.routes);
+        std::construct_at(&server.routes, server.allocator);
+        for (auto& network_interface : server.network_interfaces) {
+            auto& directories = network_interface.reply_directory_descriptors;
+            for (native_file_t directory : directories) close_native_file(directory);
+            std::destroy_at(&directories);
+            std::construct_at(&directories, rebound_allocator<native_file_t> {server.allocator});
+        }
+        for (endpoint_t* endpoint = server.endpoints; endpoint; endpoint = endpoint->next) {
+            endpoint->path = {};
+            std::destroy_at(&endpoint->storage);
+            std::construct_at(&endpoint->storage, rebound_allocator<char> {server.allocator});
+            batch_endpoint_t* const batch = endpoint->batch.get();
+            if (!batch || !claim_polling(batch->polling_thread)) continue;
+            std::destroy_at(&batch->slots);
+            std::construct_at(&batch->slots, rebound_allocator<server_exchange_t*> {server.allocator});
+            std::destroy_at(&batch->collected);
+            std::construct_at(&batch->collected, rebound_allocator<ucall_received_http_request_t> {server.allocator});
+            std::destroy_at(&batch->local_rows);
+            std::construct_at(&batch->local_rows,
+                              rebound_allocator<typename batch_endpoint_t::local_row_t> {server.allocator});
+            std::destroy_at(&batch->local_slots);
+            std::construct_at(&batch->local_slots, rebound_allocator<ucall_received_http_request_t> {server.allocator});
+            release_polling(batch->polling_thread);
+        }
+    }
+
+    /** Whether @p server was closed and every loop retired, so no deposit can follow and the
+     *  batch buffers may be gone. */
+    static bool drained(server_t& server) noexcept {
+        return server.lifetime.template closed<atomic_ref>() &&
+               atomic_ref<std::uint32_t> {server.retired_event_loops}.load(std::memory_order_acquire) ==
+                   server.event_loops.size();
     }
 
     /** Stops at once, cutting the replies in flight, as a failure or a free must. */
@@ -640,10 +744,11 @@ struct server : ucall_server_handle_t {
     static void bind_client(ucall_client_init_t* arguments) noexcept {
         auto options = *arguments->options;
         auto& server = *static_cast<server_t*>(options.server);
+        lifetime_call_t const call {server.lifetime};
+        if (!call.entered()) return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
         // A bound client runs on its loop's queue and kits, so a backend naming another or a
         // ceiling picking another class is refused.
         if (options.event_loop >= server.event_loops.size() ||
-            server.event_loops[options.event_loop]->stage != event_loop_stage_t::unopened_k ||
             (options.backend != ucall_io_backend_automatic_k && options.backend != server.config.backend) ||
             (options.cpu_class_ceiling != ucall_cpu_class_unknown_k &&
              options.cpu_class_ceiling != server.config.cpu_class_ceiling)) {
@@ -651,6 +756,18 @@ struct server : ucall_server_handle_t {
             return;
         }
         auto& event_loop = *server.event_loops[options.event_loop];
+        // Claimed like a poll, so no thread opens the loop while its tables grow by the client's.
+        if (!claim_polling(event_loop.polling_thread))
+            return publish<atomic_ref>(arguments->outcome, ucall_status_contended_k);
+        bind_to_loop(server, event_loop, options, arguments);
+        release_polling(event_loop.polling_thread);
+    }
+
+    /** Binds the client @p arguments describe to @p event_loop, which the caller claimed. */
+    static void bind_to_loop(server_t& server, event_loop_t& event_loop, ucall_client_options_t options,
+                             ucall_client_init_t* arguments) noexcept {
+        if (event_loop.stage != event_loop_stage_t::unopened_k)
+            return publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
         options.backend = server.config.backend;
         options.cpu_class_ceiling = server.config.cpu_class_ceiling;
         ucall_client_init_t bound = *arguments;
@@ -674,6 +791,8 @@ struct server : ucall_server_handle_t {
         // Its traffic runs through the loop's queue, so it counts into the loop's counters too.
         for (auto& connection : client->connections) connection->transport.statistics = &event_loop.statistics;
         client->next_bound = std::exchange(event_loop.bound_clients, client);
+        client->loop_claim = &event_loop.polling_thread;
+        client->server = &server;
     }
 
     /** The bound client a completion belongs to, or null for the loop's own requests. */
@@ -688,15 +807,16 @@ struct server : ucall_server_handle_t {
                    : nullptr;
     }
 
-    /** Steps the loop's bound clients, deleting those freed once nothing of them is left in flight,
-     *  and answers when the earliest of the rest next needs a step, or zero. */
+    /** Steps the loop's bound clients, cancelling the calls of those closed and deleting those
+     *  freed once nothing of them is left in flight, and answers when the earliest of the rest next
+     *  needs a step, or zero. */
     static std::uint64_t bound_progress(event_loop_t& event_loop) noexcept {
         std::uint64_t deadline = 0;
         for (client_t** link = &event_loop.bound_clients; *link;) {
             client_t& client = **link;
-            if (atomic_ref<client_binding_t> {client.binding}.load(std::memory_order_acquire) ==
-                client_binding_t::freed_k)
-                client_t::retire(client);
+            if (client.binding == client_binding_t::bound_k && client.failure == ucall_status_success_k &&
+                client.lifetime.template closed<atomic_ref>())
+                client_t::cancel(client);
             std::uint64_t const due = client_t::client_progress(client);
             if (client.binding == client_binding_t::retiring_k && client_t::retired(client)) {
                 *link = client.next_bound;
@@ -710,6 +830,8 @@ struct server : ucall_server_handle_t {
     }
     static ucall_status_t open_event_loop(event_loop_t& event_loop) noexcept {
         if (event_loop.stage != event_loop_stage_t::unopened_k) return event_loop.setup_status;
+        // Registrations end before the first loop opens, which sizes its metrics by the endpoints.
+        close_registration(*event_loop.server);
         std::size_t windows = 0, slots = 0;
         if (ucall_status_t const sized = event_loop_slots(event_loop, windows, slots); sized != ucall_status_success_k)
             return sized;
@@ -719,6 +841,8 @@ struct server : ucall_server_handle_t {
             st::failed(pool.windows.reserve(pool.max_windows)) ||
             st::failed(pool.release_requests.reserve(pool.max_windows)))
             return ucall_status_out_of_memory_k;
+        // The loop counts in its server's lifetime until it retires, so no release runs under it.
+        if (!event_loop.server->lifetime.template enter<waiter_t, atomic_ref>()) return ucall_status_uninitialized_k;
         event_loop.stage = event_loop_stage_t::serving_k;
         if (st::failed(event_loop.completions.resize(slots))) return ucall_status_out_of_memory_k;
         auto descriptor = event_loop.queue.import_socket(std::exchange(event_loop.wake.descriptors[0], -1));
@@ -756,21 +880,22 @@ struct server : ucall_server_handle_t {
             serving_t::retire_event_loop(server, event_loop);
             return event_loop.setup_status;
         }
-        // Stored once, so polling never dirties the line registrations read.
-        if (auto polling_started = atomic_ref<std::uint32_t> {server.polling_started};
-            !polling_started.load(std::memory_order_relaxed))
-            polling_started.store(1, std::memory_order_release);
+        std::uint64_t const previous_batch_due = event_loop.batch_due;
         serving_t::server_progress(server, event_loop);
         if (event_loop.stage == event_loop_stage_t::retired_k)
             return atomic_ref<ucall_status_t> {server.failure}.load(std::memory_order_acquire);
         // A close waiting for the kernel's releases resets at its deadline, metrics go out at
-        // theirs, reserves the residue held closed reopen at theirs, and bound clients step at
-        // theirs, with nothing to poll.
-        for (std::uint64_t const due : {serving_t::release_deadline(event_loop), event_loop.metrics.due,
-                                        event_loop.accept_deadline, event_loop.batch_due, bound_progress(event_loop)})
+        // theirs, reserves the residue held closed reopen at theirs, held requests are answered at
+        // theirs, and bound clients step at theirs, with nothing to poll.
+        for (std::uint64_t const due :
+             {serving_t::release_deadline(event_loop), event_loop.metrics.due, event_loop.accept_deadline,
+              event_loop.batch_due, event_loop.reply_due, bound_progress(event_loop)})
             if (due && (!deadline || due < deadline)) deadline = due;
-        // Handshakes waiting their turn, and connections their step readied, take the next pass.
-        if (event_loop.oldest_handshake || event_loop.ready) wait = io_wait_t::nonblocking_k;
+        // Handshakes waiting their turn, connections their step readied, and already-fired local
+        // batches take the next pass without blocking.
+        if (event_loop.oldest_handshake || event_loop.ready ||
+            (previous_batch_due && event_loop.batch_due != previous_batch_due))
+            wait = io_wait_t::nonblocking_k;
         // A notify that landed while the loop ran may have listed what the rounds above missed.
         auto wake_state = atomic_ref<wake_state_t> {event_loop.wake_state};
         if (wait == io_wait_t::blocking_k &&
@@ -844,6 +969,37 @@ struct server : ucall_server_handle_t {
     static void release_polling(polling_thread_t& owner) noexcept {
         atomic_ref<polling_thread_t> {owner}.store({}, std::memory_order_release);
     }
+
+    /** Holds @p server's registration open for one registration, waiting out another one running,
+     *  or answers false once it closed. */
+    static bool hold_registration(server_t& server) noexcept {
+        auto registration = atomic_ref<registration_t> {server.registration};
+        for (;;) {
+            registration_t seen = registration_t::open_k;
+            if (registration.compare_exchange_weak(seen, registration_t::held_k, std::memory_order_acquire,
+                                                   std::memory_order_relaxed))
+                return true;
+            if (seen == registration_t::closed_k) return false;
+            fu::standard_yield_t {}(server.registration, seen, std::size_t {0});
+        }
+    }
+    static void release_registration(server_t& server) noexcept {
+        atomic_ref<registration_t> {server.registration}.store(registration_t::open_k, std::memory_order_release);
+    }
+
+    /** Closes @p server's registration for good, waiting out the one running, if any, so the
+     *  closing thread reads every endpoint registered before. */
+    static void close_registration(server_t& server) noexcept {
+        auto registration = atomic_ref<registration_t> {server.registration};
+        for (;;) {
+            registration_t seen = registration_t::open_k;
+            if (registration.compare_exchange_weak(seen, registration_t::closed_k, std::memory_order_acquire,
+                                                   std::memory_order_acquire) ||
+                seen == registration_t::closed_k)
+                return;
+            fu::standard_yield_t {}(server.registration, seen, std::size_t {0});
+        }
+    }
     static void server_take_call(ucall_server_take_call_t* arguments) noexcept {
         auto& server = *static_cast<server_t*>(arguments->server);
         if (arguments->event_loop_index >= server.event_loops.size()) {
@@ -856,6 +1012,10 @@ struct server : ucall_server_handle_t {
         if (!claim_polling(event_loop.polling_thread)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_contended_k);
             return;
+        }
+        if (server.lifetime.template closed<atomic_ref>() && event_loop.stage == event_loop_stage_t::retired_k) {
+            release_polling(event_loop.polling_thread);
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
         }
         ucall_status_t status = server_poll(server, event_loop, wait, deadline);
         // A caller polling in slices learns here that the loop has nothing left to take.
@@ -874,6 +1034,10 @@ struct server : ucall_server_handle_t {
         if (!claim_polling(event_loop.polling_thread)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_contended_k);
             return;
+        }
+        if (server.lifetime.template closed<atomic_ref>() && event_loop.stage == event_loop_stage_t::retired_k) {
+            release_polling(event_loop.polling_thread);
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
         }
         ucall_status_t status = ucall_status_success_k;
         while (event_loop.stage != event_loop_stage_t::retired_k && status == ucall_status_success_k)
@@ -911,6 +1075,7 @@ struct server : ucall_server_handle_t {
             .bytes_read = read(loop.bytes_read),
             .file_window_overlaps = read(loop.file_window_overlaps),
             .linger_resets = read(loop.linger_resets),
+            .replies_timed_out = read(loop.replies_timed_out),
             .ready_passes = read(loop.ready_passes),
             .replied_dequeues = read(loop.replied_dequeues),
             .shed_connections = read(loop.shed_connections),
@@ -928,6 +1093,8 @@ struct server : ucall_server_handle_t {
     }
     static void server_event_loop_statistics(ucall_server_event_loop_statistics_t* arguments) noexcept {
         auto& server = *static_cast<server_t*>(arguments->server);
+        lifetime_call_t const call {server.lifetime};
+        if (!call.entered()) return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
         if (!arguments->statistics || arguments->event_loop_index >= server.event_loops.size()) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
@@ -953,11 +1120,24 @@ struct server : ucall_server_handle_t {
         return stage != server_stage_t::cutting_k ? ucall_status_success_k : ucall_status_would_block_k;
     }
 
-    /** Ends @p exchange unanswered, as a batch never handed to the application must. */
+    /** Ends @p exchange unanswered, as a batch never handed to the application must, or hands
+     *  it back to its loop, which answered it already. */
     static void abandon(server_exchange_t& exchange) noexcept {
-        atomic_ref<std::uint32_t> {exchange.shared.state}.set_bits(claimed_k | replied_k | detached_k,
-                                                                   std::memory_order_release);
-        replies_t::abandon_reply(exchange);
+        std::uint32_t const previous = atomic_ref<std::uint32_t> {exchange.shared.state}.fetch_or(
+            claimed_k | replied_k | detached_k, std::memory_order_acq_rel);
+        if (previous & expired_k) hand_back(exchange);
+        else replies_t::abandon_reply(exchange);
+    }
+
+    /** Hands a request its loop answered in place of its holder back to that loop to recycle, as
+     *  the holder's later reply or release does, and reports whether it was one. */
+    static bool hand_back(server_exchange_t& exchange) noexcept {
+        if (!(atomic_ref<std::uint32_t> {exchange.shared.state}.fetch_and(~std::uint32_t {expired_k},
+                                                                          std::memory_order_acq_rel) &
+              expired_k))
+            return false;
+        replies_t::list_replied(exchange);
+        return true;
     }
 
     /** Whether the peer of @p exchange left before its batch fired; such a request ends here, so
@@ -1049,10 +1229,7 @@ struct server : ucall_server_handle_t {
         wake_state.store(wake_state_t::awake_k, std::memory_order_seq_cst);
     }
     static void server_take_pooled_batch(ucall_server_take_pooled_batch_t* arguments) noexcept {
-        if (!arguments->endpoint) {
-            publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
-            return;
-        }
+        if (!arguments->endpoint) return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
         auto& server = *static_cast<server_t*>(arguments->server);
         auto& endpoint = *static_cast<batch_endpoint_t*>(arguments->endpoint);
         // A local endpoint fires on its loops, so no thread polls it.
@@ -1063,6 +1240,10 @@ struct server : ucall_server_handle_t {
         if (!claim_polling(endpoint.polling_thread)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_contended_k);
             return;
+        }
+        if (drained(server)) {
+            release_polling(endpoint.polling_thread);
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
         }
         auto deadline = arguments->timeout_microseconds ? deadline_after(arguments->timeout_microseconds) : 0;
         for (;;) {
@@ -1078,10 +1259,7 @@ struct server : ucall_server_handle_t {
                             atomic_ref<ucall_status_t> {server.failure}.load(std::memory_order_acquire));
     }
     static void server_take_pooled_batches(ucall_server_take_pooled_batches_t* arguments) noexcept {
-        if (!arguments->endpoint) {
-            publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
-            return;
-        }
+        if (!arguments->endpoint) return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
         auto& server = *static_cast<server_t*>(arguments->server);
         auto& endpoint = *static_cast<batch_endpoint_t*>(arguments->endpoint);
         // A local endpoint fires on its loops, so no thread polls it.
@@ -1092,6 +1270,10 @@ struct server : ucall_server_handle_t {
         if (!claim_polling(endpoint.polling_thread)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_contended_k);
             return;
+        }
+        if (drained(server)) {
+            release_polling(endpoint.polling_thread);
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
         }
         for (;;) {
             std::uint64_t expiry {};
@@ -1105,7 +1287,11 @@ struct server : ucall_server_handle_t {
                             atomic_ref<ucall_status_t> {server.failure}.load(std::memory_order_acquire));
     }
     static void server_batch_endpoint_statistics(ucall_server_batch_endpoint_statistics_t* arguments) noexcept {
-        if (!arguments->endpoint || !arguments->statistics) {
+        auto& server = *static_cast<server_t*>(arguments->server);
+        lifetime_call_t const call {server.lifetime};
+        if (!call.entered()) return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->endpoint) return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->statistics) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1120,19 +1306,14 @@ struct server : ucall_server_handle_t {
                                   .expired_batches = read(counters.expired_batches)};
         publish<atomic_ref>(arguments->outcome, ucall_status_success_k);
     }
+
+    /** Cuts what a close left draining, releases what no close released, then deletes the shell. */
     static void server_free(ucall_server_t handle) noexcept {
         if (!handle) return;
         auto& server = *static_cast<server_t*>(handle);
-        // A bound client still in use shares a loop's queue, so the server outlives it.
-        for (auto& event_loop : server.event_loops)
-            for (client_t* client = event_loop->bound_clients; client; client = client->next_bound)
-                if (client->binding == client_binding_t::bound_k) return;
         server_cut(server);
-        for (auto& event_loop : server.event_loops)
-            while (event_loop->stage != event_loop_stage_t::unopened_k &&
-                   event_loop->stage != event_loop_stage_t::retired_k &&
-                   event_loop->setup_status == ucall_status_success_k)
-                if (server_poll(server, *event_loop, io_wait_t::blocking_k) != ucall_status_success_k) break;
+        retire_event_loops(server);
+        if (server.lifetime.template close<waiter_t, atomic_ref>()) release_server(server);
         // Freed clients the loops did not finish are deleted once their queues hold
         // nothing of them.
         for (auto& event_loop : server.event_loops) {
@@ -1146,43 +1327,49 @@ struct server : ucall_server_handle_t {
     }
     template <typename arguments_type_, typename... layout_types_>
     static void add_endpoint(arguments_type_* arguments, layout_types_... layout) noexcept {
+        auto& server = *static_cast<server_t*>(arguments->server);
+        lifetime_call_t const call {server.lifetime};
+        if (!call.entered()) return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
         if (!arguments->callback || !http_t::valid_view(arguments->uri_template) ||
             (!http_t::http_verb_name(arguments->verb) && arguments->verb != ucall_verb_any_k)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
-        auto& server = *static_cast<server_t*>(arguments->server);
-        if (atomic_ref<std::uint32_t> {server.polling_started}.load(std::memory_order_acquire)) {
+        if (!hold_registration(server)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_contended_k);
             return;
         }
-        auto path = text_view(arguments->uri_template);
+        ucall_status_t const registered = register_endpoint(server, *arguments, layout...);
+        release_registration(server);
+        publish<atomic_ref>(arguments->outcome, registered);
+    }
+
+    /** Adds the endpoint @p arguments describe to @p server's list and routes, under its held
+     *  registration. */
+    template <typename arguments_type_, typename... layout_types_>
+    static ucall_status_t register_endpoint(server_t& server, arguments_type_ const& arguments,
+                                            layout_types_... layout) noexcept {
+        auto path = text_view(arguments.uri_template);
         if (path.empty() || path.front() != '/' || http_t::find(path, '?') != std::string_view::npos ||
-            http_t::find(path, '#') != std::string_view::npos) {
-            publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
-            return;
-        }
+            http_t::find(path, '#') != std::string_view::npos)
+            return ucall_status_invalid_argument_k;
         for (auto* existing = server.endpoints; existing; existing = existing->next)
             if ((existing->callback || (existing->batch && existing->batch->callback)) &&
-                existing->verb == arguments->verb && http_t::equal(existing->path, path)) {
-                publish<atomic_ref>(arguments->outcome, ucall_status_already_exists_k);
-                return;
-            }
+                existing->verb == arguments.verb && http_t::equal(existing->path, path))
+                return ucall_status_already_exists_k;
         auto* endpoint = allocate_unique<endpoint_t>(server.allocator, server.allocator).release();
         ucall_status_t const copied = endpoint ? formatting_t::copy_text(endpoint->storage, path)
                                                : ucall_status_out_of_memory_k;
         if (copied != ucall_status_success_k) {
             allocator_delete<endpoint_t, allocator_t> {server.allocator}(endpoint);
-            publish<atomic_ref>(arguments->outcome, copied);
-            return;
+            return copied;
         }
         endpoint->path = {endpoint->storage.data(), path.size()};
-        endpoint->verb = arguments->verb;
-        if (ucall_status_t const prepared = prepare_endpoint(server, *endpoint, *arguments, layout...);
+        endpoint->verb = arguments.verb;
+        if (ucall_status_t const prepared = prepare_endpoint(server, *endpoint, arguments, layout...);
             prepared != ucall_status_success_k) {
             allocator_delete<endpoint_t, allocator_t> {server.allocator}(endpoint);
-            publish<atomic_ref>(arguments->outcome, prepared);
-            return;
+            return prepared;
         }
         endpoint->next = server.endpoints;
         server.endpoints = endpoint;
@@ -1191,11 +1378,10 @@ struct server : ucall_server_handle_t {
         if (auto status = server.routes.insert(endpoint->path, endpoint->verb, endpoint);
             status != ucall_status_success_k) {
             endpoint->batch.reset();
-            publish<atomic_ref>(arguments->outcome, status);
-            return;
+            return status;
         }
-        attach_endpoint(server, *endpoint, *arguments);
-        publish<atomic_ref>(arguments->outcome, ucall_status_success_k);
+        attach_endpoint(server, *endpoint, arguments);
+        return ucall_status_success_k;
     }
 
     /** A plain endpoint needs nothing before it is routed. */
@@ -1246,6 +1432,10 @@ struct server : ucall_server_handle_t {
         *arguments.endpoint = &batch;
     }
     static void server_add_http_endpoint(ucall_server_add_http_endpoint_t* arguments) noexcept {
+        if (!formatting_t::body_delivery_valid(arguments->body_delivery)) {
+            publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
+            return;
+        }
         add_endpoint(arguments);
     }
     static void add_batch_endpoint(ucall_server_add_http_pooled_batch_endpoint_t* arguments,
@@ -1265,12 +1455,23 @@ struct server : ucall_server_handle_t {
     static void server_add_http_local_batch_endpoint(ucall_server_add_http_local_batch_endpoint_t* arguments) noexcept {
         add_batch_endpoint(arguments, batch_queues_t::local_k);
     }
-    static ucall_verb_t server_request_verb(ucall_server_t, ucall_received_http_request_t request) noexcept {
-        return request ? static_cast<server_exchange_t*>(request)->message.verb : ucall_verb_unknown_k;
+
+    /** The lifetime of @p handle, which each request verb enters for its duration, so a close
+     *  releases the bytes its requests view only once no verb reads them. */
+    static fu::lifetime_t& lifetime_of(ucall_server_t handle) noexcept {
+        return static_cast<server_t*>(handle)->lifetime;
+    }
+    static ucall_verb_t server_request_verb(ucall_server_t server, ucall_received_http_request_t request) noexcept {
+        lifetime_call_t const call {lifetime_of(server)};
+        return request && call.entered() ? static_cast<server_exchange_t*>(request)->message.verb
+                                         : ucall_verb_unknown_k;
     }
     static void server_request_path(ucall_server_request_path_t* arguments) noexcept {
         if (arguments->path) *arguments->path = {};
-        if (!arguments->request || !arguments->path) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->path) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1284,15 +1485,19 @@ struct server : ucall_server_handle_t {
             if (!index--) return segment;
         return {};
     }
-    static std::size_t server_request_path_segments_count(ucall_server_t,
+    static std::size_t server_request_path_segments_count(ucall_server_t server,
                                                           ucall_received_http_request_t request) noexcept {
-        if (!request) return 0;
+        lifetime_call_t const call {lifetime_of(server)};
+        if (!request || !call.entered()) return 0;
         auto& exchange = *static_cast<server_exchange_t*>(request);
         return count_path_segments<http_t>(extract_path_component<http_t>(exchange.message.target(exchange.text())));
     }
     static void server_request_path_segment(ucall_server_request_path_segment_t* arguments) noexcept {
         if (arguments->segment) *arguments->segment = {};
-        if (!arguments->request || !arguments->segment) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->segment) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1304,7 +1509,10 @@ struct server : ucall_server_handle_t {
     }
     static void server_request_path_parameter(ucall_server_request_path_parameter_t* arguments) noexcept {
         if (arguments->value) *arguments->value = {};
-        if (!arguments->request || !arguments->value || !http_t::valid_view(arguments->name)) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->value || !http_t::valid_view(arguments->name)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1331,7 +1539,10 @@ struct server : ucall_server_handle_t {
     }
     static void server_request_query_parameter(ucall_server_request_query_parameter_t* arguments) noexcept {
         if (arguments->value) *arguments->value = {};
-        if (!arguments->request || !arguments->value || !http_t::valid_view(arguments->name)) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->value || !http_t::valid_view(arguments->name)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1356,7 +1567,10 @@ struct server : ucall_server_handle_t {
     }
     static void server_request_header(ucall_server_request_header_t* arguments) noexcept {
         if (arguments->value) *arguments->value = {};
-        if (!arguments->request || !arguments->value || !http_t::valid_view(arguments->name) ||
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->value || !http_t::valid_view(arguments->name) ||
             !http_t::http_token(text_view(arguments->name))) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
@@ -1366,15 +1580,20 @@ struct server : ucall_server_handle_t {
         *arguments->value = bytes_view(value);
         publish<atomic_ref>(arguments->outcome, value.data() ? ucall_status_success_k : ucall_status_not_found_k);
     }
-    static std::size_t server_request_fields_count(ucall_server_t, ucall_received_http_request_t request) noexcept {
-        if (!request) return 0;
+    static std::size_t server_request_fields_count(ucall_server_t server,
+                                                   ucall_received_http_request_t request) noexcept {
+        lifetime_call_t const call {lifetime_of(server)};
+        if (!request || !call.entered()) return 0;
         auto& exchange = *static_cast<server_exchange_t*>(request);
         return exchange.message.fields_count(exchange.text());
     }
     static void server_request_field(ucall_server_request_field_t* arguments) noexcept {
         if (arguments->name) *arguments->name = {};
         if (arguments->value) *arguments->value = {};
-        if (!arguments->request || !arguments->name || !arguments->value) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->name || !arguments->value) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1390,7 +1609,10 @@ struct server : ucall_server_handle_t {
     }
     static void server_request_query(ucall_server_request_query_t* arguments) noexcept {
         if (arguments->query) *arguments->query = {};
-        if (!arguments->request || !arguments->query) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->query) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1404,8 +1626,10 @@ struct server : ucall_server_handle_t {
         if (arguments->network_interface_index) *arguments->network_interface_index = 0;
         if (arguments->static_key) std::memset(*arguments->static_key, 0, sizeof(ucall_noise_key_t));
         if (arguments->address) *arguments->address = {};
-        if (!arguments->request || !arguments->network_interface_index || !arguments->static_key ||
-            !arguments->address) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->network_interface_index || !arguments->static_key || !arguments->address) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1419,7 +1643,10 @@ struct server : ucall_server_handle_t {
     }
     static void server_request_body(ucall_server_request_body_t* arguments) noexcept {
         if (arguments->body) *arguments->body = {};
-        if (!arguments->request || !arguments->body) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->body) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1450,8 +1677,10 @@ struct server : ucall_server_handle_t {
                                                            exchange.parts);
         exchange.parts_state = located ? parts_state_t::located_k : parts_state_t::malformed_k;
     }
-    static std::size_t server_request_parts_count(ucall_server_t, ucall_received_http_request_t request) noexcept {
-        if (!request) return 0;
+    static std::size_t server_request_parts_count(ucall_server_t server,
+                                                  ucall_received_http_request_t request) noexcept {
+        lifetime_call_t const call {lifetime_of(server)};
+        if (!request || !call.entered()) return 0;
         auto& exchange = *static_cast<server_exchange_t*>(request);
         locate_parts(exchange);
         return exchange.parts_state == parts_state_t::located_k ? exchange.parts.size() : 0;
@@ -1459,7 +1688,10 @@ struct server : ucall_server_handle_t {
     static void server_request_part(ucall_server_request_part_t* arguments) noexcept {
         for (ucall_bytes_view_t* output : {arguments->name, arguments->content_type, arguments->data})
             if (output) *output = {};
-        if (!arguments->request || !arguments->name || !arguments->content_type || !arguments->data) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->name || !arguments->content_type || !arguments->data) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1490,7 +1722,10 @@ struct server : ucall_server_handle_t {
     }
     static void server_request_body_chunk(ucall_server_request_body_chunk_t* arguments) noexcept {
         if (arguments->data) *arguments->data = {};
-        if (!arguments->request || !arguments->data) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!arguments->data) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1538,15 +1773,20 @@ struct server : ucall_server_handle_t {
     }
 
     /** Gives the caller's @p request up once a reply answering @p status took it: a whole reply
-     *  takes it whenever it marked the exchange replied, which every other status undid. */
+     *  takes it whenever it marked the exchange replied, which every other status undid, and one
+     *  its loop answered already goes back to the loop. */
     static void taken_by_reply(ucall_received_http_request_t* request, ucall_status_t status) noexcept {
         if (status == ucall_status_success_k || status == ucall_status_deferred_k ||
-            status == ucall_status_connection_closed_k)
+            status == ucall_status_connection_closed_k ||
+            (status == ucall_status_already_exists_k && hand_back(*static_cast<server_exchange_t*>(*request))))
             *request = nullptr;
     }
     static void server_reply_content(ucall_server_reply_content_t* arguments) noexcept {
-        if (!arguments->request || !*arguments->request || !http_t::valid_view(arguments->body) ||
-            (arguments->headers_count && !arguments->headers)) {
+        if (!arguments->request) return publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!*arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!http_t::valid_view(arguments->body) || (arguments->headers_count && !arguments->headers)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1559,8 +1799,11 @@ struct server : ucall_server_handle_t {
         publish<atomic_ref>(arguments->outcome, status);
     }
     static void server_reply_error(ucall_server_reply_error_t* arguments) noexcept {
-        if (!arguments->request || !*arguments->request || !http_t::valid_view(arguments->message) ||
-            arguments->http_status < 400) {
+        if (!arguments->request) return publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!*arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (!http_t::valid_view(arguments->message) || arguments->http_status < 400) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1573,8 +1816,11 @@ struct server : ucall_server_handle_t {
         publish<atomic_ref>(arguments->outcome, status);
     }
     static void server_reply_vectored(ucall_server_reply_vectored_t* arguments) noexcept {
-        if (!arguments->request || !*arguments->request || (arguments->headers_count && !arguments->headers) ||
-            (arguments->parts_count && !arguments->parts)) {
+        if (!arguments->request) return publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!*arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if ((arguments->headers_count && !arguments->headers) || (arguments->parts_count && !arguments->parts)) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1587,19 +1833,31 @@ struct server : ucall_server_handle_t {
         if (status != ucall_status_deferred_k) publish<atomic_ref>(arguments->outcome, status);
     }
     static void server_reply_begin(ucall_server_reply_begin_t* arguments) noexcept {
-        if (!arguments->request || !*arguments->request || (arguments->headers_count && !arguments->headers)) {
+        if (!arguments->request) return publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!*arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (arguments->headers_count && !arguments->headers) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
-        ucall_status_t const status = replies_t::begin_reply(*static_cast<server_exchange_t*>(*arguments->request),
-                                                             arguments->http_status ? arguments->http_status : 200,
-                                                             {arguments->headers, arguments->headers_count});
-        // A closed connection ended the reply, which only an open one keeps for its appends.
-        if (status == ucall_status_connection_closed_k) *arguments->request = nullptr;
-        publish<atomic_ref>(arguments->outcome, status);
+        // A deferred outcome was published before the loop could see the head, which owns it now.
+        ucall_status_t const status = replies_t::begin_reply(
+            *static_cast<server_exchange_t*>(*arguments->request), arguments->outcome,
+            arguments->http_status ? arguments->http_status : 200, {arguments->headers, arguments->headers_count});
+        // A closed connection ended the reply, which only an open one keeps for its appends, and
+        // one the loop answered already goes back to the loop.
+        if (status == ucall_status_connection_closed_k ||
+            (status == ucall_status_already_exists_k &&
+             hand_back(*static_cast<server_exchange_t*>(*arguments->request))))
+            *arguments->request = nullptr;
+        if (status != ucall_status_deferred_k) publish<atomic_ref>(arguments->outcome, status);
     }
     static void server_reply_append(ucall_server_reply_append_t* arguments) noexcept {
-        if (!arguments->request || (arguments->parts_count && !arguments->parts)) {
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!arguments->request || !call.entered())
+            return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
+        if (arguments->parts_count && !arguments->parts) {
             publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
             return;
         }
@@ -1607,21 +1865,44 @@ struct server : ucall_server_handle_t {
                             replies_t::append_reply_parts(*static_cast<server_exchange_t*>(arguments->request),
                                                           {arguments->parts, arguments->parts_count}));
     }
-    static void server_reply_end(ucall_server_reply_end_t* arguments) noexcept {
-        if (!arguments->request || !*arguments->request) {
-            publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
-            return;
+    static ucall_status_t server_reply_end(ucall_server_reply_end_t* arguments) noexcept {
+        if (!arguments->request) return ucall_status_invalid_argument_k;
+        lifetime_call_t const call {lifetime_of(arguments->server)};
+        if (!*arguments->request || !call.entered()) return ucall_status_uninitialized_k;
+        auto& exchange = *static_cast<server_exchange_t*>(*arguments->request);
+        ucall_status_t const status = replies_t::end_reply(exchange);
+        // Only a reply that was never open, or already ended, leaves the request, and a stream its
+        // loop cut goes back to the loop.
+        if (status == ucall_status_invalid_argument_k) return status;
+        hand_back(exchange);
+        *arguments->request = nullptr;
+        return status;
+    }
+    static ucall_status_t server_release(ucall_server_t server, ucall_received_http_request_t request) noexcept {
+        lifetime_call_t const call {lifetime_of(server)};
+        if (!request || !call.entered()) return ucall_status_uninitialized_k;
+        auto& exchange = *static_cast<server_exchange_t*>(request);
+        ucall_bytes_view_t const header = bytes_view("content-type: text/plain");
+        ucall_reply_part_t part {};
+        part.data.bytes = bytes_view("The handler dropped the request without replying");
+        ucall_status_t const status = replies_t::reply(exchange, nullptr, ucall_http_status_internal_error_k,
+                                                       {&header, 1}, {&part, 1});
+        // A begun stream stays its caller's to end, cut or not; one the loop answered goes back.
+        if (status == ucall_status_already_exists_k) {
+            if (!(atomic_ref<std::uint32_t> {exchange.shared.state}.load(std::memory_order_acquire) & replied_k))
+                return ucall_status_already_exists_k;
+            hand_back(exchange);
+            return ucall_status_success_k;
         }
-        ucall_status_t const status = replies_t::end_reply(*static_cast<server_exchange_t*>(*arguments->request),
-                                                           arguments->outcome);
-        // Only a reply that was never open, or already ended, leaves the request.
-        if (status != ucall_status_invalid_argument_k) *arguments->request = nullptr;
-        if (status != ucall_status_deferred_k) publish<atomic_ref>(arguments->outcome, status);
+        // Nothing else will answer a dropped request, so one the 500 cannot reach ends unanswered.
+        if (status == ucall_status_out_of_memory_k) abandon(exchange);
+        return status;
     }
 
     /** The C entry points every server handle dispatches through. */
     inline static server_api_t const server_api_k {&server_free,
                                                    &server_stop,
+                                                   &server_close,
                                                    &bind_client,
                                                    &server_take_call,
                                                    &server_take_calls,
@@ -1652,7 +1933,8 @@ struct server : ucall_server_handle_t {
                                                    &server_reply_vectored,
                                                    &server_reply_begin,
                                                    &server_reply_append,
-                                                   &server_reply_end};
+                                                   &server_reply_end,
+                                                   &server_release};
 };
 
 } // namespace unum::ucall::network

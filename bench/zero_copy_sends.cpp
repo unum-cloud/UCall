@@ -10,11 +10,11 @@
  *  fixed-buffer form sends from memory registered once. Sizes double from @c --minimum-bytes up to
  *  @c --maximum-bytes, which defaults to the largest send buffer @c tcp_wmem grows a socket to.
  *
- *  Without @c --address the receiver is a thread of this process on loopback, pinned to the second
- *  CPU the process may use while the sender takes the first. Loopback delivers by copying, so a
- *  zero-copy send there pays its pinning, its notification and the copy together, and the sender's
- *  thread runs the receiving softirq as well. @c --listen runs that receiver alone, for a sender
- *  on another machine to name in @c --address, so the rows price sends through a real NIC.
+ *  Without @c --address the receiver is a pool thread of this process on loopback, pinned to the
+ *  second CPU the process may use while the sender takes the first. Loopback delivers by copying,
+ *  so a zero-copy send there pays its pinning, its notification and the copy together, and the
+ *  sender's thread runs the receiving softirq as well. @c --listen runs that receiver alone, for a
+ *  sender on another machine to name in @c --address, so the rows price sends through a real NIC.
  *
  *  Each row also reports every CPU's busy time from @c /proc/stat, interrupt and softirq cores
  *  included, and @c --repetitions repeats the whole sweep. Each flag overrides the variable of the
@@ -38,12 +38,12 @@
 #include <span>        // `std::span`
 #include <string>      // `std::string`
 #include <string_view> // `std::string_view`
-#include <thread>      // `std::thread`
 
 #include <fmt/format.h> // `fmt::println`
 #include <liburing.h>   // `io_uring_prep_send_zc`, `io_uring_prep_send_zc_fixed`
 #include <netdb.h>      // `getaddrinfo`, `freeaddrinfo`
 
+#include <forkunion/flat.hpp>     // `fu::flat_pool_t`
 #include <forkunion/topology.hpp> // `fu::capture_thread_cores`, `fu::pin_thread_to_cores`
 
 #include "ucall/utilities/sockets.hpp" // `largest_send_buffer_bytes`
@@ -312,7 +312,15 @@ inline int sweep_send_sizes(sweep_settings_t const& settings) noexcept {
     fmt::println("- Time limit per row: {} ms",
                  std::chrono::duration_cast<std::chrono::milliseconds>(settings.time_limit).count());
     fmt::println("- Repetitions: {}", settings.repetitions);
-    std::thread receiver;
+    // The loopback receiver runs on the one worker of a caller-exclusive pool, beside the sender.
+    fu::flat_pool_t receivers;
+    fu::flat_pool_t::generation_t receiving {};
+    int listener = -1;
+    auto receive = [&listener](std::size_t) noexcept {
+        pin_to_allowed_cpu(1);
+        drain_connection(listener);
+        close(listener);
+    };
     int sender = -1;
     if (settings.address) {
         addrinfo* resolved = resolve(settings.address, 0);
@@ -321,22 +329,22 @@ inline int sweep_send_sizes(sweep_settings_t const& settings) noexcept {
     }
     else {
         addrinfo* resolved = resolve("127.0.0.1:0", AI_PASSIVE);
-        int const listener = resolved ? listen_on(*resolved) : -1;
+        listener = resolved ? listen_on(*resolved) : -1;
         if (resolved) freeaddrinfo(resolved);
         sockaddr_storage bound {};
         socklen_t length = sizeof(bound);
-        if (listener >= 0 && getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &length) == 0) {
-            receiver = std::thread([listener] {
-                pin_to_allowed_cpu(1);
-                drain_connection(listener);
-                close(listener);
-            });
+        if (listener >= 0 && getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &length) == 0 &&
+            !fu::failed(receivers.spawn(1, fu::caller_exclusive_k)) &&
+            (receiving = receivers.unsafe_for_threads(receive)))
             sender = connect_to(reinterpret_cast<sockaddr*>(&bound), length);
-        }
     }
     if (sender < 0) {
         fmt::println(stderr, "connecting failed: {}", std::strerror(errno));
-        if (receiver.joinable()) receiver.detach();
+        // The receiver still waits in its accept, which shutting the listener down ends.
+        if (receiving) {
+            shutdown(listener, SHUT_RDWR);
+            receivers.unsafe_join(receiving);
+        }
         return 1;
     }
     pin_to_allowed_cpu(0);
@@ -352,6 +360,9 @@ inline int sweep_send_sizes(sweep_settings_t const& settings) noexcept {
     io_uring ring {};
     if (mapped == MAP_FAILED || io_uring_queue_init_params(1, &ring, &parameters) != 0) {
         fmt::println(stderr, "setting up failed: {}", std::strerror(errno));
+        // The receiver drains until the sender closes.
+        close(sender);
+        if (receiving) receivers.unsafe_join(receiving);
         return 1;
     }
     auto* const buffer = static_cast<std::byte*>(mapped);
@@ -370,7 +381,7 @@ inline int sweep_send_sizes(sweep_settings_t const& settings) noexcept {
     io_uring_queue_exit(&ring);
     shutdown(sender, SHUT_WR);
     close(sender);
-    if (receiver.joinable()) receiver.join();
+    if (receiving) receivers.unsafe_join(receiving);
     munmap(mapped, settings.maximum_bytes);
     return status;
 }
