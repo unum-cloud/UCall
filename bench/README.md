@@ -1,20 +1,25 @@
 # UCall Benchmarks
 
-These benchmarks pressure the networking stack itself with two workloads whose handlers do no work of their own.
-Application workloads, like the batched inference service, live with the inference example in `examples/inference`.
+These benchmarks pressure the networking stack itself, with handlers that do no work of their own.
+They serve anyone reproducing UCall's numbers or pricing one backend, pattern or knob against another.
+
+## The Suite
+
+The suite runs two workloads whose handlers do no work of their own, so only the networking stack is left to measure.
+Application workloads, like the batched inference service, live with [the inference example](../examples/inference/README.md).
 Comparisons with other frameworks live in [ServEval](https://github.com/ashvardanian/ServEval), which drives each of them with the same clients.
 
-Every backend answers both from its own server in this folder, and each one takes `--port`, 8545 by default, and `--threads`, 1 by default:
+Every UCall server in this folder answers the same routes, and each takes `--port`, 8545 by default, and `--threads`, 1 by default:
 
 - `POST /echo` returns the request body unchanged as `application/octet-stream`, exercising the raw byte path.
 - `GET /sum?a=17&b=25` returns the decimal sum as `text/plain`, exercising query parsing and typed parameters.
 - `GET /health` answers `ready\n`.
 
-| Server              | Framework                | Typed sum parameters                     |
-| :------------------ | :----------------------- | :--------------------------------------- |
-| `ucall_server.cpp`  | UCall native             | `ucall_server_request_query_parameter()` |
-| `ucall_server.rs`   | UCall Rust bindings      | `Request::query`                         |
-| `ucall_server.py`   | UCall Python bindings    | `def sum(a: int, b: int)`                |
+| Server             | Framework             | Typed sum parameters                     |
+| :----------------- | :-------------------- | :--------------------------------------- |
+| `ucall_server.cpp` | UCall native          | `ucall_server_request_query_parameter()` |
+| `ucall_server.rs`  | UCall Rust bindings   | `Request::query`                         |
+| `ucall_server.py`  | UCall Python bindings | `def sum(a: int, b: int)`                |
 
 The native server builds as `ucall_bench_server` and accepts every flag of the native examples, listed under [Server Counters](#server-counters).
 The UCall Python bindings bind the typed `a` and `b` in C, before the handler runs.
@@ -26,7 +31,7 @@ Each active worker polls its own client over its share of the connections, calls
 The library creates no threads; each client drives many sockets and releases each response after verifying it.
 `http.lua` is the matching [wrk](https://github.com/wg/wrk) script.
 
-## Setup
+## Running
 
 Build the native targets and the Rust server, then install the Python bindings into an activated virtual environment:
 
@@ -46,10 +51,71 @@ build_release/ucall_bench_http --url http://127.0.0.1:8545/echo --bytes 1024 --v
     --threads 2 --connections 64 --in-flight 256 --warmup 1s --time-limit 8s
 ```
 
-Every row names its machine, the server's CPU class, and the date it was measured, on Release builds over loopback networking.
-The Intel Core i9-13950HX rows ran Linux 7.3, GCC 16.2, Rust 1.99 and Python 3.14 with the powersave governor on a shared desktop, every point waiting for a one-minute load average below 4, so treat them as indicative; the server took the even P-core CPUs 0 and 2, or 0 through 8 for wider runs, and the driver CPUs 8 and 10, or the E-cores 16 through 31 for wider runs.
+### Driver Flags
 
-## Backend Costs
+`--requests`, `--time-limit`, or both bound the measured phase, which stops issuing at whichever comes first and then drains its outstanding calls.
+`--warmup-requests` and `--warmup` bound the unmeasured phase the same way, and it finishes before the measured phase begins.
+Durations read like `200ms`, `10s` or `2m`.
+Each worker records latencies into its own histogram of 16 linear bins per power of two nanoseconds, merged after timing ends, so a percentile reads at most 1/16 high and recording a completion neither allocates nor sorts.
+The report prints the mean, p50, p90, p99, p99.9, p99.99, and maximum in microseconds.
+The driver timestamps each batch immediately after its polling call returns.
+Latency includes submission, queueing, transport progress, and completion observation by that worker; it is not a kernel completion timestamp.
+Throughput covers the measured ForkUnion dispatch through response verification, release, and completion of every worker.
+The total row's `driver_cpu_us_per_request` divides the driver's user and system time over the measured phase by its successful requests.
+Its `driver_busy_fraction` divides the same time by the elapsed time of every client, so a fraction near 1 means the driver, not the server, bounded the run.
+Rejected submissions, failed exchanges, and incorrect echo bytes are counted and produce a nonzero exit status.
+
+`--backend` and `--cpu-class-ceiling` select the implementation and kernel bundle, and the report prints each active worker's resolved choices.
+Explicit unsupported selections fail instead of silently changing the experiment.
+`--help` lists every flag; each one also reads its default from a `UCALL_` variable named after it, so `UCALL_TIME_LIMIT=10s` stands in for `--time-limit 10s` and the command line overrides it.
+`--pin` lets the ForkUnion pool pin each worker to its own core where the operating system allows, and the report says whether it did.
+`--seed` fixes the request body bytes, drawn from SplitMix64, or draws a fresh seed for `random`.
+`--format json` prints one JSON object per row instead: the configuration, the total, each origin, and each worker.
+For the key-value example, seed a value first and use its URL with `--verb get --bytes 0`, omitting `--verify-echo`.
+`--response-bytes N` checks only each response body's length, for services whose replies are not echoes, like the 2-byte sum.
+`http+noise://` URLs need `--client-key`, the client's 64-digit hexadecimal static private key, and run Noise XX, admitting whatever key the server shows.
+Adding `--server-key`, the server's public key in the same spelling, switches them to Noise IK.
+
+`--close` requests connection closure after every response, measuring connection churn separately from keep-alive reuse.
+`--pipeline-depth N` lets each connection send up to `N` calls before their responses arrive, through the client's `max_pipelined_calls`; the default of 1 waits a round trip per call.
+Only idempotent calls pipeline: a POST, or a call whose headers close the connection, waits for every call ahead of it.
+The server answers pipelined requests in order at any depth, and its interface's `max_pipelined_requests` decides how many of them it dispatches at once.
+
+### Open-Loop Load
+
+By default each in-flight slot sends its next call as soon as the previous one completes, a closed loop that slows down with the server and hides queueing delay.
+`--rate N` instead follows one fixed arrival schedule of `N` requests per second, interleaved across workers, so each worker issues at its share of it.
+Latency is then measured from each call's __intended__ send time, so a call delayed by a busy slot or a slow server counts that delay, and coordinated omission stays visible in the tail.
+A worker without an idle slot keeps its due arrivals queued, and sleeps when it has nothing in flight and the next arrival is in the future.
+
+```sh
+build_release/ucall_bench_http --url http://127.0.0.1:8545/echo --bytes 1024 --verify-echo \
+    --threads 2 --connections 64 --in-flight 256 --rate 100000 --warmup 1s --time-limit 10s
+```
+
+### Independent Load Generators
+
+Use [wrk2](https://github.com/giltene/wrk2) against any HTTP echo server at the same connection count, byte count, and offered rate.
+`bench/http.lua` generates the binary body once per worker and verifies every echoed response.
+A 30-second interval covers wrk2's calibration period:
+
+```sh
+wrk -t2 -c64 -d30s -R10000 --latency -s bench/http.lua http://127.0.0.1:8545/echo -- 1024
+```
+
+A native HTTP/1.1 connection pipelines up to `--pipeline-depth` calls and receives their responses in order.
+wrk and the native driver without `--rate` are closed-loop drivers; wrk2 and the native driver with `--rate` schedule an offered rate and charge delayed sends to latency.
+Report those load models separately, and inspect saturation and errors before reading their percentiles together.
+The Lua driver verifies response bytes, as the native driver does with `--verify-echo`.
+
+## Results
+
+These are guidance numbers for rough expectations, not percent-accurate measurements.
+Each table names its machine, the server's CPU class and its date in the note under it, on Release builds over loopback.
+The Intel Core i9-13950HX ran Linux 7.3, GCC 16.2, Rust 1.99 and Python 3.14 with the powersave governor on a shared desktop, every point waiting for a one-minute load average below 4.
+Its server took the even P-core CPUs 0 and 2, or 0 through 8 for wider runs, and the driver CPUs 8 and 10, or the E-cores 16 through 31 for wider runs.
+
+### Backend Costs
 
 What does one request cost on each I/O backend, and how do the costs move with connections, body size and pipelining?
 One server loop answers 64 or 10,000 connections of 1 KiB or 64 KiB PUT echoes at pipeline depth 1 or 16, each point three times.
@@ -78,7 +144,7 @@ done
 Server CPU comes from `perf stat -e task-clock` over the server process, divided by the requests its counters report.
 Submissions, completions and kernel enters per request come from the same counters: on io_uring a kernel enter is one `io_uring_enter`, on epoll one `epoll_wait`, and a pass is one walk over the connections the loop found ready.
 
-## Pipelining Depth
+### Pipelining Depth
 
 How much does pipelining raise the throughput of a few connections, and what does it cost in latency?
 The server's `--pipelined-requests` must be at least the driver's `--pipeline-depth`, or the server reads a connection's later requests only as earlier ones finish.
@@ -100,25 +166,27 @@ for connections in 1 4 64; do
 done
 ```
 
-| Machine                                       | Class      | Connections | Depth | Requests/s | p50, µs | p99, µs | Server CPU, µs/request | Date       |
-| :-------------------------------------------- | :--------- | ----------: | ----: | ---------: | ------: | ------: | ---------------------: | :--------- |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           1 |     1 |    122,282 |       8 |      12 |                    5.1 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           1 |     4 |    277,003 |      14 |      23 |                    4.4 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           1 |    16 |    307,483 |      53 |      74 |                    4.1 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           1 |    64 |    321,304 |     205 |     238 |                    3.9 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           4 |     1 |    291,754 |      14 |      18 |                    4.1 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           4 |     4 |    339,806 |      47 |      74 |                    3.7 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           4 |    16 |    341,152 |     188 |     229 |                    3.7 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           4 |    64 |    348,120 |     754 |     819 |                    3.6 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |          64 |     1 |    337,935 |     180 |     246 |                    3.4 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |          64 |     4 |    378,116 |     688 |     819 |                    3.3 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |          64 |    16 |    361,575 |   2,884 |   3,146 |                    3.4 | 2026-10-27 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |          64 |    64 |    369,662 |  11,534 |  12,583 |                    3.4 | 2026-10-27 |
+| Connections | Depth | Requests/s | p50, µs | p99, µs | Server CPU, µs/request |
+| ----------: | ----: | ---------: | ------: | ------: | ---------------------: |
+|           1 |     1 |    122,282 |       8 |      12 |                    5.1 |
+|           1 |     4 |    277,003 |      14 |      23 |                    4.4 |
+|           1 |    16 |    307,483 |      53 |      74 |                    4.1 |
+|           1 |    64 |    321,304 |     205 |     238 |                    3.9 |
+|           4 |     1 |    291,754 |      14 |      18 |                    4.1 |
+|           4 |     4 |    339,806 |      47 |      74 |                    3.7 |
+|           4 |    16 |    341,152 |     188 |     229 |                    3.7 |
+|           4 |    64 |    348,120 |     754 |     819 |                    3.6 |
+|          64 |     1 |    337,935 |     180 |     246 |                    3.4 |
+|          64 |     4 |    378,116 |     688 |     819 |                    3.3 |
+|          64 |    16 |    361,575 |   2,884 |   3,146 |                    3.4 |
+|          64 |    64 |    369,662 |  11,534 |  12,583 |                    3.4 |
 
-A depth of 4 lets one connection serve 2.3 times the requests of a depth of 1 on both machines, while deeper pipelines mostly add latency.
+> Measured on 1 server core of an Intel Core i9-13950HX with the `serial` class on October 27, 2026.
+
+A depth of 4 lets one connection serve 2.3 times the requests of a depth of 1, while deeper pipelines mostly add latency.
 The client composes every call a connection may still take into one send, and dials another connection only while an origin waits for more calls than its open ones have room for.
 
-## Noise Cost
+### Noise Cost
 
 What does Noise encryption cost per request and per connection?
 Generate the keys once, then start the server under each pattern in turn; it prints its public key at startup:
@@ -149,20 +217,22 @@ done
 Add `--server-key` with the printed public key against the IK server, and `--close` to open a new connection for every request.
 `UCALL_CLIENT_KEY` and `UCALL_SERVER_KEY` keep the keys out of the command line.
 
-| Machine                                       | Class      | Payload | Security  | Connections | Requests/s | p50, µs | p99, µs | Server CPU, µs/request | Date       |
-| :-------------------------------------------- | :--------- | :------ | :-------- | :---------- | ---------: | ------: | ------: | ---------------------: | :--------- |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 1 KiB   | Plaintext | Kept alive  |    366,722 |     688 |   1,049 |                    2.7 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 1 KiB   | Plaintext | Closed      |     46,406 |   3,801 |  22,020 |                   14.2 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 1 KiB   | Noise XX  | Kept alive  |    290,926 |     885 |   1,114 |                    3.5 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 1 KiB   | Noise XX  | Closed      |      4,062 |  65,012 |  67,109 |                  247.7 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 1 KiB   | Noise IK  | Kept alive  |    292,451 |     885 |   1,114 |                    3.4 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 1 KiB   | Noise IK  | Closed      |      3,396 |  75,497 |  83,886 |                  295.9 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | Plaintext | Kept alive  |     24,884 |  10,486 |  12,059 |                   40.4 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | Plaintext | Closed      |     16,886 |  14,680 |  30,409 |                   55.8 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | Noise XX  | Kept alive  |     11,014 |  23,069 |  30,409 |                   91.1 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | Noise XX  | Closed      |      3,021 |  88,080 |  88,080 |                  332.7 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | Noise IK  | Kept alive  |     12,626 |  20,972 |  23,069 |                   79.6 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | Noise IK  | Closed      |      2,544 | 100,663 | 130,023 |                  393.3 | 2026-10-25 |
+| Payload | Security  | Connections | Requests/s | p50, µs | p99, µs | Server CPU, µs/request |
+| :------ | :-------- | :---------- | ---------: | ------: | ------: | ---------------------: |
+| 1 KiB   | Plaintext | Kept alive  |    366,722 |     688 |   1,049 |                    2.7 |
+| 1 KiB   | Plaintext | Closed      |     46,406 |   3,801 |  22,020 |                   14.2 |
+| 1 KiB   | Noise XX  | Kept alive  |    290,926 |     885 |   1,114 |                    3.5 |
+| 1 KiB   | Noise XX  | Closed      |      4,062 |  65,012 |  67,109 |                  247.7 |
+| 1 KiB   | Noise IK  | Kept alive  |    292,451 |     885 |   1,114 |                    3.4 |
+| 1 KiB   | Noise IK  | Closed      |      3,396 |  75,497 |  83,886 |                  295.9 |
+| 64 KiB  | Plaintext | Kept alive  |     24,884 |  10,486 |  12,059 |                   40.4 |
+| 64 KiB  | Plaintext | Closed      |     16,886 |  14,680 |  30,409 |                   55.8 |
+| 64 KiB  | Noise XX  | Kept alive  |     11,014 |  23,069 |  30,409 |                   91.1 |
+| 64 KiB  | Noise XX  | Closed      |      3,021 |  88,080 |  88,080 |                  332.7 |
+| 64 KiB  | Noise IK  | Kept alive  |     12,626 |  20,972 |  23,069 |                   79.6 |
+| 64 KiB  | Noise IK  | Closed      |      2,544 | 100,663 | 130,023 |                  393.3 |
+
+> Measured on 1 server core of an Intel Core i9-13950HX with the `serial` class on October 25, 2026.
 
 These rows measure the classical X25519 suite and predate the hybrid ML-KEM-768 default.
 On kept-alive connections Noise costs 21% of the 1 KiB throughput and about half of the 64 KiB throughput.
@@ -205,19 +275,21 @@ for url in http://127.0.0.1:8545/echo http://127.0.0.1:8080/echo https://127.0.0
 done
 ```
 
-| Machine                                       | Class      | Payload | Path                  | Requests/s | p50, µs | p99, µs | Date       |
-| :-------------------------------------------- | :--------- | :------ | :-------------------- | ---------: | ------: | ------: | :--------- |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 1 KiB   | UCall directly        |    360,735 |     161 |   1,700 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 1 KiB   | nginx plaintext proxy |    141,445 |     443 |     534 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 1 KiB   | nginx TLS 1.3 proxy   |    105,547 |     564 |   1,160 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | UCall directly        |     24,904 |   2,440 |   3,800 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | nginx plaintext proxy |     22,900 |   2,660 |   3,920 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | 64 KiB  | nginx TLS 1.3 proxy   |     16,443 |   4,150 |   5,850 | 2026-10-25 |
+| Payload | Path                  | Requests/s | p50, µs | p99, µs |
+| :------ | :-------------------- | ---------: | ------: | ------: |
+| 1 KiB   | UCall directly        |    360,735 |     161 |   1,700 |
+| 1 KiB   | nginx plaintext proxy |    141,445 |     443 |     534 |
+| 1 KiB   | nginx TLS 1.3 proxy   |    105,547 |     564 |   1,160 |
+| 64 KiB  | UCall directly        |     24,904 |   2,440 |   3,800 |
+| 64 KiB  | nginx plaintext proxy |     22,900 |   2,660 |   3,920 |
+| 64 KiB  | nginx TLS 1.3 proxy   |     16,443 |   4,150 |   5,850 |
+
+> Measured on 1 server core of an Intel Core i9-13950HX with the `serial` class and 1 nginx worker on October 25, 2026.
 
 The proxy hop alone costs about 60% of the 1 KiB throughput, and TLS 1.3 then takes another 20% to 25% of what remains.
 wrk and the native driver differ, so compare rows within each table.
 
-## Loop Scaling
+### Loop Scaling
 
 Does one server scale across event loops and cores?
 The server's loops take one even P-core CPU each, and the driver's 8 threads take the E-cores:
@@ -235,16 +307,18 @@ for loops in 1 2 4 8; do
 done
 ```
 
-| Machine                                       | Class      | Event loops | Requests/s | Requests/s per loop | p50, µs | p99, µs | Server CPU, µs/request | Date       |
-| :-------------------------------------------- | :--------- | ----------: | ---------: | ------------------: | ------: | ------: | ---------------------: | :--------- |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           1 |    302,841 |             302,841 |     852 |   1,180 |                    3.4 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           2 |    571,008 |             285,504 |     885 |   1,245 |                    3.5 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           4 |    966,160 |             241,540 |   1,114 |   1,311 |                    4.1 | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   |           8 |    858,922 |             107,365 |   2,490 |   2,621 |                    5.7 | 2026-10-25 |
+| Event loops | Requests/s | Requests/s per loop | p50, µs | p99, µs | Server CPU, µs/request |
+| ----------: | ---------: | ------------------: | ------: | ------: | ---------------------: |
+|           1 |    302,841 |             302,841 |     852 |   1,180 |                    3.4 |
+|           2 |    571,008 |             285,504 |     885 |   1,245 |                    3.5 |
+|           4 |    966,160 |             241,540 |   1,114 |   1,311 |                    4.1 |
+|           8 |    858,922 |             107,365 |   2,490 |   2,621 |                    5.7 |
 
-On the Intel machine two loops reach 1.9 times one loop and four reach 3.2 times; at 8 loops the server fills all eight P-cores and serves less than at four, and that run does not separate the server's limit from the driver's.
+> Measured on the 8 P-cores of an Intel Core i9-13950HX with the `serial` class on October 25, 2026.
 
-## Connection Scale
+Two loops reach 1.9 times one loop and four reach 3.2 times; at 8 loops the server fills all eight P-cores and serves less than at four, and that run does not separate the server's limit from the driver's.
+
+### Connection Scale
 
 Do admission, memory and tail latency hold at 10,000 connections?
 Both runs offer a fixed 20,000 requests/s, so each of the 10,000 connections idles most of the time.
@@ -258,15 +332,17 @@ taskset -c 16-31 build_release/ucall_bench_http --url http://127.0.0.1:8545/echo
     --threads 4 --connections 10000 --in-flight 10000 --rate 20000 --warmup 2s --time-limit 10s --format json
 ```
 
-| Machine                                       | Class      | Backend          | Connections |  Budget | Requests/s | p50, µs | p99, µs | Server CPU, µs/request | Resident at startup | Resident under load | Date       |
-| :-------------------------------------------- | :--------- | :--------------- | ----------: | ------: | ---------: | ------: | ------: | ---------------------: | ------------------: | ------------------: | :--------- |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | automatic        |          64 |   1,088 |     20,000 |      98 |     139 |                   14.6 |          25,596 KiB |          25,720 KiB | 2026-10-25 |
-| Intel i9-13950HX, 8P+16E cores, 1 domain      | `serial`   | automatic        |      10,000 |  11,024 |     20,000 |     172 |   1,016 |                   10.2 |         171,256 KiB |         171,496 KiB | 2026-10-25 |
+| Backend   | Connections | Budget | Requests/s | p50, µs | p99, µs | CPU, µs/request | RSS at start | RSS under load |
+| :-------- | ----------: | -----: | ---------: | ------: | ------: | --------------: | -----------: | -------------: |
+| automatic |          64 |  1,088 |     20,000 |      98 |     139 |            14.6 |   25,596 KiB |     25,720 KiB |
+| automatic |      10,000 | 11,024 |     20,000 |     172 |   1,016 |            10.2 |  171,256 KiB |    171,496 KiB |
 
-The Intel server preallocates about 15 KiB per budgeted connection, 145,660 KiB across the 9,936 extra connections, and grows by under 250 KiB under load.
+> Measured on 4 P-cores of an Intel Core i9-13950HX with the `serial` class on October 25, 2026.
+
+The server preallocates about 15 KiB per budgeted connection, 145,660 KiB across the 9,936 extra connections, and grows by under 250 KiB under load.
 To repeat the runs across a real NIC, start the server with `--host 0.0.0.0` and point the driver at its address.
 
-## Receive Pool
+### Receive Pool
 
 How large should the buffers of an io_uring loop's receive pool be?
 A kernel read lands in the buffer the kernel is filling and continues in the next one, so a pipelined burst that straddles two buffers reaches the loop as two completions, with a request split between them.
@@ -274,18 +350,20 @@ UCall cuts the pool into buffers as large as a socket's receive buffer, at least
 
 The rows below ran ServEval on loopback with 64 connections over 4 loops, 100 small `tool` calls in flight per connection, and a 16 MiB pool per loop cut into a forced count of buffers; the last row grew the pool to keep 16 buffers of 8 MiB:
 
-| Machine                    | Buffers | Buffer bytes | Calls/s   | Server CPU, µs/call | Bytes copied per call | Date       |
-| :------------------------- | ------: | -----------: | --------: | ------------------: | --------------------: | :--------- |
-| AWS Neoverse-V2, 2 domains |       2 |        8 MiB | 1,416,046 |                4.74 |                 2,663 | 2026-11-26 |
-| AWS Neoverse-V2, 2 domains |       4 |        4 MiB | 1,359,420 |                4.78 |                 2,686 | 2026-11-26 |
-| AWS Neoverse-V2, 2 domains |       8 |        2 MiB | 1,315,418 |                4.79 |                 2,691 | 2026-11-26 |
-| AWS Neoverse-V2, 2 domains |      16 |        1 MiB | 1,261,431 |                4.77 |                 2,715 | 2026-11-26 |
-| AWS Neoverse-V2, 2 domains |      32 |      512 KiB | 1,129,966 |                4.83 |                 2,762 | 2026-11-26 |
-| AWS Neoverse-V2, 2 domains |      16 |        8 MiB | 1,386,259 |                4.76 |                 2,680 | 2026-11-26 |
+| Buffers | Buffer bytes |   Calls/s | Server CPU, µs/call | Bytes copied per call |
+| ------: | -----------: | --------: | ------------------: | --------------------: |
+|       2 |        8 MiB | 1,416,046 |                4.74 |                 2,663 |
+|       4 |        4 MiB | 1,359,420 |                4.78 |                 2,686 |
+|       8 |        2 MiB | 1,315,418 |                4.79 |                 2,691 |
+|      16 |        1 MiB | 1,261,431 |                4.77 |                 2,715 |
+|      32 |      512 KiB | 1,129,966 |                4.83 |                 2,762 |
+|      16 |        8 MiB | 1,386,259 |                4.76 |                 2,680 |
+
+> Measured on 2 sockets of AWS Neoverse V2 cores on November 26, 2026.
 
 The CPU per call stays flat while the calls per second fall with the buffer's size, not with the count, as the split requests wait for their rest.
 
-## File Replies
+### File Replies
 
 What does a file reply cost when the server reads it through `O_DIRECT` windows and sends it without a copy?
 The server serves `GET /file/{name}` from `--reply-directory`, and 64 connections fetch one file each at pipeline depth 4:
@@ -304,49 +382,11 @@ done
 kill -INT $server && wait $server
 ```
 
-## Driver Flags
+## Knobs
 
-`--requests`, `--time-limit`, or both bound the measured phase, which stops issuing at whichever comes first and then drains its outstanding calls.
-`--warmup-requests` and `--warmup` bound the unmeasured phase the same way, and it finishes before the measured phase begins.
-Durations read like `200ms`, `10s` or `2m`.
-Each worker records latencies into its own histogram of 16 linear bins per power of two nanoseconds, merged after timing ends, so a percentile reads at most 1/16 high and recording a completion neither allocates nor sorts.
-The report prints the mean, p50, p90, p99, p99.9, p99.99, and maximum in microseconds.
-The driver timestamps each batch immediately after its polling call returns.
-Latency includes submission, queueing, transport progress, and completion observation by that worker; it is not a kernel completion timestamp.
-Throughput covers the measured ForkUnion dispatch through response verification, release, and completion of every worker.
-The total row's `driver_cpu_us_per_request` divides the driver's user and system time over the measured phase by its successful requests.
-Its `driver_busy_fraction` divides the same time by the elapsed time of every client, so a fraction near 1 means the driver, not the server, bounded the run.
-Rejected submissions, failed exchanges, and incorrect echo bytes are counted and produce a nonzero exit status.
+The server's own counters, several targets at once and retained replies each answer a narrower question than the tables above.
 
-`--backend` and `--cpu-class-ceiling` select the implementation and kernel bundle, and the report prints each active worker's resolved choices.
-Explicit unsupported selections fail instead of silently changing the experiment.
-`--help` lists every flag; each one also reads its default from a `UCALL_` variable named after it, so `UCALL_TIME_LIMIT=10s` stands in for `--time-limit 10s` and the command line overrides it.
-`--pin` lets the ForkUnion pool pin each worker to its own core where the operating system allows, and the report says whether it did.
-`--seed` fixes the request body bytes, drawn from SplitMix64, or draws a fresh seed for `random`.
-`--format json` prints one JSON object per row instead: the configuration, the total, each origin, and each worker.
-For the key-value example, seed a value first and use its URL with `--verb get --bytes 0`, omitting `--verify-echo`.
-`--response-bytes N` checks only each response body's length, for services whose replies are not echoes, like the 2-byte sum.
-`http+noise://` URLs need `--client-key`, the client's 64-digit hexadecimal static private key, and run Noise XX, admitting whatever key the server shows.
-Adding `--server-key`, the server's public key in the same spelling, switches them to Noise IK.
-
-`--close` requests connection closure after every response, measuring connection churn separately from keep-alive reuse.
-`--pipeline-depth N` lets each connection send up to `N` calls before their responses arrive, through the client's `max_pipelined_calls`; the default of 1 waits a round trip per call.
-Only idempotent calls pipeline: a POST, or a call whose headers close the connection, waits for every call ahead of it.
-The server answers pipelined requests in order at any depth, and its interface's `max_pipelined_requests` decides how many of them it dispatches at once.
-
-## Open-Loop Load
-
-By default each in-flight slot sends its next call as soon as the previous one completes, a closed loop that slows down with the server and hides queueing delay.
-`--rate N` instead follows one fixed arrival schedule of `N` requests per second, interleaved across workers, so each worker issues at its share of it.
-Latency is then measured from each call's __intended__ send time, so a call delayed by a busy slot or a slow server counts that delay, and coordinated omission stays visible in the tail.
-A worker without an idle slot keeps its due arrivals queued, and sleeps when it has nothing in flight and the next arrival is in the future.
-
-```sh
-build_release/ucall_bench_http --url http://127.0.0.1:8545/echo --bytes 1024 --verify-echo \
-    --threads 2 --connections 64 --in-flight 256 --rate 100000 --warmup 1s --time-limit 10s
-```
-
-## Server Counters
+### Server Counters
 
 The driver reads no counters from the server, so it prints where they come from instead.
 The native server and every native example print their counters when stopped with `SIGINT` or `SIGTERM`, then exit with 130, as shells report a command `SIGINT` ended: one line per event loop from `ucall_server_event_loop_statistics()` and one per batch endpoint from `ucall_server_batch_endpoint_statistics()`:
@@ -386,7 +426,7 @@ The native server and every native example share these flags:
 - `--stats human|json`: the format of the counters printed at exit.
 - `--reply-directory PATH`: the directory path parts of replies open files beneath, on a filesystem that takes `O_DIRECT` reads; the native server answers `GET /file/{name}` with the file `name` beneath it.
 
-## Multiple Targets
+### Multiple Targets
 
 Repeat `--url` to exercise several logical targets through each active client's connection and call budgets.
 Measured and warmup requests are split as evenly as possible across targets and active clients, with a fixed in-flight reservation for each target.
@@ -401,7 +441,7 @@ build_release/ucall_bench_http \
     --threads 2 --connections 64 --in-flight 256 --requests 100000 --warmup-requests 10000
 ```
 
-## Retained Replies
+### Retained Replies
 
 For retained replies, use `--reorder` against `ucall_example_echo`, which serves `/echo/reordered`.
 The service retains the first tagged request until its partner arrives, then publishes member 1 before member 0, without sleeping or blocking a polling thread.
@@ -412,18 +452,3 @@ Each retained member occupies an HTTP/1.1 connection until its partner arrives, 
 The report prints that effective capacity; ordinary echo can queue more calls than open connections.
 With `--pipeline-depth`, partners may share a connection, so the server must dispatch at least two requests per connection.
 The requested ForkUnion worker count remains fixed; workers beyond the available per-target budgets stay idle, and the report shows the active client count.
-
-## Independent Load Generators
-
-Use [wrk2](https://github.com/giltene/wrk2) against any HTTP echo server at the same connection count, byte count, and offered rate.
-`bench/http.lua` generates the binary body once per worker and verifies every echoed response.
-A 30-second interval covers wrk2's calibration period:
-
-```sh
-wrk -t2 -c64 -d30s -R10000 --latency -s bench/http.lua http://127.0.0.1:8545/echo -- 1024
-```
-
-A native HTTP/1.1 connection pipelines up to `--pipeline-depth` calls and receives their responses in order.
-wrk and the native driver without `--rate` are closed-loop drivers; wrk2 and the native driver with `--rate` schedule an offered rate and charge delayed sends to latency.
-Report those load models separately, and inspect saturation and errors before reading their percentiles together.
-The Lua driver verifies response bytes, as the native driver does with `--verify-echo`.

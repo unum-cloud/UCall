@@ -34,9 +34,9 @@ path = "rust/lib.rs"
 
 [dependencies]
 # CMake builds each crate's tree in place of downloading the revision the submodule pins.
-forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "fb22dd6921195fcc0b4441be540c26bbcf5bbffd", default-features = false }
-smashtable = { version = "1.0.0-rc.1", git = "https://github.com/ashvardanian/SmashTable", rev = "36ec681da1874d63ef4b57114405df00e426728a" }
-stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "bd9e05ef5d76ccdbdc1522e151533c0e6d501dde", default-features = false }
+forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "cde00da6d51120dabc366f553c3b9a8dad7d1d17", default-features = false }
+smashtable = { version = "1.0.0-rc.1", git = "https://github.com/ashvardanian/SmashTable", rev = "6e956bd68ed64a2cbf7f81e691f068d53b5bbb99" }
+stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "db06dd459a8b2ed30105b68e286cda7b0303366d", default-features = false }
 
 [build-dependencies]
 # The library is CMake's to build, so `build.rs` drives it rather than restating its per-class flags.
@@ -44,6 +44,6 @@ cmake = "0.1"
 
 [dev-dependencies]
 # The examples poll from a ForkUnion pool and pass its errors through `?`, which needs `std`.
-forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "fb22dd6921195fcc0b4441be540c26bbcf5bbffd", default-features = false, features = ["std"] }
+forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "cde00da6d51120dabc366f553c3b9a8dad7d1d17", default-features = false, features = ["std"] }
 # The file-part tests open descriptors with `O_DIRECT`, whose value differs between architectures.
 libc = "0.2"

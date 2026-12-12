@@ -1,15 +1,15 @@
 # UCall for C
 
-Include `ucall/ucall.h` for the whole interface, or include `types.h`, `client.h`, and `server.h` separately beneath `ucall/`.
-Every operation that can fail takes its named argument struct and writes a `ucall_outcome_t`.
-Getters that cannot fail and handle release functions take their arguments directly.
-The [C++](../cpp/README.md), [Python](../python/README.md), [Rust](../rust/README.md), [Go](../golang/README.md) and [Mojo](../mojo/README.md) bindings wrap this ABI and keep its polling model: the application starts every thread.
+The C ABI is UCall's one versioned interface: one named argument struct per verb, and a `ucall_outcome_t` for every failure.
+The [C++](../cpp/README.md), [Python](../python/README.md), [Rust](../rust/README.md), [Go](../golang/README.md) and [Mojo](../mojo/README.md) bindings wrap it and keep its polling model, in which the application starts every thread.
+Each section below also holds the rules every binding shares, and the other guides link to it.
 
 ## Installation
 
-Link `ucall::static` or `ucall::shared`, each a single library containing every enabled backend.
+Include `ucall/ucall.h` for the whole interface, or `types.h`, `client.h` and `server.h` beneath `ucall/` separately.
+Link `ucall::static` or `ucall::shared`, each one library holding every enabled backend.
 An installed tree or the SDK archive finds them through `find_package(ucall)`, and the shared library through `pkg-config --libs ucall` too.
-Building them takes CMake 4.3 and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026.
+[Build Controls](../cmake/README.md) lists the toolchains, switches and install components.
 
 ```sh
 cmake -B build -D UCALL_BUILD_TEST=ON -D UCALL_BUILD_EXAMPLES=ON && cmake --build build
@@ -117,45 +117,57 @@ int main(void) {
 ## Serving
 
 Initialize the server, then register routes from any thread until the first loop opens or the first stop; later registrations answer `ucall_status_contended_k`.
-`ucall_server_take_call()` drives one loop with a bounded wait; zero timeout performs one nonblocking progress round.
+Templates capture `{name}` segments and a greedy `{*name}` tail, and registering one template and verb twice answers `ucall_status_already_exists_k`.
+Routing is exact: empty segments are segments and a trailing slash is significant, so `/users` and `/users/` are different paths.
+Literal segments match before captures, and captures before a trailing wildcard.
+A path no route takes answers 404, and a path whose routes take other verbs answers 405 with `allow`.
+GET routes serve HEAD, `OPTIONS` answers 204 with `allow`, and a request that cannot be parsed answers 400, 413 or 501 before reaching any handler.
+`Expect: 100-continue` gets its interim response once the request is next and its body is wanted.
+
+`ucall_server_take_call()` drives one loop with a bounded wait, and a zero timeout performs one nonblocking progress round.
 `ucall_server_take_calls()` drives it continuously until `ucall_server_stop()` or failure.
 An interface's `listen_descriptor` accepts on a listening socket the caller opened, such as one systemd passed in, instead of binding `address`; UCall accepts on duplicates and never closes it.
 The resolved options fill each interface's `memory_domain` with the NUMA node the kernel ties its device to, or -1, so the application inits and polls from threads there; UCall places nothing by it.
-Routing is exact: empty segments are segments and a trailing slash is significant.
-A path no route takes answers 404, other verbs' routes answer 405 with `allow`, GET routes serve HEAD, `OPTIONS` answers 204 with `allow`, and `Expect: 100-continue` gets its interim response once the request is next and its body is wanted.
+The `metrics_*` configuration reports StatsD counters, and `log` receives every line the server writes.
+
 Once an interface holds its whole `max_concurrent_connections` budget, a new peer evicts the idle keep-alive connection that progressed least recently.
 A connection that has not yet carried a request is never idle in this sense, so it is never evicted: its peer may have sent that request already.
 A server interface's `max_pipelined_requests` bounds the requests one connection holds at once; zero means one, and replies leave in request order.
 Replies shorter than a page and ready together leave in one gathered send, up to what the socket's send buffer takes, on every POSIX backend; IOCP and Registered I/O send them one at a time.
-Servers support immutable routes, size and latency based application batching, retained request views, and content, error, vectored and streamed replies.
-The `metrics_*` configuration reports StatsD counters.
-The first `ucall_server_stop()` drains: listeners and idle connections close, and every held request gets its reply before its connection closes, its handler's own or the loop's 504 once the reply deadline passed; a second stop cuts what is still in flight.
+`max_request_bytes` caps a request's head and buffered body, answering 413 past it.
+
+The first `ucall_server_stop()` drains: listeners and idle connections close, and every held request gets its reply before its connection closes.
+That reply is its handler's own, or the loop's 504 once the reply deadline passed, and a second stop cuts what is still in flight.
 `ucall_server_close()` stops accepting requests and drains as that first stop does.
 Each loop retires on the thread that polled it, whose takes keep polling it until one answers `ucall_status_connection_closed_k`, or in the close when no thread did.
-Backends other than io_uring also let the close poll a loop once the take polling it on another thread returned, while an io_uring ring admits only the thread that first entered it, so there the close waits for that thread's next take, unless a second stop cut the server first, as every free does.
-The requests it already handed out stay answerable until the drain ends, while a later stop still cuts.
+Backends other than io_uring let the close poll a loop once the take polling it on another thread returned.
+An io_uring ring admits only the thread that first entered it, so there the close waits for that thread's next take, unless a second stop cut the server first, as every free does.
+The requests the server already handed out stay answerable until the drain ends, while a later stop still cuts.
 Once every loop retired, the close releases their sockets and listeners, queues and buffers, then the routes, reply directories and batch buffers, at once, leaving a shell whose later takes answer `ucall_status_uninitialized_k`.
 A close never runs from a callback of a call it holds, such as an endpoint or batch callback of its server, as the drain waits for that call.
-Statistics reads, endpoint registrations and binds on a closed server, every verb on a request it handed out, and every call and take on its bound clients, answer `ucall_status_uninitialized_k`.
-`ucall_client_close()` cancels the client's calls in flight and releases its connections and buffers, and its later calls, takes and streamed body pulls answer the same way; a bound client's loop cancels its calls on its next round.
-The responses it already returned stay readable, as they live in a pool that outlives the client.
+Statistics reads, registrations and binds on a closed server, every verb on a request it handed out, and every call and take on its bound clients answer `ucall_status_uninitialized_k`.
+`ucall_client_close()` cancels the client's calls in flight and releases its connections and buffers, and its later calls, takes and streamed body pulls answer the same way.
+A bound client's loop cancels its calls on its next round, and the responses a client already returned stay readable, as they live in a pool that outlives it.
 Both closes return nothing, do nothing for `NULL` or a repeat, and leave the free to delete the handle.
 They exist for languages whose handles are shared references; C, C++ and Rust may call the free alone, which does the close's work first.
-Stop the server, join its polling threads, and finish application use of retained requests before freeing it.
-Native I/O retirement during teardown can block.
+Stop the server, join its polling threads, and finish application use of retained requests before freeing it; native I/O retirement during teardown can block.
 
 ## Requests
 
 Request handles own immutable received bytes and can outlive their callback until a reply or `ucall_server_release()` consumes them or the server is freed.
-Each request can be replied to independently, including after the callback returns.
-A request no reply claims within the server's `reply_timeout_microseconds`, 30 seconds unless set, is answered 504 by its loop, a drain included; the holder's later reply then answers `ucall_status_already_exists_k`, and a reply or a release gives the handle back, so a forgotten request costs its peer a timeout and never hangs a stop.
+Each request can be replied to independently, from any thread, including after the callback returns, while responses still leave each connection in request order.
+A request no reply claims within the server's `reply_timeout_microseconds`, 30 seconds unless set, is answered 504 by its loop, a drain included.
+The holder's later reply then answers `ucall_status_already_exists_k`, and a reply or a release gives the handle back, so a forgotten request costs its peer a timeout and never hangs a stop.
+`ucall_server_release()` answers 500 at once, for a holder that knows it will not reply, and leaves a begun streamed reply for its holder to end.
+`ucall_server_identity()` numbers each server uniquely, so every binding stamps its requests with it and refuses a verb naming another server, with `ucall_status_invalid_argument_k`, before touching the request.
+
 `ucall_server_request_path()` answers the request target without its query, still percent-encoded, beside the segment and parameter accessors, and `ucall_server_request_query()` answers the raw query after the first `?`.
 `ucall_decode_percent()` decodes the `%XX` escapes of either, and `+` as a space in a query.
-`ucall_server_request_fields_count()` and `ucall_server_request_field()` walk the header fields in arrival order, names lowercased and values trimmed, beside the by-name `ucall_server_request_header()`; responses offer the same pair.
+`ucall_server_request_fields_count()` and `ucall_server_request_field()` walk the header fields in arrival order, names lowercased and values trimmed, beside the case-insensitive `ucall_server_request_header()`; responses offer the same pair.
 `ucall_server_request_peer()` reports which configured interface a request arrived on, the peer's authenticated Noise static key, zero on plaintext interfaces, and its `ucall_peer_address_t`: IPv4, IPv6 with its scope, or AF_UNIX.
 Multipart bodies are read part by part through `ucall_server_request_parts_count()` and `ucall_server_request_part()`.
+The body arrives whole, decoded from chunked framing if it was sent that way, and every byte view has an explicit length, including empty and binary values.
 Every reply takes a pointer to the request handle and clears it once it took the request, on success, on connection closure, or with a reply left deferred, so a caller holding a non-null handle knows it still owes a reply.
-All byte views have an explicit length, including empty and binary values.
 
 ## Files & Streams
 
@@ -191,7 +203,9 @@ A lost connection cuts a stream, and so does a reply deadline passing without a 
 The stream is chunked for HTTP/1.1 peers, keeps identity framing when its headers declare `Content-Length`, and is delimited by the close for HTTP/1.0 peers.
 An append reports `ucall_status_would_block_k`, queueing nothing, while the socket lags too far behind; retry once the peer catches up.
 
-Vectored replies and stream chunks take reply parts: bytes, a range of a file descriptor the caller keeps open until the outcome is final, or a range of a path opened beneath one of the interface's `reply_directories`.
+Vectored replies and stream chunks take reply parts of four kinds.
+Bytes are copied before the call returns, and memory is sent in place until the kernel let go of it.
+A file part is a range of a descriptor the caller keeps open until the outcome is final, and a path part a range of a file opened beneath one of the interface's `reply_directories`.
 A worker thread holding a retained request answers with a header and a file, while another thread polls the loop that sends it:
 
 ```c
@@ -207,18 +221,30 @@ if (ucall_outcome_wait(&sent) != ucall_status_success_k)
     fprintf(stderr, "%s: %s\n", ucall_status_name(sent.status), sent.message);
 ```
 
-The event loop opens path parts unbuffered and switches a caller's descriptor to unbuffered, blocking reads when its part is queued, `O_DIRECT` on Linux and FreeBSD and `F_NOCACHE` on macOS, refusing one that cannot switch, while Windows reopens the file unbuffered; it reads aligned extents itself before sending the requested slice.
+The event loop opens path parts unbuffered and switches a caller's descriptor to unbuffered, blocking reads when its part is queued: `O_DIRECT` on Linux and FreeBSD and `F_NOCACHE` on macOS, while Windows reopens the file unbuffered.
+It refuses a descriptor that cannot switch, and reads aligned extents itself before sending the requested slice.
 Paths are copied before the call returns, and empty or absolute paths, `..` components and any resolution leaving the directory are refused.
-A reply with file or path parts publishes its outcome as `ucall_status_deferred_k`, then success once they are sent, or the cause; a refusal before the head becomes `404` or `416`, and a failure after it resets the connection.
+A reply with file or path parts publishes its outcome as `ucall_status_deferred_k`, then success once they are sent, or the cause.
+A part failing before the head replaces the reply with 404 for a missing, unreadable or irregular file, 416 for a range past its end and 500 otherwise, while a failure after the head resets the connection.
 Windows and reply segments of a page or more leave through zero-copy sends where the backend has them, so a connection closes only once the kernel let go of what it sent, and resets a peer that stops acknowledging by the linger deadline.
 Shorter segments copy, as pinning them costs more than the copy.
+
+An endpoint registered with `body_delivery` set to `ucall_body_delivery_streamed_k` runs once the head is parsed, and each `ucall_server_request_body_chunk()` takes every byte decoded since the last pull.
+The view stays valid until the next pull, and reads empty once the body ended; on a buffered endpoint the first pull answers the whole body.
+The connection reads on only once the previous bytes were pulled, so a slow handler slows its own peer alone, and no request pipelined behind the body parses before it ended.
+A pull from another thread finishes later through its outcome, while a pull on the request's polling thread with nothing decoded answers `ucall_status_would_block_k`, as nothing arrives while that round runs.
+So handlers hand streamed requests over to be pulled between rounds or on another thread, rather than pull them inside the callback.
 
 ## Batches
 
 Batch callbacks receive the server, a counted array of retained request handles, and the registered context, as request callbacks receive the server, one request and the context.
 The array is valid only during the callback; copy its handles into application-owned storage to defer work without copying request bytes.
-Every loop deposits into one queue per batch endpoint, so batches mix requests from all loops, and partial batches flush at their configured deadline.
-A local batch endpoint, from `ucall_server_add_http_local_batch_endpoint()`, keeps one batch per event loop instead and fires it inside `ucall_server_take_call()` on that loop, with no polling owner.
+A batch is due as soon as `min_batch_size` requests wait, holds at most `max_batch_size`, and goes smaller once its oldest request waited `max_latency_microseconds`; zeros mean 1, 32 and 10 milliseconds.
+Every loop deposits into one queue per pooled batch endpoint, so batches mix requests from all loops, and the callback runs on the thread polling the endpoint through `ucall_server_take_pooled_batch()` or `ucall_server_take_pooled_batches()`, never on an event loop.
+The queue holds as many requests as the interfaces admit at once, connections times pipelined requests, and refuses more with 503.
+A stop answers the requests still queued without calling the callback, and a request a callback neither answers nor keeps is answered 504 at its deadline.
+`ucall_server_batch_endpoint_statistics()` counts batches and requests, and splits the batches into those __filled__ on reaching the maximum, __ready__ on reaching the minimum, and __expired__ once the latency passed.
+A local batch endpoint, from `ucall_server_add_http_local_batch_endpoint()`, keeps one batch per event loop instead and fires it inside `ucall_server_take_call()` on that loop, with no polling owner, and its callback must not take calls itself.
 
 The batch endpoint's polling owner can also manage the queues the batch feeds, with no thread of its own per queue.
 Each USearch, UStore and UForm executor runs one call at a time, and a deferred call on a caller-exclusive executor finishes on that executor's threads, so the owner submits one deferred call per executor and replies from the status words:
@@ -280,13 +306,14 @@ for (; accepted != 0; accepted -= count) {
 ucall_client_free(client);
 ```
 
-Success of `ucall_client_call()` guarantees exactly one completion, and refusal produces none.
+Success of `ucall_client_call()` guarantees exactly one completion, and refusal produces none; a client holding its whole call budget of unretrieved calls refuses more with `ucall_status_contended_k`.
 `ucall_client_take_completed_call()` waits for the one call submitted with a given context, as a blocking call does, leaving every other completion queued for the next `ucall_client_take_completed()`.
 Keep the URL, headers, body, and security-key inputs allocated and unchanged until completion retrieval, which also returns the call's admission credit.
 The connection budget must be positive; a zero call budget uses the connection budget times `max_pipelined_calls`.
 Retrieved responses belong to the caller until `ucall_client_response_free()`, and stay readable after the client is freed; client teardown discards unretrieved results.
 A client whose `server` option names a server shares that server's event loop, as the Quickstart's does, and its `ucall_client_take_completed()` only pops what that loop finished.
 HTTP calls support connection reuse, pipelining, chunked receive framing, redirects, and request deadlines.
+Each call's `ucall_client_call_options_t` carries its own timeout in place of the client's, 3 retries and 5 redirect hops by default, its security, and the client and server keys.
 A client's `max_pipelined_calls` bounds the calls one connection holds at once, and no call is pipelined behind one that is not idempotent or that sends `Connection: close`.
 A pipelined connection lost mid-flight retries its unanswered idempotent calls and finishes the rest with `ucall_status_connection_closed_k`.
 Calls a server left unread when it announced a close are sent again on a new connection.
@@ -361,8 +388,9 @@ ucall_client_options_t client_options = {.max_concurrent_connections = 1,
 ```
 
 The client calls `http+noise://` URLs, which imply Noise XX, and a handler reads the client's authenticated key through `ucall_server_request_peer()`.
+Under XX both sides learn each other's key during the handshake, so both need an authorizer.
 IK clients name the server's key in advance through the call's `noise_peer_key`.
-KK clients connect to a separately configured peer, and a KK server interface names its preknown initiator in `noise_peer_key`.
+KK has both sides know each other in advance: a KK server interface names its one initiator in `noise_peer_key`, and the call presents its own `noise_private_key` or the client's.
 Both sides may also hold a 32-byte `noise_pre_shared_key`, and must match their `key_exchange`, whose zero value is the post-quantum `ucall_key_exchange_x25519_mlkem768_k`.
 An authorizer returning any status but success refuses the peer, and that status becomes the connection's outcome.
 
@@ -371,6 +399,28 @@ An authorizer returning any status but success refuses the peer, and that status
 Every verb that can fail writes a `ucall_outcome_t`: a `ucall_status_t` to branch on, and a static `message` naming what broke, else the status's own name, never freed and `NULL` exactly on success.
 Statuses 0 to 19 are numbered as in every Unum library, and 20 up are UCall's own, from `ucall_status_connection_failed_k` to `ucall_status_would_block_k`.
 `ucall_status_name()` spells a status in lowercase with dashes, as in "already-exists", and `ucall_status_from_name()` reads it back.
+Every binding maps the same statuses to its own error type:
+
+| Status                | Meaning                                                           |
+| :-------------------- | :---------------------------------------------------------------- |
+| `deferred`            | A submitted call has not finished, the only status never final    |
+| `out-of-memory`       | An allocation or reservation could not be satisfied               |
+| `io`                  | A socket, file or entropy source refused to open, read or write   |
+| `malformed`           | The peer sent bytes that do not decode as the expected protocol   |
+| `internal`            | The library broke its contract, which points at a defect          |
+| `overflow`            | A size exceeds its cap or its representable range                 |
+| `uninitialized`       | The handle is `NULL`, never initialized, or closed                |
+| `contended`           | A busy handle or a full budget refused the call rather than wait  |
+| `unsupported`         | The build, backend or machine lacks the requested feature         |
+| `invalid-argument`    | An argument is null, out of range or contradicts another          |
+| `not-found`           | The endpoint, header, parameter or file does not exist            |
+| `already-exists`      | Registered twice, or the request was already answered             |
+| `connection-failed`   | DNS lookup or connection establishment failed                     |
+| `connection-closed`   | The connection closed before the exchange completed               |
+| `timeout`             | The operation exceeded its time budget                            |
+| `handshake-failed`    | The Noise handshake failed to authenticate or agree on keys       |
+| `peer-rejected`       | The peer authorizer declined the authenticated static key         |
+| `would-block`         | A nonblocking call had no progress to report                      |
 
 ```c
 ucall_server_add_http_endpoint(&route);
@@ -387,17 +437,25 @@ A completed client call has its own outcome, independent of the acceptance one, 
 
 ## Threads & Polling
 
-UCall creates no threads.
-Each loop has one application polling owner, and endpoint callbacks execute synchronously on that caller.
-Each batch endpoint has one polling owner, and its callbacks execute on the thread calling `ucall_server_take_pooled_batch()` or `ucall_server_take_pooled_batches()` with the handle its registration returned.
-A deadline cannot preempt a callback.
-One owner at a time may submit, poll, or free a client, on any thread.
+UCall creates no threads, and every callback runs on a thread the application gave to a polling call.
+
+- An endpoint callback, and a local batch callback, runs on the thread inside `ucall_server_take_call()` or `ucall_server_take_calls()` for the loop that received the request.
+- A pooled batch callback runs on the thread calling `ucall_server_take_pooled_batch()` or `ucall_server_take_pooled_batches()` with the handle its registration returned.
+- A server's peer authorizer runs on the polling thread completing the handshake, and a client's on the thread driving the client.
+- A deferred reply or pull finishes as its event loop polls, so waiting for one inside a round of that loop's thread waits on itself.
+
+Each loop and each pooled batch endpoint has one polling owner at a time, and a deadline cannot preempt a callback.
+The continuous takes run until a stop, while the single takes return after one round, waiting up to their timeout, so a loop of them interleaves polling with other work.
+`ucall_server_stop()` works from any thread, callbacks included, and wakes every polling thread.
+One owner at a time may submit, poll, or free a client, on any thread, and a client bound to a server advances only as that loop polls, so its blocking waits belong on that loop's thread between rounds.
 CPU classes select compiled string, cryptographic, and atomic kernels once, at initialization, under the `cpu_class_ceiling` intersected with the initialization thread's capabilities.
 The application keeps those threads on CPUs supporting the picked class; `serial` is the conservative choice for differing capabilities.
 Server shutdown uses baseline atomics and native wakeups, so another thread can stop it without entering CPU-specific code.
 
 ## Design
 
+- __One name per verb across languages.__
+  The bindings put the C verbs on their server and client handles under the same names, such as `take_call`, `request_body_chunk`, `reply_content`, `submit` and `take_completed`, and Go capitalizes them.
 - __Backends.__
   Select `automatic`, `posix`, `linux-epollaio`, `linux-uring612`, `linux-uring618`, `bsd-kqueue`, `windows-iocp`, or `windows-rio` in the server or client configuration; explicit unavailable selections fail.
   All variants use the same HTTP/1.1 and Noise connection automata.

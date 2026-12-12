@@ -1,5 +1,8 @@
 # UCall for C++
 
+The C++ interface is header-only over the C ABI: `cpp/ucall/*.hpp` include only `c/ucall/*.h` and the standard library, and throw nothing.
+Handlers are `noexcept` functions, members or callables the caller keeps, and every fallible verb answers a `status_t` or an `expected<T>`.
+
 ## Installation
 
 Build the static library from a checkout; the C++ headers sit over it and need nothing else:
@@ -9,12 +12,9 @@ cmake -B build_release -D CMAKE_BUILD_TYPE=Release
 cmake --build build_release --target ucall_static
 ```
 
-The C++ interface is header-only over the C one: `cpp/ucall/*.hpp` include only `c/ucall/*.h` and the standard library, and a program links `ucall_static`.
 In CMake, link `ucall::cpp`, which carries the C headers of `ucall::abi` and the archive `ucall::static`, and which `find_package(ucall)` names once installed, or add the repository as a subdirectory.
 The examples poll from a ForkUnion pool, which `forkunion::cpp` links.
-It needs a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026.
-It throws nothing.
-The library picks its I/O backend and CPU kernels when a server or client starts, so one build adapts to the kernel and CPU it runs on.
+[Build Controls](../cmake/README.md) lists the C++23 toolchains and the build switches.
 
 ## Quickstart
 
@@ -72,16 +72,10 @@ Every fallible verb answers a `status_t` or an `expected<T>`, unpacked as `auto 
 
 ## Serving
 
-`server_t::make` takes the interfaces to answer on, as an array whose size the compiler knows, and optionally `server_options_t`: the backend, a CPU class ceiling that caps the picked class rather than demanding one the machine lacks, a `log_t` sink, a StatsD endpoint and the reply deadline.
+`server_t::make` takes the interfaces to answer on, as an array whose size the compiler knows, and optionally `server_options_t`: the backend, a CPU class ceiling, a `log_t` sink, a StatsD endpoint and the reply deadline.
 It fails rather than substituting when the backend is unavailable or the CPU does not run the class.
-An `interface_t` is an address, optionally pinned to a Linux device, with its own security and admission limits, so one server answers plaintext on loopback and Noise on the wire at once.
-`server_t::memory_domain` reports the NUMA node the kernel ties an interface's device to, or -1, so the application inits and polls from threads there; UCall places nothing by it.
-It admits 1024 connections by default, reads one request per connection at a time unless `max_pipelined_requests` allows more, and replies still leave in request order.
-Once an interface holds its whole `max_concurrent_connections` budget, a new peer evicts the idle keep-alive connection that progressed least recently.
-A connection that has not yet carried a request is never idle in this sense, so it is never evicted: its peer may have sent that request already.
-`max_request_bytes` caps a request's head and buffered body, answering 413 past it, and `reply_directories` names the directories path replies resolve beneath.
-`listen_descriptor` accepts on a listener another owner opened instead of binding an address, and never closes it.
-Port zero binds a free port, which `server_t::address` reports.
+An `interface_t` is an address with its own security and admission limits, 1024 connections by default, so one server answers plaintext on loopback and Noise on the wire at once.
+`server_t::address` reports the port a zero port bound, and `server_t::memory_domain` the NUMA node of an interface's device.
 
 ```cpp
 void list_files(uc::server_t const& server, uc::request_t request) noexcept {
@@ -120,27 +114,22 @@ uc::status_t const listed = server.get<list_files>("/users/{user}/files/{*path}"
 uc::status_t const fallback = server.add_http_endpoint<not_served>("/anything", ucall_verb_any_k);
 ```
 
-Endpoints register from any thread until the first loop opens or the first stop, after which registering answers `status_code_t::contended_k`.
-`add_http_endpoint` takes any verb, as `ucall_server_add_http_endpoint` does, while `get`, `post`, `put`, `delete_` and `patch` name one; `delete_` carries an underscore, as `delete` is a keyword.
-A handler is a `noexcept` function taking the server and the request, as the C callback does, named as a template argument, as in `server.get<greet>(path)`; a member function named the same way with its object, as in `server.post<&service_t::echo>(path, service)`; or a callable with state, such as a lambda with captures, passed as an argument.
+`add_http_endpoint` takes any verb, while `get`, `post`, `put`, `delete_` and `patch` name one; `delete_` carries an underscore, as `delete` is a keyword.
+A handler is a `noexcept` function taking the server and the request, named as a template argument, as in `server.get<greet>(path)`.
+A member function is named the same way with its object, as in `server.post<&service_t::echo>(path, service)`, and a callable with state, such as a lambda with captures, is passed as an argument.
 The server a handler receives lives for that call alone, so work outliving the handler answers through the server the application owns.
-The server refers to a member's object or a callable, which the caller keeps until the server is destroyed, and keeps no record of an endpoint; log sinks and peer authorizers are callables the caller keeps alike.
-Every polling loop may run an endpoint at once, so a callable, a log sink and a peer authorizer are called through a const call operator, and a member's object must be safe to call from several threads, like an internally synchronized store.
-Templates capture `{name}` segments and a greedy `{*name}` tail, literal segments match before captures, and registering one template and verb twice fails with `status_code_t::already_exists_k`.
-Routing is exact: an empty segment is a segment, so `/users` and `/users/` are different paths.
-A path no endpoint matches answers 404, one whose endpoints take other verbs answers 405 with an `allow` header, a GET endpoint also serves HEAD, and `OPTIONS` answers 204 with the same `allow` list.
-
-Log lines reach the handler on whichever thread produced them, and StatsD datagrams carry each loop's counters and sampled request latencies, every second unless `metrics_interval` says otherwise.
-`server_t::event_loop_statistics` copies one loop's counters, from any thread while the loop runs; divided by `requests`, they price one call.
+The caller keeps a member's object, a callable, a log sink and a peer authorizer until the server is destroyed.
+Every polling loop may call them at once, so callables are called through a const call operator, and a member's object must be safe to call from several threads.
+Registration, routing and admission follow the [C rules](../c/README.md#serving), failing with codes such as `status_code_t::contended_k` and `status_code_t::already_exists_k`.
+`server_t::event_loop_statistics` copies one loop's counters from any thread while it runs; divided by `requests`, they price one call.
 
 ## Requests
 
 A `request_t` is a move-only handle, and the server's verbs read and answer it, each named after its C verb and taking the request as its first argument.
 The reads view the received bytes: `request_verb`, `request_path`, `request_query`, `request_path_parameter`, `request_query_parameter`, `request_header` and `request_body`, with `request_peer` naming the interface it arrived on, the client's authenticated Noise key and its socket address.
 Every read that can fail answers an `expected`, so a missing header answers `status_code_t::not_found_k` and a body read on a streamed endpoint `status_code_t::invalid_argument_k`, while the counts answer plain numbers.
-The path and query values stay percent-encoded as sent, which `uc::decode_percent` decodes, header names match case-insensitively, and the body arrives whole, decoded from chunked framing if it was sent that way.
-`request_fields_count` and `request_field` read every header field in arrival order, names lowercased and values trimmed, as a proxy forwards a head.
-`request_path_segments_count` and `request_path_segment` read the path component by component, and `request_parts_count` and `request_part` read a `multipart/form-data` body as `request_part_t`s.
+`uc::decode_percent` decodes the path and query values, which stay percent-encoded as sent.
+`request_fields_count` and `request_field` walk the header fields, `request_path_segments_count` and `request_path_segment` the path, and `request_parts_count` and `request_part` a `multipart/form-data` body as `request_part_t`s.
 
 ```cpp
 void order(uc::server_t const& server, uc::request_t request) noexcept {
@@ -160,13 +149,10 @@ void order(uc::server_t const& server, uc::request_t request) noexcept {
 }
 ```
 
-`reply_content`, `reply_error`, `reply_vectored` and `reply_begin` take the request, spelled `server.reply_content(std::move(request), ...)`, and Content-Length, Date and Server are generated.
-A reply copies the bytes it sends before it returns, so a body made of the request's bytes needs no copy of its own.
+`reply_content`, `reply_error`, `reply_vectored` and `reply_begin` take the request, spelled `server.reply_content(std::move(request), ...)`, and a reply copies the bytes it sends before it returns.
 A request moves to any thread, so a handler may hand it to a worker and return, and the worker replies through the server whenever it is done.
-Every verb refuses a request another server received with `status_code_t::invalid_argument_k`, before it touches the handle.
-The library clears the request's handle once a reply took it, a closed connection included, which reports `status_code_t::connection_closed_k`; a reply it refused keeps the handle for another.
-Dropping a request does nothing: its loop answers it 504 once `reply_timeout` passed, 30 seconds by default, a drain included, and a reply after that answers `status_code_t::already_exists_k`.
-`release` answers 500 at once, for a handler that knows it will not reply.
+The library clears the moved-in handle once a reply took it, and a refused reply keeps it for another.
+Dropping a request does nothing, as its loop answers it 504 at `reply_timeout`, and `release` answers 500 at once; the [C rules](../c/README.md#requests) cover deadlines and refusals.
 
 ## Files & Streams
 
@@ -207,9 +193,7 @@ uc::status_t const routed = server.get("/videos/{name}", serve); // the caller k
 while (server.take_call(0, std::chrono::milliseconds(1)).succeeded()) ring.run();
 ```
 
-`reply_vectored` concatenates `bytes_part`, `memory_part`, `path_part` and `file_part` parts into one body whose Content-Length is measured from the files.
-A path part resolves beneath the interface's `reply_directories`, refusing absolute paths, `..` and links leading out, and a file part names the caller's unbuffered descriptor until the reply is final, while bytes and paths are copied before the call returns.
-A missing, unreadable or too short file replaces the reply with 404, 416 or 500 before its head leaves, and the awaited status reports the cause.
+`reply_vectored` concatenates `bytes_part`, `memory_part`, `path_part` and `file_part` parts into one body, resolved and sized as the [C rules](../c/README.md#files--streams) describe.
 `deferred::status` polls, `deferred::wait()` blocks, `co_await deferred.wait(ring)` re-polls through the ring between other tasks, and a `deferred` waits as it is destroyed, so the coroutine frame, the stack or the ring holding it must outlive the call.
 
 ### Streaming a Reply
@@ -232,8 +216,8 @@ uc::status_t send_rows(uc::server_t const& server, uc::request_t request,
 }
 ```
 
-The stream is chunked unless a Content-Length header declares the length, `reply_append` refuses with `status_code_t::would_block_k`, queueing nothing, while the peer lags behind, and `reply_end` answers at once.
-The slot `reply_begin` filled stays deferred for the stream's whole life, so the memory and files appended stay valid until it is final, and a stream dropped unended is cut once the reply deadline passes without a part, which makes the slot final too.
+The slot `reply_begin` filled stays deferred for the stream's whole life, so the memory and files appended stay valid until it is final.
+`reply_append` refuses with `status_code_t::would_block_k` while the peer lags behind, and `reply_end` answers at once.
 
 ### Streaming an Upload
 
@@ -280,9 +264,9 @@ auto hand = [&application](uc::server_t const&, uc::request_t upload) noexcept {
 uc::status_t const routed = server.add_http_endpoint("/upload", ucall_verb_post_k, hand, ucall_body_delivery_streamed_k);
 ```
 
-An endpoint registered with `ucall_body_delivery_streamed_k` runs its handler once the headers arrive, and each `request_body_chunk` takes the bytes decoded since the last pull, valid until the next one.
-A pull between rounds, or from another thread, finishes once the loop decodes the bytes; a pull inside a round of the polling thread with nothing decoded answers `status_code_t::would_block_k` instead, as nothing arrives while that round runs, so handlers hand streamed requests over rather than pull them.
-The coroutines answer through the owner server, since the one a handler receives lives only for that call, and the ring lives on its pool thread's stack, so nothing is shared between threads but the queue.
+An endpoint registered with `ucall_body_delivery_streamed_k` runs its handler once the headers arrive, and each `request_body_chunk` takes the bytes decoded since the last pull, as the [C rules](../c/README.md#files--streams) describe.
+The coroutines answer through the owner server, since the one a handler receives lives only for that call.
+The ring lives on its pool thread's stack, so nothing is shared between threads but the queue.
 
 ## Batches
 
@@ -314,13 +298,10 @@ auto [endpoint, endpoint_status] = server.add_http_pooled_batch_endpoint<infer>(
 // Spawn `server.event_loops() + 1` caller-exclusive threads and dispatch `serve` on them, as in the quickstart.
 ```
 
-`batching_t` dispatches as soon as `min_batch_size` requests wait, never more than `max_batch_size` at once, and a smaller batch once its oldest request waited `max_latency`; zero fields mean 1, 32 and 10 milliseconds.
+`batching_t` holds `min_batch_size`, `max_batch_size` and `max_latency`, which dispatch as the [C rules](../c/README.md#batches) describe.
 The handler runs on the thread inside `take_pooled_batch` or `take_pooled_batches` for its endpoint, never on an event loop, so a slow batch never stalls the network.
 A `batch_t` is a view of the library's array, valid during the callback, yielding each request by value in arrival order, by iterating or by index.
-A request the handler drops is answered at its deadline like any other.
-The queue holds as many requests as the interfaces admit at once, connections times pipelined requests, and refuses more with 503.
-`server_t::batch_endpoint_statistics` counts batches and requests, and whether each was dispatched on reaching the maximum size, the minimum size, or the latency.
-`add_http_local_batch_endpoint` takes the same handlers and `batching_t`, but each event loop fires its own batches inside `take_call` or `take_calls`, so no thread drains them and the handler may reply there; its `local_batch_endpoint_t` serves only `batch_endpoint_statistics`.
+`add_http_local_batch_endpoint` takes the same handlers and `batching_t`, but each event loop fires its own batches inside `take_call` or `take_calls`; its `local_batch_endpoint_t` serves only `batch_endpoint_statistics`.
 
 ## Calling
 
@@ -353,15 +334,10 @@ auto [cache_control, cache_control_status] = health.header("cache-control");
 ```
 
 `submit` takes a `client_call_t`, whose URL, header lines and body the caller keeps until the call completes, and tags it with a `void*` context.
-A call admitted once completes exactly once, and a client already holding its call budget of unretrieved calls refuses more with `status_code_t::contended_k`.
-`take_completed` drives every admitted call and fills the front of the storage the caller passes with finished ones, waiting up to its timeout for the first, and a zero timeout performs one nonblocking round.
-It answers a `completed_view_t`, which hands each `completed_t` over once by `take` or by iterating and frees the responses never taken.
-`get`, `post`, `put`, `delete_`, `patch` and `call` submit one call and wait for it alone, while the library keeps the completions of other calls queued for the next `take_completed`.
-`client_call_t::options` carries the call's own `client_call_options_t`: a timeout in place of the client's, retries, redirect hops, security, and the client and server keys.
-
-Every received response is a `response_t`, whatever its HTTP status, and only a failed exchange is a failed status.
+`take_completed` fills the front of the storage the caller passes with finished calls, answering a `completed_view_t` that hands each `completed_t` over once and frees the responses never taken.
+`get`, `post`, `put`, `delete_`, `patch` and `call` submit one call and wait for it alone, and `client_call_t::options` carries its own `client_call_options_t`.
 A `response_t` owns its received bytes, frees them when destroyed, stays readable after its `client_t` is destroyed and may move to another thread.
-Destroying the client cancels the calls still in flight and discards completions not yet retrieved.
+Admission, completion and pipelining follow the [C rules](../c/README.md#calling).
 
 ### Streamed Response Bodies
 
@@ -383,9 +359,9 @@ for (;;) {
 }
 ```
 
-A call whose `body_delivery` is `ucall_body_delivery_streamed_k` completes once its head arrived, so a download larger than `max_response_bytes` is pulled through `response_t::body_chunk` as it lands, while `response_t::body` reads empty.
-A pull never waits: with nothing decoded yet it answers `status_code_t::would_block_k`, and an empty `take_completed` advances the client, moving the next bytes in.
-Every streamed response is pulled to its end or destroyed, as its connection carries no other call meanwhile; destroying it early closes that connection and fails the calls pipelined behind it.
+A call whose `body_delivery` is `ucall_body_delivery_streamed_k` is pulled through `response_t::body_chunk`, while `response_t::body` reads empty.
+A pull never waits: with nothing decoded yet it answers `status_code_t::would_block_k`, and an empty `take_completed` advances the client.
+Destroy the response early to close its connection, as the [C rules](../c/README.md#streamed-response-bodies) describe.
 
 ## Noise Keys
 
@@ -413,10 +389,8 @@ auto [client, client_status] = uc::client_t::make(
 
 `noise_key_generate` draws from the operating system's entropy and fails with `status_code_t::io_k` when it is refused.
 `noise_key_derive` recovers the public half of a stored private key, which peers compare in their authorizers.
-Under Noise XX both sides learn each other's key during the handshake, so both need an authorizer; Noise IK has the client name the server's key in advance through `client_call_options_t::noise_peer_key`.
-Noise KK has both sides know each other in advance: the interface admits the one key `interface_t::noise_peer_key` names, and the call presents its own key or the client's.
-Both sides may also hold a 32-byte `noise_pre_shared_key`, and must match their `key_exchange`, which defaults to the post-quantum `ucall_key_exchange_x25519_mlkem768_k`.
-An `http+noise://` URL implies Noise XX, and a handler reads the client's authenticated key through `server_t::request_peer`.
+IK and KK name the peer through `client_call_options_t::noise_peer_key` and `interface_t::noise_peer_key`, and both sides may share a `noise_pre_shared_key`, as the [C rules](../c/README.md#noise-keys) describe.
+A handler reads the client's authenticated key through `server_t::request_peer`.
 
 ## Errors
 
@@ -432,33 +406,22 @@ if (status == uc::status_code_t::connection_failed_k) fmt::println(stderr, "nobo
 
 ```
 
-A submitted call that fails completes with a failed `completed_t::response`: `connection_failed_k`, `connection_closed_k`, `timeout_k`, `handshake_failed_k` or `peer_rejected_k`.
-HTTP error statuses are ordinary responses.
+A submitted call that fails completes with a failed `completed_t::response`, and HTTP error statuses are ordinary responses; the [status table](../c/README.md#errors) lists every code.
 `status_name`, `io_backend_name` and `cpu_class_name` spell stable names, like "linux-uring618" and "intel-icelake", and their `_from_name` twins parse them back, failing with `status_code_t::invalid_argument_k` on a name no value has.
 `version_name()` spells the linked library's version, candidate suffix included, and `decode_percent` decodes a path or a query value, which requests hold still percent-encoded.
 
 ## Threads & Polling
 
 The interface starts no threads and needs no runtime: every callback runs on a thread the application gave to a polling call, typically a thread of its own ForkUnion pool.
-
-- An endpoint handler runs on the thread inside `take_call` or `take_calls` for the event loop that received the request.
-- A pooled batch handler runs on the thread inside `take_pooled_batch` or `take_pooled_batches` for its endpoint, never on an event loop, while a local batch handler runs inside `take_call` or `take_calls` for the loop whose requests it holds.
-- A server's peer authorizer runs on the polling thread completing the handshake, and a client's on the client's own thread inside `take_completed` or a blocking call.
-- A deferred reply or pull finishes as its event loop polls, so its awaiter re-polls through the caller's scheduler, which a pool thread runs between its rounds.
-
 Each event loop and each pooled batch endpoint has one polling owner at a time, so a caller-exclusive pool spawns one thread per loop and one per pooled endpoint.
-`take_calls` and `take_pooled_batches` run until `server_t::stop`, while `take_call` and `take_pooled_batch` return after one round, waiting up to their timeout, so a loop of them interleaves polling with other work, such as a scheduler's posted polls.
-`server_t::stop` works from any thread, handlers included, and wakes every polling thread.
-The first stop drains, answering every request already held before its connection closes, a forgotten one at its reply deadline, and a second one cuts the replies still in flight.
-A client bound to a server through `client_options_t::server` advances only as that loop polls, so it is used on that loop's thread, and its blocking calls would wait forever there.
-Every thread that polls, replies or reads must run on a CPU supporting the CPU class the server or client resolved at start, so `ucall_cpu_class_serial_k` is the safe choice on machines mixing CPU generations.
+A deferred reply or pull finishes as its event loop polls, so its awaiter re-polls through the caller's scheduler, which a pool thread runs between its `take_call` rounds.
+A client bound to a server through `client_options_t::server` is used on that loop's thread, where its blocking calls would wait forever.
+Stops, drains and the CPU class rule follow the [C rules](../c/README.md#threads--polling), so `ucall_cpu_class_serial_k` is the safe ceiling on machines mixing CPU generations.
 
 ## Design
 
 The interface is a thin layer over UCall's native library, and every rule below follows from that.
 
-- __Verbs share one name across languages.__
-  The server's verbs carry the C verbs' names and take the request or endpoint handle they work on: `take_call`, `take_pooled_batches`, `request_body_chunk`, `reply_content`, `submit` and `take_completed` name the same calls in C, C++, Go, Mojo, Python and Rust.
 - __Blocking stays simple, deferring stays symmetric.__
   A reply that is final on return answers a `status_t`, and one that may finish later answers a `deferred` that `wait`s, is awaited through `co_await call.wait(loop)`, or waits as it is destroyed, as Rust's `Deferred` does when dropped.
 - __Ownership is a type, not a flag.__
@@ -468,8 +431,8 @@ The interface is a thin layer over UCall's native library, and every rule below 
 - __Polling allocates nothing.__
   Blocking verbs keep their outcome on the stack, a deferred call keeps it inside itself, and an awaiter posts two words, a function and its own address, into the caller's scheduler, as Rust's waker does.
   A server and a client hold their handles alone: the library hands each callback its server, and a blocking call takes its own completion out of the library's queue.
-- __No life of its own.__
-  The interface starts no threads, keeps no global state and needs no runtime, so it drops into any threading model.
+
+Heap allocations per path, beside the Rust crate's:
 
 | Path                       | Rust          | C++                                   |
 | :------------------------- | :------------ | :------------------------------------ |

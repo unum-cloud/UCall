@@ -89,20 +89,20 @@ cpack --config build_release/CPackConfig.cmake
 
 Each class names one bundle of StringZilla kits, SmashTable row kit, ForkUnion waiter and atomic reference, with the values USearch, UStore and UForm give the same hardware.
 
-| Value | Name            | What it adds                                                                         |
-| ----: | --------------- | ------------------------------------------------------------------------------------ |
-|     0 | `unknown`       | No ceiling: the newest class this machine runs                                       |
-|     1 | `serial`        | Portable kits, standard atomics, yielding waits                                      |
-|     2 | `monoversioned` | Whatever the floor and the preset compiled, the one class of a monoversioned build   |
-|     3 | `intel-haswell` | AVX2 string kits and row scans, `PAUSE` waits                                        |
-|     5 | `intel-skylake` | AVX-512 string kits and row scans over `intel-haswell`                               |
-|     6 | `intel-icelake` | Ice Lake's AVX-512 extensions, SHA and its row scans over `intel-skylake`            |
-|    11 | `intel-alder`   | SHA over `intel-haswell`, without AVX-512                                            |
-|    12 | `aws-g2`        | NEON string kits with AES and SHA, NEON row scans, `YIELD` waits, LSE atomics        |
-|    14 | `apple-m4`      | `WFET` timed waits over `aws-g5`; earlier Apple cores dispatch as `aws-g5`           |
-|    15 | `aws-g5`        | `WFE` waits and RCpc atomics over `aws-g2`                                           |
-|    17 | `alibaba-c930`  | RVV string kits and row scans, `WRS` waits, Zacas atomics                            |
-|    18 | `ibm-power10`   | VSX string kits and row scans, `pause_short` waits, ISA 3.0 store atomics            |
+| Value | Name            | What it adds                                                                       |
+| ----: | --------------- | ---------------------------------------------------------------------------------- |
+|     0 | `unknown`       | No ceiling: the newest class this machine runs                                     |
+|     1 | `serial`        | Portable kits, standard atomics, yielding waits                                    |
+|     2 | `monoversioned` | Whatever the floor and the preset compiled, the one class of a monoversioned build |
+|     3 | `intel-haswell` | AVX2 string kits and row scans, `PAUSE` waits                                      |
+|     5 | `intel-skylake` | AVX-512 string kits and row scans over `intel-haswell`                             |
+|     6 | `intel-icelake` | Ice Lake's AVX-512 extensions, SHA and its row scans over `intel-skylake`          |
+|    11 | `intel-alder`   | SHA over `intel-haswell`, without AVX-512                                          |
+|    12 | `aws-g2`        | NEON string kits with AES and SHA, NEON row scans, `YIELD` waits, LSE atomics      |
+|    14 | `apple-m4`      | `WFET` timed waits over `aws-g5`; earlier Apple cores dispatch as `aws-g5`         |
+|    15 | `aws-g5`        | `WFE` waits and RCpc atomics over `aws-g2`                                         |
+|    17 | `alibaba-c930`  | RVV string kits and row scans, `WRS` waits, Zacas atomics                          |
+|    18 | `ibm-power10`   | VSX string kits and row scans, `pause_short` waits, ISA 3.0 store atomics          |
 
 `aws-g2` keeps LSE atomics, since every Graviton2 has them and UCall's hot path is atomics.
 A compiled class must differ from its parent in a kit, waiter or atomic reference, and a `static_assert` in `make_network` refuses one that does not.
@@ -336,17 +336,17 @@ One word names each concept, here and in every Unum project; the right column li
 | Concept                                              | Word             | Refused                         |
 | :--------------------------------------------------- | :--------------- | :------------------------------ |
 | a kind of work in a plan, ended by a barrier         | phase            | stage, step, pass               |
-| the same work again, counted                         | repetition¹      | phase, pass                     |
-| an independent unit of one phase²                    | task             | step, chunk                     |
+| the same work again, counted                         | repetition ¹     | phase, pass                     |
+| an independent unit of one phase ²                   | task             | step, chunk                     |
 | sequential work                                      | step             | task                            |
 | a per-capability kernel bundle                       | kit              | trait                           |
 | a compiled alternative per class, dtype or residency | variant          | arm, cell                       |
 | RAM, VRAM or NVMe                                    | residency        | home, memory side               |
 | one thread's kernel transport                        | queue            | engine, lane                    |
-| memory a view points into                            | its owner³       | lend, lent, borrow, loan, lease |
+| memory a view points into                            | its owner ³      | lend, lent, borrow, loan, lease |
 | an exported operation and its table entry            | verb; trampoline | …                               |
 | a fixed-shape collection a verb fills                | outputs          | landing, lander                 |
-| a member of a plan, cursor or walk                   | what it holds⁴   | bits, current, state⁵           |
+| a member of a plan, cursor or walk                   | what it holds ⁴  | bits, current, state ⁵          |
 
 > ¹ Named for what repeats: round, depth or nesting.
 > ² Run by any thread in any order.
@@ -465,14 +465,14 @@ pixi run test
 
 | Variable                      | Flag                      |       Default | Meaning                              |
 | :---------------------------- | :------------------------ | ------------: | :----------------------------------- |
-| `UCALL_SEED`                  | `--seed`                  |          `42` | seed of every input stream¹          |
+| `UCALL_SEED`                  | `--seed`                  |          `42` | seed of every input stream ¹         |
 | `UCALL_FILTER`                | `--filter`                |         unset | regex over C++ labels and bench rows |
 | `UCALL_SCALE`                 | `--scale`                 |           `1` | factor on native sweeps, like `0.1`  |
-| `UCALL_TRAP_ON_FAILURE`       | `--trap-on-failure`       |         unset | trap at the first failed check²      |
-| `UCALL_NO_SKIPS`              | `--no-skips`              |         unset | exit 3 when any case skipped³        |
+| `UCALL_TRAP_ON_FAILURE`       | `--trap-on-failure`       |         unset | trap at the first failed check ²     |
+| `UCALL_NO_SKIPS`              | `--no-skips`              |         unset | exit 3 when any case skipped ³       |
 | `UCALL_BACKEND`               | `--backend`               | every backend | one backend, like `linux-uring618`   |
 | `UCALL_CPU_CLASS_CEILING`     | `--cpu-class-ceiling`     |   every class | one CPU class, like `aws-g2`         |
-| `UCALL_TEST_DIRECT_DIRECTORY` | `--test-direct-directory` |    build tree | where `O_DIRECT` files live⁴         |
+| `UCALL_TEST_DIRECT_DIRECTORY` | `--test-direct-directory` |    build tree | where `O_DIRECT` files live ⁴        |
 
 > ¹ Any unsigned 64-bit value, or `random` to draw one.
 > ² To stop there under a debugger.

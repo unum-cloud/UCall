@@ -59,21 +59,21 @@ endif ()
 # SmashTable: the route tables, connection pools and intrusive lists, header-only.
 ucall_sibling(
     stringzilla FETCHCONTENT_SOURCE_DIR_STRINGZILLA https://github.com/ashvardanian/StringZilla
-    bd9e05ef5d76ccdbdc1522e151533c0e6d501dde ${ucall_sibling_exclusion_} # 6.0.0-rc.1
+    db06dd459a8b2ed30105b68e286cda7b0303366d ${ucall_sibling_exclusion_} # 6.0.0-rc.1
 )
 ucall_sibling(
     forkunion FETCHCONTENT_SOURCE_DIR_FORKUNION https://github.com/ashvardanian/ForkUnion
-    fb22dd6921195fcc0b4441be540c26bbcf5bbffd ${ucall_sibling_exclusion_} # 4.0.0-rc.1
+    cde00da6d51120dabc366f553c3b9a8dad7d1d17 ${ucall_sibling_exclusion_} # 4.0.0-rc.1
 )
 ucall_sibling(
     smashtable FETCHCONTENT_SOURCE_DIR_SMASHTABLE https://github.com/ashvardanian/SmashTable
-    36ec681da1874d63ef4b57114405df00e426728a ${ucall_sibling_exclusion_} # 1.0.0-rc.1
+    6e956bd68ed64a2cbf7f81e691f068d53b5bbb99 ${ucall_sibling_exclusion_} # 1.0.0-rc.1
 )
 
 # NumKong: the packed dot products only the inference example serves.
 if (UCALL_BUILD_EXAMPLES)
     ucall_sibling(
         numkong FETCHCONTENT_SOURCE_DIR_NUMKONG https://github.com/ashvardanian/NumKong
-        f85bdd47ca28d03c3c82716a1a1e44c465587928 EXCLUDE_FROM_ALL # 8.0.0-rc.1
+        de20ea8b63476a5e701fd4f266bcf6405bd7edb1 EXCLUDE_FROM_ALL # 8.0.0-rc.1
     )
 endif ()

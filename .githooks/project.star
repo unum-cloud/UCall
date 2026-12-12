@@ -1,7 +1,7 @@
 # UCall's own checks, behind the settings the shared checks read.
 
 settings(
-    shared_sha256 = "ffb989aa6f512a828fae90806e0c7990cfeb3e1eaa05097c273f59420cf9bdbe",
+    shared_sha256 = "b23b303a32223c54ba5581b2176886a5a52fbed37f68bfd8bdeb9631a6e9402b",
     project_name = "UCall",
     project_namespace = "unum::ucall",
     project_include_prefix = "ucall",

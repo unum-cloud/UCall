@@ -1,15 +1,17 @@
 # UCall for Go
 
+The Go package serves and calls HTTP, in plaintext or over Noise, through cgo over the C ABI, starting no goroutines of its own.
+Handlers run on goroutines the application locks to their threads, and a deferred reply or pull parks a worker goroutine until it is final.
+
 ## Installation
 
-Fetch the module, which serves and calls HTTP, in plaintext or over Noise, from Go:
+Fetch the module:
 
 ```sh
 go get github.com/unum-cloud/ucall/golang@main
 ```
 
-The package binds the C interface in `c/ucall/` through cgo and links the `ucall_static` archive, so building needs Go 1.24 or newer with cgo enabled and a C toolchain.
-Building the archive takes CMake 4.3 and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026.
+The package links the `ucall_static` archive, so building needs Go 1.24 or newer with cgo enabled, and the archive needs the C++23 toolchain [Build Controls](../cmake/README.md) lists.
 Build it from a checkout and point cgo at it for the current shell, or install it where the linker looks:
 
 ```sh
@@ -20,7 +22,6 @@ export CGO_LDFLAGS="-L$PWD/build_release"
 
 On Linux the archive's io_uring backends also link the `liburing` archive the same build leaves beside it.
 Pin a branch or a commit, as in `@main` or `@<commit>`, which `go.sum` records as a pseudo-version.
-The library picks its I/O backend and CPU kernels when a server or client starts, so one build adapts to the kernel and CPU it runs on.
 
 ## Quickstart
 
@@ -88,17 +89,11 @@ One goroutine locked to its thread polls each event loop and runs its handlers, 
 
 ## Serving
 
-`NewServer` takes the interfaces to answer on and optional `ServerOptions`: the `Backend`, a `CPUClass` ceiling that caps the picked class rather than demanding one the machine lacks, a `Log` sink, a StatsD endpoint in `Metrics`, and the `ReplyTimeout` past which a loop answers an unreplied request 504 itself, 30 seconds by default.
+`NewServer` takes the interfaces to answer on and optional `ServerOptions`: the `Backend`, a `CPUClass` ceiling, a `Log` sink, a StatsD endpoint in `Metrics`, and the `ReplyTimeout`.
 It fails rather than substituting when the backend is unavailable or the CPU does not run the class.
-An `Interface` is an address, optionally pinned to a Linux device, with its own security and admission limits, so one server answers plaintext on loopback and Noise on the wire at once.
-`Server.MemoryDomain` reports the NUMA node the kernel ties an interface's device to, or -1, so the application inits and polls from goroutines locked to threads there; UCall places nothing by it.
-`NewInterface` admits 1024 connections, reads one request per connection at a time unless `PipelinedRequests` allows more, and replies still leave in request order.
-Once an interface holds its whole `Connections` budget, a new peer evicts the idle keep-alive connection that progressed least recently.
-A connection that has not yet carried a request is never idle in this sense, so it is never evicted: its peer may have sent that request already.
-`MaxRequestBytes` caps a request's head and buffered body, answering 413 past it, and `ReplyDirectories` names the directories path replies resolve beneath.
-`SendPolicy` picks how replies of a page or more leave: `SendPolicyAutomatic` copies to peers on this host and pins for the rest, `SendPolicyZeroCopy` pins for every peer and `SendPolicyCopying` copies for every peer.
-`ListenDescriptor` accepts on a listener another owner opened instead of binding an address, and never closes it.
-Port zero binds a free port, which `Server.Address` reports.
+An `Interface` from `NewInterface` is an address with its own security and admission limits, 1024 connections by default, so one server answers plaintext on loopback and Noise on the wire at once.
+`SendPolicy` picks how replies of a page or more leave: `SendPolicyAutomatic` copies to peers on this host and pins for the rest, while `SendPolicyZeroCopy` and `SendPolicyCopying` pin or copy for every peer.
+`Server.Address` reports the port a zero port bound, and `Server.MemoryDomain` the NUMA node of an interface's device.
 
 ```go
 public := ucall.NewInterface("0.0.0.0:8545")
@@ -133,22 +128,16 @@ err = server.AddHTTPEndpoint("/anything", ucall.VerbAny, ucall.BodyBuffered, fun
 
 Endpoints register before the first loop opens, with `AddHTTPEndpoint` taking any `Verb` and its `BodyDelivery`, and `Get`, `Post`, `Put`, `Delete` and `Patch` naming one verb with a buffered body.
 Each handler receives the server and the request, as the C callback does, and answers through the server's verbs.
-Templates capture `{name}` segments and a greedy `{*name}` tail, literal segments match before captures, and registering one template and verb twice fails with `StatusAlreadyExists`.
-Routing is exact: an empty segment is a segment, so `/users` and `/users/` are different paths.
-A path no route matches answers 404, one whose routes take other verbs answers 405 with an `allow` header, a GET route also serves HEAD, and `OPTIONS` answers 204 with the same `allow` list.
-
-Log lines reach the callback on whichever goroutine produced them, and StatsD datagrams carry each loop's counters and sampled request latencies, every second unless `Metrics.Interval` says otherwise.
-`Server.EventLoopStatistics` copies one loop's counters, from any goroutine while the loop runs; divided by `Requests`, they price one call.
+Registration, routing and admission follow the [C rules](../c/README.md#serving), and a template registered twice fails with `StatusAlreadyExists`.
+`Server.EventLoopStatistics` copies one loop's counters from any goroutine while it runs; divided by `Requests`, they price one call.
 
 ## Requests
 
 A handler receives its `*Server` and each `*Request`, a handle holding the C request and the identity of the server that received it.
-Every read and reply is a `Server` verb named after its C verb, taking the request first, and each refuses a request another server received with `StatusInvalidArgument` before touching its handle.
-The reads view the received bytes until the reply: `RequestVerb`, `RequestPath`, `RequestQuery`, `RequestPathParameter`, `RequestQueryParameter`, `RequestHeader` and `RequestBody`, with `RequestPeer` naming the interface it arrived on, the client's authenticated Noise key and its `PeerAddress`.
-Every read that can fail answers its value beside an error, so a missing header or parameter reports `StatusNotFound` and a body read on a streamed endpoint `StatusInvalidArgument`.
-The path and query values stay percent-encoded as sent, which `ucall.DecodePercent` decodes, header names match case-insensitively, and the body arrives whole, decoded from chunked framing if it was sent that way.
-`RequestFields` yields every header field in arrival order as a name and a value, names lowercased and values trimmed, as a proxy forwards a head.
-`RequestPathSegmentsCount` and `RequestPathSegment` read the path component by component, and `RequestPartsCount` and `RequestPart` read a `multipart/form-data` body as `RequestPart`s.
+Every read and reply is a `Server` verb named after its C verb, taking the request first.
+The reads view the received bytes until the reply: `RequestVerb`, `RequestPath`, `RequestQuery`, `RequestPathParameter`, `RequestQueryParameter`, `RequestHeader`, `RequestBody` and `RequestPeer`.
+Every read that can fail answers its value beside an error, so a missing header or parameter reports `StatusNotFound`.
+`RequestFields`, `RequestPathSegment` and `RequestPart` walk the header fields, the path and a `multipart/form-data` body, and `ucall.DecodePercent` decodes percent-encoded values.
 
 ```go
 err = server.Post("/orders/{order}", func(server *ucall.Server, request *ucall.Request) {
@@ -164,22 +153,19 @@ err = server.Post("/orders/{order}", func(server *ucall.Server, request *ucall.R
 })
 ```
 
-`ReplyContent` and `ReplyError` take the request, so a request is answered at most once, and Content-Length, Date and Server are generated.
-A reply copies what it sends before it returns, so a body may view the request's bytes.
-A request may be kept past its handler and answered later from any goroutine; dropping one does nothing, as its loop answers it 504 once `ReplyTimeout` passed, a later reply then failing with `StatusAlreadyExists`, and the stop answers every request still held.
+`ReplyContent` and `ReplyError` take the request, so a request is answered at most once, and a reply copies what it sends before it returns, so a body may view the request's bytes.
+A request may be kept past its handler and answered later from any goroutine, and a dropped one is answered 504 at `ReplyTimeout`, as the [C rules](../c/README.md#requests) describe.
 `Release` answers 500 sooner, and a handler that panics crashes the process, as a panic cannot unwind through the library.
-`Release` on a begun stream fails with `StatusAlreadyExists` and keeps the handle for `ReplyEnd`, and once `Server.Close` returned, every verb on a request it handed out fails with `StatusUninitialized`.
-The library clears the request's handle once a reply took it, a closed connection included, which reports `StatusConnectionClosed`; a reply it refused keeps the handle, so the request still takes a reply.
 
 ## Files & Streams
 
 Handlers run on the polling goroutine, so a reply or a pull that finishes later runs on a worker goroutine: the handler hands its `*Request` over a channel the application owns, and the worker answers through the server's verbs below.
 
-| Verb                                              | Returns                  | Final when             |
-| :------------------------------------------------ | :----------------------- | :--------------------- |
-| `ReplyVectored(request, status, headers, parts)`  | `*Deferred[struct{}]`    | every part is sent     |
-| `ReplyBegin`, `ReplyAppend`, then `ReplyEnd`      | `*Deferred[struct{}]`¹   | every part is sent     |
-| `RequestBodyChunk(request)`                       | `*Deferred[BodyChunk]`   | the next bytes arrived |
+| Verb                                             | Returns                 | Final when             |
+| :----------------------------------------------- | :---------------------- | :--------------------- |
+| `ReplyVectored(request, status, headers, parts)` | `*Deferred[struct{}]`   | every part is sent     |
+| `ReplyBegin`, `ReplyAppend`, then `ReplyEnd`     | `*Deferred[struct{}]` ¹ | every part is sent     |
+| `RequestBodyChunk(request)`                      | `*Deferred[BodyChunk]`  | the next bytes arrived |
 
 > ¹ From `ReplyBegin`, the other two answering an `error`.
 
@@ -209,12 +195,10 @@ for request := range handed {
 }
 ```
 
-`ReplyVectored` concatenates `BytesPart`, `MemoryPart`, `PathPart` and `FilePart` parts into one body whose Content-Length is measured from the files.
-A path part resolves beneath the interface's `ReplyDirectories`, refusing absolute paths, `..` and links leading out, and a file part names the caller's unbuffered descriptor until the reply is final, while bytes and paths are copied before the call returns.
-A memory part is sent in place, so its bytes stay pinned and unchanged until the reply is final, by the `Deferred` of `ReplyVectored` or of `ReplyBegin` for an appended one.
-A missing, unreadable or too short file replaces the reply with 404, 416 or 500 before its head leaves, and the `Deferred` reports the cause.
-`Deferred.Status` polls, `Deferred.Wait` parks the goroutine in the library until the call is final, `Deferred.Close` waits and drops it, and a `Deferred` dropped without either is released by the collector once final.
-A refusal comes back as the error beside a nil `Deferred`, before anything is submitted.
+`ReplyVectored` concatenates `BytesPart`, `MemoryPart`, `PathPart` and `FilePart` parts into one body, as the [C rules](../c/README.md#files--streams) describe.
+A memory part stays pinned and unchanged until the `Deferred` of `ReplyVectored`, or of `ReplyBegin` for an appended one, is final.
+`Deferred.Status` polls, `Deferred.Wait` parks the goroutine in the library until the call is final, and `Deferred.Close` waits and drops it.
+A `Deferred` dropped without either is released by the collector once final, and a refusal comes back as the error beside a nil `Deferred`.
 
 ### Streaming a Reply
 
@@ -239,8 +223,7 @@ func sendRows(server *ucall.Server, request *ucall.Request, rows []string) error
 }
 ```
 
-The stream is chunked unless a Content-Length header declares the length, and `ReplyAppend` refuses with `StatusWouldBlock`, queueing nothing, while the peer lags behind.
-The `Deferred` of `ReplyBegin` turns final once the last part is sent, or once a cut, the reply deadline or a stop ended the reply.
+`ReplyAppend` refuses with `StatusWouldBlock` while the peer lags behind, and the `Deferred` of `ReplyBegin` turns final once the last part is sent or the stream was cut.
 
 ### Streaming an Upload
 
@@ -267,8 +250,7 @@ func store(server *ucall.Server, upload *ucall.Request) error {
 }
 ```
 
-An endpoint registered through `Server.AddHTTPEndpoint` with `BodyStreamed` runs its handler once the headers arrive, and the handler hands the request to a worker, whose pulls wait for the next bytes, each valid until the next pull.
-On the polling goroutine a pull with nothing decoded fails with `StatusWouldBlock` instead, as nothing arrives while it runs.
+An endpoint registered through `Server.AddHTTPEndpoint` with `BodyStreamed` runs its handler once the headers arrive, and the handler hands the request to a worker, whose pulls wait for the next bytes.
 
 ## Batches
 
@@ -307,12 +289,10 @@ for _, poll := range []func() error{func() error { return server.TakeCalls(0) },
 }
 ```
 
-`Batching` dispatches as soon as `MinSize` requests wait, never more than `MaxSize` at once, and a smaller batch once its oldest request waited `MaxLatency`; zero fields mean 1, 32 and 10 milliseconds.
-The handler runs on the goroutine draining the endpoint through `Server.TakePooledBatch` or `Server.TakePooledBatches`, one more locked goroutine beside the loops', never on an event loop, so a slow batch never stalls the network.
-A `Batch` holds its requests in arrival order, and `Take` hands one over, to be replied to then or later from any goroutine; a request never taken is answered 504 at the reply deadline.
-The queue holds as many requests as the interfaces admit at once, connections times pipelined requests, and refuses more with 503.
-`Server.BatchEndpointStatistics` counts an endpoint's batches and requests, and whether each was dispatched on reaching `MaxSize`, on reaching `MinSize`, or once `MaxLatency` passed.
-`Server.AddHTTPLocalBatchEndpoint` takes the same handler and `Batching`, but each event loop fires its own batches inside `TakeCall` or `TakeCalls`, so no goroutine drains them and the handler may reply there; its `BatchEndpoint` handle only counts.
+`Batching` holds `MinSize`, `MaxSize` and `MaxLatency`, which dispatch as the [C rules](../c/README.md#batches) describe.
+The handler runs on the goroutine inside `Server.TakePooledBatch` or `Server.TakePooledBatches`, one more locked goroutine beside the loops', never on an event loop.
+A `Batch` holds its requests in arrival order, and `Take` hands one over, to be replied to then or later from any goroutine.
+`Server.AddHTTPLocalBatchEndpoint` takes the same handler and `Batching`, but each event loop fires its own batches inside `TakeCall` or `TakeCalls`, and its `BatchEndpoint` handle only counts.
 
 ## Calling
 
@@ -357,14 +337,10 @@ cacheControl, _ := health.Header("cache-control")
 ```
 
 `Submit` takes a `ClientCall`, whose URL, header lines and body the client pins until the call completes, and tags it with a `uint64` context.
-A call admitted once completes exactly once, and a client already holding `Calls` unretrieved calls refuses more with `StatusContended`.
-`TakeCompleted` drives every admitted call and fills a caller-provided slice with finished ones, waiting up to its timeout for the first, and a zero timeout performs one nonblocking round.
-`Get`, `Post`, `Put`, `Delete`, `Patch` and `Call` submit one call and poll until it finishes, while the library keeps the completions of other calls queued for the next `TakeCompleted`.
-`ClientCall.Options` carries the call's own `ClientCallOptions`: a timeout in place of the client's, retries, redirect hops, security, and the client and server keys.
-
-Every received response is a `*Response`, whatever its HTTP status, and only a failed exchange is an error.
+`TakeCompleted` fills a caller-provided slice with finished calls, and `Get`, `Post`, `Put`, `Delete`, `Patch` and `Call` submit one call and poll until it finishes.
+`ClientCall.Options` carries the call's own `ClientCallOptions`.
 A `Response` owns its received bytes, stays readable after its `Client` is closed and may move to another goroutine; `Close` frees it, and the collector frees one dropped.
-Closing the client cancels the calls still in flight and discards completions not yet retrieved.
+Admission, pipelining and resolving follow the [C rules](../c/README.md#calling).
 
 ### Streamed Response Bodies
 
@@ -395,9 +371,9 @@ for {
 }
 ```
 
-A call whose `BodyDelivery` is `BodyStreamed` completes once its head arrived, so a download larger than `MaxResponseBytes` is pulled through `Response.BodyChunk` as it lands, while `Response.Body` reads empty.
-A pull never waits: with nothing decoded yet it fails with `StatusWouldBlock`, and an empty `TakeCompleted` advances the client, moving the next bytes in.
-Every streamed response is pulled to its end or closed, as its connection carries no other call meanwhile; closing it early closes that connection and fails the calls pipelined behind it.
+A call whose `BodyDelivery` is `BodyStreamed` is pulled through `Response.BodyChunk`, while `Response.Body` reads empty.
+A pull never waits: with nothing decoded yet it fails with `StatusWouldBlock`, and an empty `TakeCompleted` advances the client.
+Close the response early to close its connection, as the [C rules](../c/README.md#streamed-response-bodies) describe.
 
 ## Noise Keys
 
@@ -432,12 +408,8 @@ client, err := ucall.NewClient(&ucall.ClientOptions{
 })
 ```
 
-`GenerateNoiseKeypair` draws from the operating system's entropy and fails with `StatusIO` when it is refused.
-`DeriveNoisePublicKey` recovers the public half of a stored private key, which peers compare in their authorizers.
-Under Noise XX both sides learn each other's key during the handshake, so both need an authorizer; Noise IK has the client name the server's key in advance through `ClientCallOptions.NoisePeerKey`.
-Noise KK has both sides know each other in advance: the interface admits the one key `Interface.NoisePeerKey` names, and the call presents `ClientCallOptions.NoisePrivateKey` or the client's own key.
-Both sides may also hold a 32-byte `NoisePreSharedKey`, and must match their `KeyExchange`, whose zero value is the post-quantum `KeyExchangeX25519MLKEM768`.
-An `http+noise://` URL implies Noise XX, and a handler reads the client's authenticated key through `Server.RequestPeer`.
+`GenerateNoiseKeypair` draws from the operating system's entropy, and `DeriveNoisePublicKey` recovers the public half of a stored private key.
+IK and KK name the peer through `ClientCallOptions.NoisePeerKey` and `Interface.NoisePeerKey`, and `NoisePreSharedKey` and `KeyExchange` work as the [C rules](../c/README.md#noise-keys) describe.
 
 ## Errors
 
@@ -463,49 +435,42 @@ default:
 }
 ```
 
-A submitted call that fails completes with `Completed.Err`: `StatusConnectionFailed`, `StatusConnectionClosed`, `StatusTimeout`, `StatusHandshakeFailed` or `StatusPeerRejected`.
-A request or response lookup that finds nothing fails with `StatusNotFound` beside an empty value, and HTTP error statuses are ordinary responses.
-`Backend`, `CPUClass` and `Status` print their stable names, like "linux-uring618" and "intel-icelake", and `BackendFromName`, `CPUClassFromName` and `StatusFromName` parse them back, failing with `StatusInvalidArgument` on a name no value has.
-`ucall.Version()` spells the linked library's version, candidate suffix included, and `ucall.DecodePercent` decodes a path or a query value, which requests hold still percent-encoded.
+A submitted call that fails completes with `Completed.Err`, with a status from the [status table](../c/README.md#errors), and HTTP error statuses are ordinary responses.
+`BackendFromName`, `CPUClassFromName` and `StatusFromName` parse the stable names back, and `ucall.Version()` spells the linked library's version.
 
 ## Threads & Polling
 
 The package starts no goroutines: every callback runs on a goroutine the application gave to a polling call, which stays on one thread for that call.
 
-- A route handler runs on the goroutine inside `TakeCall` or `TakeCalls` for the event loop that received the request.
-- A pooled batch handler runs on the goroutine inside `TakePooledBatch` or `TakePooledBatches` for its endpoint, never on an event loop, while a local batch handler runs inside `TakeCall` or `TakeCalls` for the loop whose requests it holds.
-- A server's peer authorizer runs on the polling goroutine completing the handshake, and a client's on the goroutine inside `TakeCompleted` or a blocking call.
-
 Each event loop and each pooled batch endpoint has one polling owner at a time: one goroutine each, locked to its thread with `runtime.LockOSThread` as a ForkUnion worker owns one, joined by a `sync.WaitGroup`.
-`TakeCalls` and `TakePooledBatches` run until `Server.Stop`, while `TakeCall` and `TakePooledBatch` return after one round, waiting up to their timeout, so a loop of them interleaves polling with other work; `TakeCall` answers `PollingRetired` once the loop drained after a stop.
-`Server.Stop` works from any goroutine, handlers included, and wakes every polling goroutine; `Server.Close` frees the server once they returned.
-The first stop drains, answering every request already held before its connection closes, and a second one cuts the replies still in flight.
+`TakeCall` answers `PollingRetired` once the loop drained after a stop, and `Server.Close` frees the server once the polling goroutines returned.
 A `Request` and a `Response` move between goroutines, while a `Client` is used by one goroutine at a time.
-Every thread that polls, replies or reads must run on a CPU supporting the CPU class the server or client resolved at start, so `CPUClassSerial` is the safe choice on machines mixing CPU generations.
+Callbacks, stops and the CPU class rule follow the [C rules](../c/README.md#threads--polling), so `CPUClassSerial` is the safe ceiling on machines mixing CPU generations.
 
 ## Design
 
 The package is a thin layer over UCall's native library, and every rule below follows from that.
 
-- __Verbs share one name across languages.__
-  Reads, replies and polls are `Server` verbs named after their C verbs, like `TakeCall`, `TakePooledBatches`, `RequestPathParameter` and `ReplyContent`, as `take_call` and its siblings are in C++, Python and Rust.
 - __Blocking stays simple, deferring stays symmetric.__
   A reply that is final on return answers an `error`, and one that may finish later answers `(*Deferred[T], error)`, as Rust's `Deferring::answer` hands back its refusal before submitting anything.
 - __Requests are handles.__
-  A `Request` carries its C handle, its server's identity and a reference keeping that server unfreed, and no release logic: a reply takes it, which the library clears once taken, its loop answers a forgotten one 504 at the deadline, and a `Response` is freed by `Close` or the collector.
+  A `Request` carries its C handle, its server's identity and a reference keeping that server unfreed, and no release logic.
+  A reply takes it, its loop answers a forgotten one 504 at the deadline, and a `Response` is freed by `Close` or the collector.
 - __Callbacks cross as handles.__
   Routes, batch endpoints, log sinks and authorizers reach C as `cgo.Handle`s the server or client deletes when closed, never as Go pointers; a route's handle holds its handler alone, as each callback receives its server from the library.
 - __One pinned frame per call.__
   Each call pins one allocation holding its outcome, its argument structure and its result, polls included, and a refusal the binding catches allocates only its `Error`, before anything is pinned.
-- __No life of its own.__
-  The package starts no goroutines, keeps no locks or counters, and recovers no panics, so it drops into any concurrency model.
+- __No locks of its own.__
+  The package keeps no locks or counters and recovers no panics, so it drops into any concurrency model.
 
-| Path | Go | Rust |
-|---|---|---|
-| Blocking call | 1 frame | 0 |
-| Refusal before the call | 1 `Error` | 1 error |
-| Deferred submit and wait | 4: frame, `Deferred`, 2 in `AddCleanup` | 0 |
-| Each callback | 1 `Request` | 0 |
+Heap allocations per path, beside the Rust crate's:
+
+| Path                     | Go                                      | Rust    |
+| :----------------------- | :-------------------------------------- | :------ |
+| Blocking call            | 1 frame                                 | 0       |
+| Refusal before the call  | 1 `Error`                               | 1 error |
+| Deferred submit and wait | 4: frame, `Deferred`, 2 in `AddCleanup` | 0       |
+| Each callback            | 1 `Request`                             | 0       |
 
 A completion `TakeCompleted` lifts adds its `Response` and that response's cleanup, and header lines or reply parts add the one array they cross as.
 `TestCallsAllocateOnlyTheirFrames` holds the first three rows.

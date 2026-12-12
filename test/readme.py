@@ -4,8 +4,9 @@ Rust and Mojo blocks to the programs their own suites build.
 Covers:
     - Every Python block of `python/README.md` runs verbatim, in order, in one namespace and a
       temporary working directory.
-    - `c/README.md` and the root `README.md` equal `examples/hello.c` without its file header; CI
-      builds and links that file.
+    - `c/README.md` equals `examples/hello.c` without its file header; CI builds and links that file.
+    - The UCall column of the root `README.md` Quickstart serves `/sum` on a free loopback port and
+      answers 42 for 19 and 23.
     - `rust/README.md` equals the crate example in `rust/lib.rs` without its `//! ` prefixes and the
       hidden `# Ok::<(), ucall::Error>(())` line, so `cargo test --doc` runs it.
     - `mojo/README.md` equals the `Quickstart` region of `mojo/test.mojo` without the README's
@@ -20,6 +21,7 @@ Author: Ash Vardanian
 Date: November 16, 2026
 """
 
+import concurrent.futures
 import pathlib
 import re
 
@@ -56,12 +58,34 @@ def test_readme_blocks_run_in_order(tmp_path: pathlib.Path, monkeypatch: pytest.
 
 
 def test_readme_c_mirror():
-    """The C and root READMEs' Quickstart is `examples/hello.c` without its file header."""
+    """The C README's Quickstart is `examples/hello.c` without its file header."""
     source = (ROOT / "examples" / "hello.c").read_text()
     assert source.startswith("/**")
     program = source.split("*/\n", 1)[1]
     assert quickstart("c", "c") == program.strip("\n")
-    assert quickstart(".", "c") == program.strip("\n")
+
+
+def test_readme_root_quickstart():
+    """The UCall column of the root Quickstart answers `/sum`, bound to a free loopback port in place
+    of the default 8545 and polled from a pool in place of `server.run()`."""
+    import ucall
+
+    section = (ROOT / "README.md").read_text().split("\n## Quickstart\n", 1)[1].split("\n## ", 1)[0]
+    column = re.findall(r"```python\n(.*?)```", section, re.S)[1]
+    assert "ucall.Server()" in column
+    assert column.rstrip().endswith("server.run()")
+    program = column.replace("ucall.Server()", "ucall.Server(ucall.Interface('127.0.0.1:0'))")
+    program = program.rstrip().removesuffix("server.run()")
+    namespace = {"__name__": "__readme__"}
+    exec(compile(program, "README.md", "exec"), namespace)
+    server = namespace["server"]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=server.event_loops) as pool:
+        polling = [pool.submit(server.take_calls, loop) for loop in range(server.event_loops)]
+        client = ucall.Client(max_concurrent_connections=1)
+        response = client.get(f"http://{server.addresses[0]}/sum?a=19&b=23")
+        server.stop()
+    assert all(not future.exception() for future in polling)
+    assert bytes(response.body) == b"42"
 
 
 def test_readme_rust_mirror():

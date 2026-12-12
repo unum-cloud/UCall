@@ -1,5 +1,8 @@
 # UCall for Rust
 
+The `ucall` crate serves and calls HTTP from Rust, in plaintext or over Noise, with no async runtime and no threads of its own.
+Handlers are plain closures the server borrows, so the borrow checker orders setup before serving and keeps every handler alive while the server is.
+
 ## Installation
 
 Add the crate to your manifest; it carries the library's sources rather than a prebuilt binary:
@@ -8,9 +11,8 @@ Add the crate to your manifest; it carries the library's sources rather than a p
 cargo add ucall
 ```
 
-The crate links the UCall library, which its build script compiles through CMake, so building needs CMake and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026.
-CMake builds StringZilla, ForkUnion and SmashTable from the trees of those crates, which the crate depends on, rather than fetching them again.
-The library picks its I/O backend and CPU kernels when a server or client starts, so one build adapts to the kernel and CPU it runs on.
+Its build script compiles the UCall library through CMake, taking StringZilla, ForkUnion and SmashTable from the trees of those crates rather than fetching them again.
+[Build Controls](../cmake/README.md) lists the C++23 toolchains it needs.
 
 ## Quickstart
 
@@ -52,16 +54,11 @@ The examples take that pool from the `forkunion` crate, which the application ad
 
 ## Serving
 
-`Server::new` takes the interfaces to answer on, and `Server::with_options` also takes `ServerOptions`: the `Backend`, an optional `CPUClass` ceiling that caps the picked class rather than demanding one the machine lacks, the `reply_timeout` after which an unanswered request is answered 504, a `Log` sink and a StatsD endpoint in `Metrics`.
+`Server::new` takes the interfaces to answer on, and `Server::with_options` also takes `ServerOptions`: the `Backend`, an optional `CPUClass` ceiling, the `reply_timeout`, a `Log` sink and a StatsD endpoint in `Metrics`.
 It fails rather than substituting when the backend is unavailable or the CPU does not run the class.
-An `Interface` is an address, optionally pinned to a Linux device, with its own security and admission limits, so one server answers plaintext on loopback and Noise on the wire at once.
-`Server::memory_domain` reports the NUMA node the kernel ties an interface's device to, or -1, so the application inits and polls from threads there; UCall places nothing by it.
-It admits 1024 connections by default, reads one request per connection at a time unless `pipelined_requests` allows more, and replies still leave in request order.
-`max_request_bytes` caps a request's head and buffered body, answering 413 past it, and `reply_directories` names the directories path replies resolve beneath.
-`Interface::listening` accepts on a listener another owner opened, a `TcpListener`, a `UnixListener` or one systemd passed in, instead of binding an address, and never closes it.
-Once an interface holds its whole `connections` budget, a new peer evicts the idle keep-alive connection that progressed least recently.
-A connection that has not yet carried a request is never idle in this sense, so it is never evicted: its peer may have sent that request already.
-Port zero binds a free port, which `Server::address` reports.
+An `Interface` is an address with its own security and admission limits, 1024 connections by default, so one server answers plaintext on loopback and Noise on the wire at once.
+`Interface::listening` accepts on a `TcpListener`, a `UnixListener` or one systemd passed in, instead of binding an address, and never closes it.
+`Server::address` reports the port a zero port bound, and `Server::memory_domain` the NUMA node of an interface's device.
 
 ```rust
 use ucall::*;
@@ -90,24 +87,17 @@ server.get("/users/{user}/files/{*path}", &list)?;
 server.add_http_endpoint("/anything", Verb::Any, BodyDelivery::Buffered, &refuse)?;
 ```
 
-Endpoints register through `&mut Server` before any loop is polled, with `add_http_endpoint` taking any `Verb` and a `BodyDelivery`, and `get`, `post`, `put`, `delete` and `patch` naming one verb and buffering the body; a registration after the first poll fails with `Status::Contended`.
+Endpoints register through `&mut Server` before any loop is polled, with `add_http_endpoint` taking any `Verb` and a `BodyDelivery`, and `get`, `post`, `put`, `delete` and `patch` naming one verb and buffering the body.
 A `Server<'handlers>` refers to its authorizer, log and endpoint handlers until it is freed, so they are declared before it, each crossing to the library as a callback monomorphized for its type with nothing boxed.
-Templates capture `{name}` segments and a greedy `{*name}` tail, literal segments match before captures, and registering one template and verb twice fails with `Status::AlreadyExists`.
-Routing is exact: an empty segment is a segment, so `/users` and `/users/` are different paths.
-A path no endpoint matches answers 404, one whose endpoints take other verbs answers 405 with an `allow` header, a GET endpoint also serves HEAD, and `OPTIONS` answers 204 with the same `allow` list.
-A request that cannot be parsed answers 400, 413 or 501 before reaching any handler.
-
-Log lines reach the callback on whichever thread produced them, and StatsD datagrams report each loop's counters and sampled request latencies, every second unless `Metrics::interval` says otherwise.
-`Server::event_loop_statistics` copies one loop's counters, from any thread while the loop runs: polls, system calls, submissions and completions, accepted connections, requests, and the bytes received, sent and copied.
-Divided by `requests`, they price one call.
+Registration, routing and admission follow the [C rules](../c/README.md#serving), failing with `Status::Contended` or `Status::AlreadyExists`.
+`Server::event_loop_statistics` copies one loop's counters from any thread while it runs; divided by `requests`, they price one call.
 
 ## Requests
 
 A handler receives the server beside each `Request`, as `Fn(&Server<'_>, Request)`, since every read and reply is a verb of the server taking the request.
-Reads point into the received bytes, valid until the reply: `request_verb`, `request_path`, `request_query`, `request_path_parameter`, `request_query_parameter`, `request_header` and `request_body`, with `request_peer` naming the interface it arrived on, the client's authenticated Noise key and its `PeerAddress`: `Ip` with the port and IPv6 scope, `Unix`, or `Unknown`.
-The path and query values stay percent-encoded as sent, which `ucall::decode_percent` decodes, header names match case-insensitively, and the body arrives whole, decoded from chunked framing if it was sent that way.
-`request_fields_count` and `request_field` read every header field in arrival order as `(name, value)`, names lowercased and values trimmed, as a proxy forwards a head.
-`request_path_segments_count` and `request_path_segment` read the path component by component, and `request_parts_count` and `request_part` read a `multipart/form-data` body as `RequestPart`s, each pointing into the request for its name, content type and payload.
+Reads point into the received bytes, valid until the reply: `request_verb`, `request_path`, `request_query`, `request_path_parameter`, `request_query_parameter`, `request_header` and `request_body`.
+`request_peer` names the interface, the client's authenticated Noise key and its `PeerAddress`: `Ip` with the port and IPv6 scope, `Unix`, or `Unknown`.
+`request_field`, `request_path_segment` and `request_part` walk the header fields, the path and a `multipart/form-data` body, and `ucall::decode_percent` decodes percent-encoded values.
 
 ```rust
 use ucall::*;
@@ -125,22 +115,19 @@ let mut server = Server::new(&[Interface::new("127.0.0.1:0")])?;
 server.post("/orders/{order}", &order)?;
 ```
 
-`reply_content` and `reply_error` consume the request, so a request is answered at most once, and Content-Length, Date and Server are generated.
-A reply copies what it sends, and since it consumes the request, a body made of the request's bytes is assembled first, as `receipt` is above.
-A `Request` is a plain handle, `Send` and dropped freely, so a handler may hand it to another thread or task and return, and that one answers it through the server whenever it is done.
-A request nobody answers is answered 504 by its event loop once `ServerOptions::reply_timeout` passed, 30 seconds by default, also while a stop drains, and `release` answers 500 at once.
-Every verb refuses a request of another server with `Status::InvalidArgument` before reading it, and a handler that panics aborts the process.
-A reply to a closed connection still consumes the request and reports `Status::ConnectionClosed`, and a refused reply leaves the request to its deadline.
+`reply_content` and `reply_error` consume the request, so a request is answered at most once, and a body made of the request's bytes is assembled first, as `receipt` is above.
+A `Request` is a plain handle, `Send` and dropped freely, so a handler may hand it to another thread or task and return, and that one answers it through the server.
+A request nobody answers is answered 504 at `ServerOptions::reply_timeout`, `release` answers 500 at once, and a handler that panics aborts the process; the [C rules](../c/README.md#requests) cover the rest.
 
 ## Files & Streams
 
 A reply or a pull that finishes later takes the request like any other verb, and is awaited between polling rounds or waited for off the polling thread.
 
-| Verb                                                    | Returns                       | Final when                         |
-| :------------------------------------------------------ | :---------------------------- | :--------------------------------- |
-| `reply_vectored(request, status, headers, parts, into)` | `Ok(())` once queued¹         | every part is sent                 |
-| `reply_begin(request, status, headers, into)`           | a `Reply` once the head left² | the last part is sent              |
-| `request_body_chunk(&mut request)`                      | a `RequestBodyChunk` future³  | an empty chunk once the body ended |
+| Verb                                                    | Returns                        | Final when                         |
+| :------------------------------------------------------ | :----------------------------- | :--------------------------------- |
+| `reply_vectored(request, status, headers, parts, into)` | `Ok(())` once queued ¹         | every part is sent                 |
+| `reply_begin(request, status, headers, into)`           | a `Reply` once the head left ² | the last part is sent              |
+| `request_body_chunk(&mut request)`                      | a `RequestBodyChunk` future ³  | an empty chunk once the body ended |
 
 > ¹ The reply lands in the `Deferred`.
 > ² Then `reply_append(&mut reply, parts)` and `reply_end(reply)`.
@@ -188,9 +175,8 @@ pool.broadcast(|event_loop, _| {
 });
 ```
 
-`reply_vectored` concatenates `ReplyPart::bytes`, `ReplyPart::path` and `ReplyPart::file` parts into one body whose Content-Length is measured from the files, and `ReplyPart::from` turns a `std::io::IoSlice` into a bytes part that points into the slice.
-A `Path` resolves beneath the interface's `reply_directories`, refusing absolute paths, `..` and links leading out, and a `File` names the caller's `O_DIRECT` descriptor for the slot's lifetime, while bytes and paths are copied before the call returns.
-A missing, unreadable or too short file replaces the reply with 404, 416 or 500 before its head leaves, and the `Deferred` reports the cause.
+`reply_vectored` concatenates `ReplyPart::bytes`, `ReplyPart::path` and `ReplyPart::file` parts into one body, as the [C rules](../c/README.md#files--streams) describe, and `ReplyPart::from` turns a `std::io::IoSlice` into a bytes part.
+A `File` names the caller's `O_DIRECT` descriptor for the slot's lifetime.
 `Deferred::status` polls, `Deferred::wait` blocks, `.await` on the pinned slot polls between other tasks, yielding to the executor until the reply is final, and dropping a `Deferred` waits for it.
 The polling thread is the one sending, so it awaits its slots between rounds, as above, and never waits on one inside a handler.
 
@@ -214,8 +200,7 @@ fn send_rows(
 ```
 
 `reply_begin` arms its `Deferred` for the stream's whole life and turns the request into a `Reply<'f>`, whose appended memory and file parts stay borrowed for `'f`, the lifetime of that slot, so they cannot be freed or closed while the loop still sends them.
-The slot becomes final once `reply_end` and every part were sent, or with the failure that cut the stream, and a `Reply` dropped unended is cut with `Status::Timeout` once no part was appended within `ServerOptions::reply_timeout`, so the slot's drop never waits forever.
-The stream is chunked unless a Content-Length header declares the length, and `reply_append` refuses with `Status::WouldBlock`, queueing nothing, while the peer lags behind.
+A `Reply` dropped unended is cut with `Status::Timeout` once no part was appended within `ServerOptions::reply_timeout`, so the slot's drop never waits forever.
 
 ### Streaming an Upload
 
@@ -245,9 +230,8 @@ let mut server = Server::new(&[Interface::new("0.0.0.0:8080").event_loops(4)])?;
 server.add_http_endpoint("/uploads", Verb::Post, BodyDelivery::Streamed, &hand)?;
 ```
 
-An endpoint registered with `BodyDelivery::Streamed` runs its handler once the headers arrive, and the handler hands the request over to the uploads a pool thread resumes between its polling rounds, in the loop that resumes `send` above.
-Each poll of the pull reads its status and yields while the bytes have not arrived, so the bytes land during the next round of the loop.
-`RequestBodyChunk::wait` blocks for them instead, on a thread off the polling one; inside a handler, where nothing arrives while it runs, a pull with nothing decoded refuses with `Status::WouldBlock`.
+An endpoint registered with `BodyDelivery::Streamed` runs its handler once the headers arrive, and the handler hands the request to a pool thread, which resumes the pull between its polling rounds, as it resumes `send` above.
+Each poll of the pull yields while the bytes have not arrived, and `RequestBodyChunk::wait` blocks for them instead, on a thread off the polling one.
 
 ## Batches
 
@@ -290,18 +274,10 @@ pool.for_threads(
 );
 ```
 
-`Batching` dispatches as soon as `min_size` requests wait, never more than `max_size` at once, and a smaller batch once its oldest request waited `max_latency`; zero fields mean 1, 32 and 10 milliseconds.
+`Batching` holds `min_size`, `max_size` and `max_latency`, which dispatch as the [C rules](../c/README.md#batches) describe.
 The handler runs on the thread polling the endpoint through `take_pooled_batch` or `take_pooled_batches`, never on an event loop, so a slow batch never stalls the network.
 A `Batch` views the library's array of the batch's requests in arrival order, and iterating it by value takes them, forwards or reversed.
-Requests the handler neither answers nor keeps are answered 504 at their reply deadline, and a handler that panics aborts the process.
-Kept requests may be answered later, from any thread, while their responses still leave each connection in request order.
-`Server::add_http_local_batch_endpoint` takes the same arguments, but each event loop batches its own requests and runs the handler inside `take_call` or `take_calls`, with no thread polling the endpoint.
-Its handler takes a `Batch` too, and must not poll the server; the `LocalBatchEndpoint` it returns only counts.
-
-The queue holds as many requests as the interfaces admit at once, connections times pipelined requests, and refuses more with 503.
-`Server::stop` answers the requests still queued, and an endpoint no thread drains leaves its queue to the reply deadline.
-`Server::batch_endpoint_statistics` counts an endpoint's batches and requests, and whether each batch was dispatched on reaching `max_size`, on reaching `min_size`, or once `max_latency` passed, from any thread while the endpoint is polled.
-Every endpoint verb refuses an endpoint of another server with `Status::InvalidArgument`.
+`Server::add_http_local_batch_endpoint` takes the same arguments, but each event loop runs the handler inside `take_call` or `take_calls`, and the `LocalBatchEndpoint` it returns only counts.
 
 ## Calling
 
@@ -335,17 +311,9 @@ println!("{:?} {:?}", response.body(), keep);
 ```
 
 `submit` takes a `ClientCall`, which owns its URL, header lines, body and security until the call completes, and tags it with a `u64` context.
-A call admitted once completes exactly once, and a client already holding `calls` unretrieved calls refuses more with `Status::Contended`.
-`take_completed` drives every admitted call and fills a caller-provided buffer with finished ones, waiting up to its timeout for the first, and a zero timeout performs one nonblocking round.
-`get`, `post`, `put`, `delete`, `patch` and `call` submit one call and wait for it alone, while the library keeps the completions of other calls queued for the next `take_completed`.
-`ClientCall::options` holds the call's own `ClientCallOptions`: a timeout in place of the client's, retries, redirect hops, security, and the client and server keys.
-
-`ClientOptions::max_response_bytes` caps what a call buffers, failing it with `Status::Overflow` past the cap, and `ClientOptions::log` reports dials that fail every address, refused handshakes and refused redirects.
-Host names resolve through the library's own stub resolver, driven by the client's polling, and connections race the answered addresses as Happy Eyeballs does.
-
-Every received response is a `Response`, whatever its HTTP status, and only a failed exchange is an `Error`; `Response::fields` iterates its header fields as a request's does.
-A `Response` owns its received bytes and is `Send`, so it stays readable after its `Client` is dropped and may move to another thread.
-Dropping the client cancels the calls still in flight and discards completions not yet retrieved.
+`take_completed` fills a caller-provided buffer with finished calls, and `get`, `post`, `put`, `delete`, `patch` and `call` submit one call and wait for it alone.
+`ClientCall::options` holds the call's own `ClientCallOptions`, and a `Response` owns its received bytes and is `Send`, so it outlives its `Client`.
+Admission, pipelining, resolving and `max_response_bytes` follow the [C rules](../c/README.md#calling).
 
 ### Streamed Response Bodies
 
@@ -365,12 +333,9 @@ loop {
 }
 ```
 
-A call whose `ClientCallOptions::body_delivery` is `BodyDelivery::Streamed` completes once its head arrived, so a download larger than `max_response_bytes` is pulled through `Response::body_chunk` as it lands, while `Response::body` fails with `Status::InvalidArgument`.
-Each chunk points into the response, valid until the next pull, and the bytes decoded before a failure come out before the failure is returned.
-Pulls run on the client's thread, failing with `Status::InvalidArgument` on any other, and never wait in the library: `body_chunk` advances the client while nothing was decoded, and each poll of `next_body_chunk` advances it once and yields.
-A client bound to a server advances only as that server's loop polls, so there `body_chunk` fails with `Status::WouldBlock` and `next_body_chunk` yields until the loop polled.
-Every streamed response is pulled to its end or dropped, bodiless ones too, as its connection holds no other call meanwhile; dropping it early closes that connection and fails the calls pipelined behind it with `Status::ConnectionClosed`.
-Redirects stay buffered so they can be followed, and only the final response streams.
+A call whose `ClientCallOptions::body_delivery` is `BodyDelivery::Streamed` is pulled through `Response::body_chunk`, while `Response::body` fails with `Status::InvalidArgument`.
+Pulls run on the client's thread: `body_chunk` advances the client while nothing was decoded, and each poll of `next_body_chunk` advances it once and yields.
+A client bound to a server gets `Status::WouldBlock` from `body_chunk` until its loop polled, as the [C rules](../c/README.md#streamed-response-bodies) describe.
 
 ## Noise Keys
 
@@ -398,12 +363,8 @@ let client = Client::new(ClientOptions {
 })?;
 ```
 
-`generate_noise_keypair` draws from the operating system's entropy and fails with `Status::IO` when it is refused.
-`derive_noise_public_key` recovers the public half of a stored private key, which peers compare in their authorizers.
-Under Noise XX both sides learn each other's key during the handshake, so both need an authorizer; Noise IK has the client name the server's key in advance through `ClientCallOptions::noise_peer_key`.
-Noise KK has both sides know each other in advance: the interface admits the one key `Interface::noise_peer_key` names, and the call presents `ClientCallOptions::noise_private_key` or the client's own key.
-Both sides may also hold a 32-byte pre-shared key, through `Interface::noise_pre_shared_key` and the call's field of that name, and must match their key exchange, which defaults to the post-quantum `KeyExchange::X25519MLKEM768`.
-An `http+noise://` URL implies Noise XX, and a handler reads the client's authenticated key through `Request::peer`.
+`generate_noise_keypair` draws from the operating system's entropy, and `derive_noise_public_key` recovers the public half of a stored private key.
+IK and KK name the peer through `ClientCallOptions::noise_peer_key` and `Interface::noise_peer_key`, and `noise_pre_shared_key` and `KeyExchange::X25519MLKEM768` work as the [C rules](../c/README.md#noise-keys) describe.
 
 ## Errors
 
@@ -422,39 +383,24 @@ match client.get("http://127.0.0.1:1/") {
 }
 ```
 
-A submitted call that fails completes with `Err` in `Completed::response`: `Status::ConnectionFailed`, `Status::ConnectionClosed`, `Status::Timeout`, `Status::HandshakeFailed` or `Status::PeerRejected`.
-A request lookup that finds nothing fails with `Status::NotFound`, and HTTP error statuses are ordinary responses.
-`Backend` and `CPUClass` print and parse their stable names, like "linux-uring618" and "intel-icelake", failing with `Status::InvalidArgument` on a name no value has, and `Status::from_name` reads a status back from its spelling.
-`ucall::version()` spells the linked library's version, candidate suffix included.
-`ucall::decode_percent` decodes a path or a query value, which requests keep percent-encoded.
+A submitted call that fails completes with `Err` in `Completed::response`, with a status from the [status table](../c/README.md#errors), and HTTP error statuses are ordinary responses.
+`Backend` and `CPUClass` print and parse their stable names, like "linux-uring618" and "intel-icelake", and `Status::from_name` reads a status back from its spelling.
 
 ## Threads & Polling
 
 The crate starts no threads and needs no async runtime: every callback runs on a thread the application runs a polling call on.
 The examples run those calls on a ForkUnion pool spawned caller-exclusive, one thread per event loop and one per pooled batch endpoint, so each loop keeps one thread for its life.
 
-- An endpoint or local batch handler runs on the thread inside `take_call` or `take_calls` for the event loop that received the request.
-- A pooled batch handler runs on the thread inside `take_pooled_batch` or `take_pooled_batches` for its endpoint, never on an event loop.
-- A server's peer authorizer runs on the polling thread completing the handshake, and a client's on the client's own thread inside `take_completed`, `call`, `get` or `post`.
-
 Each event loop and each pooled batch endpoint has one polling owner at a time, and the library answers a second call polling it concurrently with `Status::Contended`.
-`take_calls` and `take_pooled_batches` run until `Server::stop`, while `take_call` and `take_pooled_batch` return after one round, waiting up to their timeout, so a loop of them interleaves polling with other work on the same thread, like resuming the futures that pull bodies and send files.
-Inside a handler nothing arrives while it runs, so a pull finding nothing refuses with `Status::WouldBlock`, and waiting there on a pull or a `Deferred` waits on itself; await them between rounds or wait on another thread.
-`Server::stop` works from any thread, handlers included, wakes every polling thread, and dropping the `Server` stops it too.
-The first stop drains, answering every request already held before its connection closes, and a second one cuts the replies still in flight.
-An interface accepts on its own number of event loops, one by default, and the server runs the largest of those counts.
-
-Registration takes `&mut Server`, and polling, reading, answering, stopping and statistics take `&Server`, so the borrow checker orders setup before serving and keeps every handler alive while the server is.
+A loop of `take_call` rounds interleaves polling with resuming the futures that pull bodies and send files, and dropping the `Server` stops it.
+Registration takes `&mut Server`, and polling, reading, answering, stopping and statistics take `&Server`.
 A `Request` and a `Response` move between threads, while a `Client` stays on the thread that created it.
-Every thread that polls, replies or reads must run on a CPU supporting the CPU class the server or client resolved at start, so `CPUClass::Serial` is the safe choice on machines mixing CPU generations.
+Callbacks, stops and the CPU class rule follow the [C rules](../c/README.md#threads--polling), so `CPUClass::Serial` is the safe ceiling on machines mixing CPU generations.
 
 ## Design
 
 The crate is a thin layer over UCall's native library, and every rule below follows from that.
 
-- __Verbs share one name across languages.__
-  `take_call`, `take_calls`, `take_pooled_batch`, `take_pooled_batches`, `request_body_chunk`, `reply_content`, `submit` and `take_completed` name the same calls in C++, Python and Rust, and their capitalized forms, such as `TakeCall`, in Go.
-  They live on the server and take the request or endpoint they act on, as the native verbs do.
 - __Blocking stays simple, deferring stays symmetric.__
   A reply that is final on return takes no slot, a deferred one fills a `Deferred` the caller pins, which `wait`s, `.await`s or waits as it drops, and a body pull is a future that `wait`s too.
 - __Ownership is a type, not a flag.__
@@ -468,5 +414,3 @@ The crate is a thin layer over UCall's native library, and every rule below foll
   Report an expected failure as a reply or a rejection instead.
 - __Polling allocates nothing.__
   A client sizes its tables by its call budget once, a batch views the library's own array of requests, and a deferred reply writes into a `Deferred` the caller pins.
-- __No life of its own.__
-  The crate starts no threads, keeps no global state and needs no async runtime, so it drops into any threading model.

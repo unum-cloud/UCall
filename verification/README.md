@@ -34,3 +34,14 @@ A `pass` line is the header's own choice, and every `fail` or `stuck` line flips
 - With three responses out, a relaxed push leaks one, so the push releases: [`response_pool.pml`](response_pool.pml).
 - The owner of a bound client only stores its binding word, and the loop alone fails and deletes its connections: [`client_binding.pml`](client_binding.pml).
 - A reset close holds its connection in `closed_holding_k` until the releases of what it sent arrive, or the connection turns idle under them: [`transport_stages.pml`](transport_stages.pml).
+
+## What Is Not Covered
+
+The models prove less than the code does, and these parts rest on tests, fuzzing and review instead.
+
+- __Small instances:__ each model checks two or three threads and a few exchanges, segments or responses, so a bug needing more never appears.
+- __Two memory models:__ the models run under sequential consistency and RC11, and only `claims.cpp` checks compiled C++ through GenMC; the others mirror the functions their headers name by hand.
+- __Kernel queues:__ io_uring, epoll, kqueue, IOCP and Registered I/O are not modeled, so the order and failures of completions are taken as each kernel documents them.
+- __Parsers:__ HTTP framing, routing, multipart, percent-decoding and DNS answers are checked by the seeded properties of `test/properties.hpp` and the libFuzzer harnesses in `test/fuzz/`, not by these models.
+- __Cryptography:__ the Noise handshake and records are checked against test vectors, and ML-KEM-768 relies on mlkem-native's own HOL-Light and CBMC proofs, while X25519, AES-256-GCM and SHA-256 have no formal proof here.
+- __Bindings:__ the Python, Rust, Go and Mojo layers above the C ABI keep their own thread rules, which no model covers.
