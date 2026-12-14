@@ -823,35 +823,6 @@ struct uring_socket_slots {
     }
     bool closing() const noexcept { return closing_socket_slots != 0; }
 
-    /** Takes @p descriptor from its caller, whether or not a slot then registers it. */
-    template <typename state_type_>
-    descriptor_t import_socket(descriptor_t descriptor, state_type_& state) noexcept {
-        descriptor_t const registered = register_socket(descriptor, state);
-        if (descriptor >= 0) socket_close(descriptor);
-        return registered;
-    }
-    template <typename state_type_>
-    descriptor_t register_socket(descriptor_t descriptor, state_type_& state) noexcept {
-        if (state.fault) return state.fault;
-        if (descriptor < 0 || descriptor > (std::numeric_limits<int>::max)()) return -EINVAL;
-        int protocol {}, enabled = 1;
-        socklen_t length = sizeof(protocol);
-        if (getsockopt(static_cast<int>(descriptor), SOL_SOCKET, SO_PROTOCOL, &protocol, &length) == 0 &&
-            protocol == IPPROTO_TCP &&
-            socket_option(descriptor, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) != 0)
-            return -errno;
-        auto* target = reserve();
-        if (!target) return -ENFILE;
-        int raw = static_cast<int>(descriptor);
-        int result = io_uring_register_files_update(&state.ring, target->index, &raw, 1);
-        if (result != 1) {
-            vacate(*target);
-            return result < 0 ? result : -EIO;
-        }
-        target->stage = uring_installed(target->stage);
-        return registered_socket_t {target->index}.handle();
-    }
-
     /** Submits the close of @p owner's registered descriptor, behind a linked @c SO_LINGER that
      *  turns it into a reset where @p owner was marked so. */
     template <typename state_type_>
@@ -1004,6 +975,16 @@ struct uring_operations {
     operation_t* carrying(io_request_t const& request) noexcept {
         unsigned const index = request.operation_index;
         return index < records.size() && records[index].request == &request ? &records[index] : nullptr;
+    }
+
+    /** An accept armed ahead of its peer whose anchor holds another, or @c nullptr. */
+    operation_t* spare_accept() noexcept {
+        for (auto& operation : records) {
+            if (operation.accepted == absent_k || operation.stage != uring_operation_stage_t::submitted_k) continue;
+            operation_t const& anchor = records[operation.request->operation_index];
+            if (anchor.stage == uring_operation_stage_t::accepting_k && anchor.accepting > 1) return &operation;
+        }
+        return nullptr;
     }
     bool owns_in_flight(socket_slot_t const& owner) const noexcept {
         for (unsigned index = owner.owned_head; index != absent_k; index = records[index].owned_next)
@@ -1525,14 +1506,70 @@ int uring_close_socket(queue_type_& queue, descriptor_t descriptor) noexcept {
     return state.fault;
 }
 
+/**
+ *  @brief Takes a vacant slot of @p queue's table for a socket the queue opens or imports, or
+ *      @c nullptr once every slot holds a socket or the one accept its anchor keeps armed.
+ *
+ *  An armed accept holds a slot for a peer yet to arrive, where a descriptor table hands out none
+ *  before one does, so a socket finding the table full takes the slot of an accept whose anchor
+ *  holds another, waiting for its cancellation unless its peer arrives first.
+ */
+template <typename queue_type_>
+typename queue_type_::socket_slot_t* uring_reserve_socket(queue_type_& queue) noexcept {
+    auto& state = queue.state;
+    for (;;) {
+        if (auto* target = queue.socket_slots.reserve()) return target;
+        auto* accept = queue.operations.spare_accept();
+        if (!accept || queue.cancel(*accept) != ucall_status_success_k) return nullptr;
+        io_request_t const* const request = accept->request;
+        while (accept->stage == uring_operation_stage_t::cancelling_k && accept->request == request && !state.fault) {
+            int result = state.enter(1, 0);
+            if (result < 0) state.fault = result;
+            uring_reap(queue);
+        }
+        if (state.fault) return nullptr;
+    }
+}
+
+/** Registers @p descriptor in a slot of @p queue's table, with Nagle off for TCP. */
+template <typename queue_type_>
+descriptor_t uring_register_socket(queue_type_& queue, descriptor_t descriptor) noexcept {
+    auto& state = queue.state;
+    if (state.fault) return state.fault;
+    if (descriptor < 0 || descriptor > (std::numeric_limits<int>::max)()) return -EINVAL;
+    int protocol {}, enabled = 1;
+    socklen_t length = sizeof(protocol);
+    if (getsockopt(static_cast<int>(descriptor), SOL_SOCKET, SO_PROTOCOL, &protocol, &length) == 0 &&
+        protocol == IPPROTO_TCP && socket_option(descriptor, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) != 0)
+        return -errno;
+    auto* target = uring_reserve_socket(queue);
+    if (!target) return state.fault ? state.fault : -ENFILE;
+    int raw = static_cast<int>(descriptor);
+    int result = io_uring_register_files_update(&state.ring, target->index, &raw, 1);
+    if (result != 1) {
+        queue.socket_slots.vacate(*target);
+        return result < 0 ? result : -EIO;
+    }
+    target->stage = uring_installed(target->stage);
+    return registered_socket_t {target->index}.handle();
+}
+
+/** Takes @p descriptor from its caller, whether or not a slot then registers it. */
+template <typename queue_type_>
+descriptor_t uring_import_socket(queue_type_& queue, descriptor_t descriptor) noexcept {
+    descriptor_t const registered = uring_register_socket(queue, descriptor);
+    if (descriptor >= 0) socket_close(descriptor);
+    return registered;
+}
+
 /** Opens a registered TCP socket with Nagle off, through two control commands. */
 template <typename queue_type_>
 descriptor_t uring_open_socket(queue_type_& queue, int family) noexcept {
     auto& state = queue.state;
     auto& socket_slots = queue.socket_slots;
     if (state.fault) return state.fault;
-    auto* target = socket_slots.reserve();
-    if (!target) return -ENFILE;
+    auto* target = uring_reserve_socket(queue);
+    if (!target) return state.fault ? state.fault : -ENFILE;
     auto* submission = state.entry();
     if (!submission) {
         socket_slots.vacate(*target);
@@ -1819,9 +1856,7 @@ struct linux_uring612_queue {
         return opened;
     }
     int wait_control() noexcept { return uring_wait_control(*this); }
-    descriptor_t import_socket(descriptor_t descriptor) noexcept {
-        return socket_slots.import_socket(descriptor, state);
-    }
+    descriptor_t import_socket(descriptor_t descriptor) noexcept { return uring_import_socket(*this, descriptor); }
     descriptor_t open_socket(int family) noexcept { return uring_open_socket(*this, family); }
     void release(io_completion_t const& completion) noexcept {
         if (!state.is_open() || !completion.release_token) return;

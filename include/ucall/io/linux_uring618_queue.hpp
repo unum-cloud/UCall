@@ -242,9 +242,7 @@ struct linux_uring618_queue {
         rearming_socket_slots = owner.index;
     }
     int wait_control() noexcept { return uring_wait_control(*this); }
-    descriptor_t import_socket(descriptor_t descriptor) noexcept {
-        return socket_slots.import_socket(descriptor, state);
-    }
+    descriptor_t import_socket(descriptor_t descriptor) noexcept { return uring_import_socket(*this, descriptor); }
     descriptor_t open_socket(int family) noexcept { return uring_open_socket(*this, family); }
 
     /** Releases what @p completion named: a slice of the pool, or a socket's backlog past it. */

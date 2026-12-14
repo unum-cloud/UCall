@@ -792,29 +792,43 @@ static case_result_t test_queue_faults() {
 #endif
 }
 
-/** A client bound to a server's loop counts into that loop: calling the loop's own server, every
- *  byte one end sends the other receives, so the loop's two byte counters agree. */
-static case_result_t test_bound_client_counts_into_its_loop() {
-#if UCALL_WITH_POSIX
+#if UCALL_OS_POSIX_
+
+/** A client bound to a server's loop dials and counts into that loop, even where the open-file
+ *  limit caps a ring's table at the loop's connections, so its armed accepts take every slot:
+ *  calling the loop's own server, every byte one end sends the other receives, so the loop's two
+ *  byte counters agree. */
+static void test_bound_client_counts_into_its_loop(sweep_cell_t const& cell) {
+    // Linux's default soft limit on open files, which a loop of as many connections meets.
+    constexpr std::size_t connections_k = 1024;
     echo_route_t route;
     ucall_outcome_t outcome {};
     ucall_network_interface_t network_interface {};
     network_interface.address = bytes_view("127.0.0.1:0");
-    network_interface.max_concurrent_connections = 2;
+    network_interface.max_concurrent_connections = connections_k;
     ucall_server_options_t server_config {}, resolved {};
     server_config.interfaces = &network_interface;
     server_config.interfaces_count = 1;
+    server_config.backend = cell.backend;
+    server_config.cpu_class_ceiling = cell.cpu_class_ceiling;
     ucall_server_init_t server_init {&route.server, &outcome, &server_config, &resolved};
     ucall_server_init(&server_init);
-    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return {};
+    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return;
     expect_true(route.add() == ucall_status_success_k);
     ucall_client_t client {};
     ucall_client_options_t client_config {};
     client_config.server = route.server;
     client_config.max_concurrent_connections = 1;
     ucall_client_init_t client_init {&client, &outcome, &client_config, nullptr};
+    // Binding sizes the loop's table again, under the lowered limit.
+    rlimit original {};
+    if (!expect_true(::getrlimit(RLIMIT_NOFILE, &original) == 0)) return;
+    rlimit lowered = original;
+    lowered.rlim_cur = static_cast<rlim_t>(connections_k);
+    expect_true(::setrlimit(RLIMIT_NOFILE, &lowered) == 0, "the descriptor limit stayed");
     ucall_client_init(&client_init);
-    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return {};
+    expect_true(::setrlimit(RLIMIT_NOFILE, &original) == 0, "the descriptor limit stayed lowered");
+    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return;
     std::string const url = fmt::format("http://{}/echo/1", text_view(resolved.interfaces[0].address));
     std::string const payload(1024, 'b');
     ucall_client_call_t call {};
@@ -847,11 +861,8 @@ static case_result_t test_bound_client_counts_into_its_loop() {
     ucall_server_take_call_t last {route.server, &outcome, 0, 0};
     ucall_server_take_call(&last);
     ucall_server_free(route.server);
-    return {};
-#else
-    return case_result_t::skipped("built without UCALL_WITH_POSIX");
-#endif
 }
+#endif // UCALL_OS_POSIX_
 
 #pragma endregion Faults
 
@@ -875,6 +886,8 @@ void run_loops_cases(sweep_cell_t const& cell, std::string const& cell_label) {
         run_cell_case(cell_label, "test_accepts_spread_across_loops", test_accepts_spread_across_loops, cell);
         run_cell_case(cell_label, "test_unpolled_loop_strands_no_peers", test_unpolled_loop_strands_no_peers, cell);
         run_cell_case(cell_label, "test_interfaces_share_loop_records", test_interfaces_share_loop_records, cell);
+        run_cell_case(cell_label, "test_bound_client_counts_into_its_loop", test_bound_client_counts_into_its_loop,
+                      cell);
     }
 #endif
     if (cell.security == ucall_security_none_k && cell.cpu_class_ceiling == ucall_cpu_class_unknown_k &&
@@ -883,7 +896,6 @@ void run_loops_cases(sweep_cell_t const& cell, std::string const& cell_label) {
         run_cell_case(cell_label, "test_origin_reuse_and_fairness", test_origin_reuse_and_fairness);
         run_cell_case(cell_label, "test_client_batches_sends", test_client_batches_sends);
         run_cell_case(cell_label, "test_queue_faults", test_queue_faults);
-        run_cell_case(cell_label, "test_bound_client_counts_into_its_loop", test_bound_client_counts_into_its_loop);
     }
 #if UCALL_OS_POSIX_
     if (cell.security == ucall_security_none_k && cell.cpu_class_ceiling == ucall_cpu_class_unknown_k &&
