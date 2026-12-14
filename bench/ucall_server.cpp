@@ -9,6 +9,8 @@
 
 #include <charconv>    // `std::from_chars`, `std::to_chars`
 #include <limits>      // `std::numeric_limits`
+#include <memory>      // `std::destroy_at`
+#include <new>         // placement `new`
 #include <string_view> // `std::string_view`
 #include <utility>     // `std::move`
 #include <vector>      // `std::vector`
@@ -60,7 +62,7 @@ static void sum(uc::server_t const& server, uc::request_t request) noexcept {
 }
 
 /** Sends file @c {name} beneath the reply directory: each reply stays deferred until this polling
- *  thread sends it, so it lives in a slot of a ring holding every exchange the server may hold,
+ *  thread sends it, so it is built in a slot of a ring holding every exchange the server may hold,
  *  twice over, and the claim passes slots still sending rather than wait on them here. */
 struct file_server_t {
     std::vector<uc::deferred<>> replies;
@@ -79,8 +81,12 @@ struct file_server_t {
             return reply_error(server, std::move(request), ucall_http_status_bad_request_k, "Expected /file/{name}\n");
         ucall_reply_part_t const part = uc::path_part({.directory_index = 0, .relative_path = uc::bytes_view(name)});
         ucall_bytes_view_t const header = uc::bytes_view("content-type: application/octet-stream");
-        [[maybe_unused]] uc::status_t const queued = server.reply_vectored(std::move(request), ucall_http_status_ok_k,
-                                                                           {&header, 1}, {&part, 1}, claim());
+        // The finished call the slot held goes, and the reply is built in its place, where the
+        // library writes until it is final.
+        uc::deferred<>& slot = claim();
+        std::destroy_at(&slot);
+        ::new (&slot)
+            uc::deferred<>(server.reply_vectored(std::move(request), ucall_http_status_ok_k, {&header, 1}, {&part, 1}));
     }
 };
 

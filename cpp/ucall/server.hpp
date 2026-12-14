@@ -113,28 +113,41 @@ class request_t {
     request_t& operator=(request_t const&) = delete;
 };
 
-/** An open streamed reply: a move-only handle of the request it answers, which the server's append
- *  and end verbs take. Dropping one does nothing, as its loop cuts a stream no part reaches within
- *  the reply deadline. */
-class reply_stream_t {
+/** An open streamed reply: the request it answers, which the server's append and end verbs take,
+ *  and the call its begin submitted, deferred for the stream's whole life, so the parts appended
+ *  stay valid until it is final. It never moves, as the library writes into it, and dropping it
+ *  waits for that call, which its loop cuts once no part arrives within the reply deadline. */
+class [[nodiscard]] reply_stream_t {
     ucall_received_http_request_t handle_ = nullptr;
     std::uint64_t identity_ = 0;
+    deferred<> sent_;
 
     friend class server_t;
-    reply_stream_t(ucall_received_http_request_t handle, std::uint64_t identity) noexcept
-        : handle_(handle), identity_(identity) {}
+
+    /** Runs @p submit with the begin's outcome and the handle the stream takes over. */
+    template <typename submit_type_>
+    reply_stream_t(std::uint64_t identity, submit_type_ const& submit) noexcept
+        : identity_(identity),
+          sent_([&](ucall_outcome_t* outcome, outputs<void>*) noexcept { submit(outcome, handle_); }) {}
+
+    /** A begin refused before it crossed. */
+    explicit reply_stream_t(status_t status) noexcept : sent_(status) {}
 
   public:
-    reply_stream_t() noexcept = default;
-    reply_stream_t(reply_stream_t&& other) noexcept
-        : handle_(std::exchange(other.handle_, nullptr)), identity_(other.identity_) {}
-    reply_stream_t& operator=(reply_stream_t&& other) noexcept {
-        handle_ = std::exchange(other.handle_, nullptr);
-        identity_ = other.identity_;
-        return *this;
-    }
     reply_stream_t(reply_stream_t const&) = delete;
     reply_stream_t& operator=(reply_stream_t const&) = delete;
+
+    /** @c status_code_t::deferred_k while the stream is open, then its final status. */
+    status_code_t status() noexcept { return sent_.status(); }
+
+    /** Blocks until the stream ended or was cut, answering how. */
+    status_t wait() noexcept { return sent_.wait(); }
+
+    /** Awaits the end on @p loop, which polls its status until it is final. */
+    template <a_scheduler scheduler_type_>
+    awaiter<void, scheduler_type_> wait(scheduler_type_& loop) noexcept {
+        return sent_.wait(loop);
+    }
 };
 
 /** The requests one batch callback received: a view of the library's array, valid during the
@@ -960,27 +973,23 @@ class server_t {
     }
 
     /**
-     *  @brief Pulls the body bytes of @p request decoded since the last pull into @p into, empty
-     *      once the body ended and valid until the next pull or the reply; answers a refusal, or
-     *      success while the pull runs.
+     *  @brief Pulls the body bytes of @p request decoded since the last pull, empty once the body
+     *      ended and valid until the next pull or the reply; a refusal is final at once.
      *
      *  On a streamed endpoint the pull is final once the bytes arrive, which the polling thread
      *  delivers, so await it between that thread's rounds or on another; a pull inside a round of
      *  the polling thread finding nothing answers @c status_code_t::would_block_k instead. On a
-     *  buffered one the first pull is the whole body. The slot waits for its previous call first,
-     *  if that still runs.
+     *  buffered one the first pull is the whole body.
      */
-    status_t request_body_chunk(request_t& request, deferred<std::string_view>& into) const noexcept {
-        if (foreign_(request.handle_, request.identity_)) return foreign_request_k;
-        into.resubmit([&](ucall_outcome_t* outcome, outputs<std::string_view>* written) noexcept {
+    deferred<std::string_view> request_body_chunk(request_t& request) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return deferred<std::string_view>(foreign_request_k);
+        return deferred<std::string_view>([&](ucall_outcome_t* outcome, outputs<std::string_view>* written) noexcept {
             ucall_server_request_body_chunk_t arguments {.server = owner_.handle(),
                                                          .outcome = outcome,
                                                          .request = request.handle_,
                                                          .data = &written->value};
             ucall_server_request_body_chunk(&arguments);
         });
-        if (into.status() == status_code_t::deferred_k) return {};
-        return into.wait().status;
     }
 
     /** Replies to @p request with @p http_status, full header lines like "content-type:
@@ -1020,17 +1029,16 @@ class server_t {
      *  @brief Replies to @p request with @p http_status, header lines and @p parts concatenated
      *      into the body, its length measured from the files.
      *
-     *  Final on return for bytes alone; with a memory, file or path part the caller's slot @p into
-     *  stays deferred until every part is sent, which the polling thread does, so await it between
-     *  its rounds or wait on another thread. Answers a refusal, or success while the parts send. A
-     *  part failing before the head left replaces the reply with 404, 416 or 500, reported as a
-     *  status. The slot waits for its previous call first, if that still runs.
+     *  Final on return for bytes alone, and for a refusal; with a memory, file or path part the
+     *  call stays deferred until every part is sent, which the polling thread does, so await it
+     *  between its rounds or wait on another thread. A part failing before the head left replaces
+     *  the reply with 404, 416 or 500, reported as a status.
      */
-    status_t reply_vectored(request_t&& request, ucall_http_status_t http_status,
-                            std::span<ucall_bytes_view_t const> headers, std::span<ucall_reply_part_t const> parts,
-                            deferred<>& into) const noexcept {
-        if (foreign_(request.handle_, request.identity_)) return foreign_request_k;
-        into.resubmit([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+    deferred<> reply_vectored(request_t&& request, ucall_http_status_t http_status,
+                              std::span<ucall_bytes_view_t const> headers,
+                              std::span<ucall_reply_part_t const> parts) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return deferred<>(foreign_request_k);
+        return deferred<>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
             ucall_server_reply_vectored_t arguments {.server = owner_.handle(),
                                                      .outcome = outcome,
                                                      .request = &request.handle_,
@@ -1041,25 +1049,23 @@ class server_t {
                                                      .parts_count = parts.size()};
             ucall_server_reply_vectored(&arguments);
         });
-        if (into.status() == status_code_t::deferred_k) return {};
-        return into.wait();
     }
 
     /**
      *  @brief Sends the status line and header lines of @p request's reply and opens a body
      *      appended part by part: chunked, or of the length a @c Content-Length line declares.
      *
-     *  The request moves into the stream it answers, and the caller's slot @p into stays
-     *  deferred for the stream's whole life, so the parts appended stay valid until it is final:
-     *  success once the end and every part were sent, or the failure that cut the stream, as a
-     *  lost connection or a reply deadline passing without a part does. A refusal leaves the
-     *  request with the caller, for another reply, unless a closed connection or an earlier
-     *  answer of its loop took it.
+     *  The request moves into the stream, whose call stays deferred for its whole life, so the
+     *  parts appended stay valid until it is final: success once the end and every part were sent,
+     *  or the failure that cut the stream, as a lost connection or a reply deadline passing without
+     *  a part does. A stream final at once was refused, and leaves the request with the caller, for
+     *  another reply, unless a closed connection or an earlier answer of its loop took it.
      */
-    expected<reply_stream_t> reply_begin(request_t&& request, ucall_http_status_t http_status,
-                                         std::span<ucall_bytes_view_t const> headers, deferred<>& into) const noexcept {
-        if (foreign_(request.handle_, request.identity_)) return {{}, foreign_request_k};
-        into.resubmit([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+    reply_stream_t reply_begin(request_t&& request, ucall_http_status_t http_status,
+                               std::span<ucall_bytes_view_t const> headers) const noexcept {
+        if (foreign_(request.handle_, request.identity_)) return reply_stream_t(foreign_request_k);
+        return reply_stream_t(identity_(), [&](ucall_outcome_t* outcome,
+                                               ucall_received_http_request_t& taken) noexcept {
             ucall_server_reply_begin_t arguments {.server = owner_.handle(),
                                                   .outcome = outcome,
                                                   .request = &request.handle_,
@@ -1067,18 +1073,17 @@ class server_t {
                                                   .headers = headers.data(),
                                                   .headers_count = headers.size()};
             ucall_server_reply_begin(&arguments);
-        });
-        if (into.status() != status_code_t::deferred_k) {
-            status_t const status = into.wait();
+            ucall_status_t const status = ucall_outcome_status(outcome);
+            if (status == ucall_status_deferred_k) {
+                taken = std::exchange(request.handle_, nullptr);
+                return;
+            }
             // A stream its loop finished before this read still holds the request, so end it.
-            if (request.handle_ &&
-                (status == status_code_t::connection_closed_k || status == status_code_t::timeout_k)) {
+            if (request.handle_ && (status == ucall_status_connection_closed_k || status == ucall_status_timeout_k)) {
                 ucall_server_reply_end_t end {.server = owner_.handle(), .request = &request.handle_};
                 [[maybe_unused]] ucall_status_t const ended = ucall_server_reply_end(&end);
             }
-            return {{}, status};
-        }
-        return {reply_stream_t {std::exchange(request.handle_, nullptr), identity_()}};
+        });
     }
 
     /** Queues @p parts on @p stream together, or none of them, answering
@@ -1095,9 +1100,9 @@ class server_t {
         });
     }
 
-    /** Marks @p stream complete, answering at once; the slot its begin filled turns final once
-     *  every part was sent. */
-    status_t reply_end(reply_stream_t&& stream) const noexcept {
+    /** Marks @p stream complete, answering at once; the stream turns final once every part was
+     *  sent. */
+    status_t reply_end(reply_stream_t& stream) const noexcept {
         if (foreign_(stream.handle_, stream.identity_)) return foreign_request_k;
         ucall_server_reply_end_t arguments {.server = owner_.handle(), .request = &stream.handle_};
         return static_cast<status_code_t>(ucall_server_reply_end(&arguments));

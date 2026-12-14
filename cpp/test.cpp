@@ -162,9 +162,8 @@ static void greet(uc::server_t const& server, uc::request_t request) noexcept {
     auto [name, name_status] = server.request_path_parameter(request, "name");
     if (name_status.failed()) return;
     ucall_reply_part_t const parts[] {uc::bytes_part("Hello, "), uc::bytes_part(name)};
-    uc::deferred<> sent; // final on return, as the parts are bytes alone
-    [[maybe_unused]] uc::status_t const replied = server.reply_vectored(std::move(request), ucall_http_status_ok_k, {},
-                                                                        parts, sent);
+    // Final on return, as the parts are bytes alone.
+    uc::deferred<> sent = server.reply_vectored(std::move(request), ucall_http_status_ok_k, {}, parts);
 }
 
 static void greet_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
@@ -307,9 +306,7 @@ static detached_t send_build_script(uc::server_t const& server, uc::request_t re
                                     uc::status_t& sent_status) {
     ucall_reply_part_t const parts[] {
         uc::path_part({.directory_index = 0, .relative_path = uc::bytes_view("CMakeLists.txt")})};
-    uc::deferred<> sent;
-    check(server.reply_vectored(std::move(request), ucall_http_status_ok_k, {}, parts, sent),
-          "queueing the file reply");
+    uc::deferred<> sent = server.reply_vectored(std::move(request), ucall_http_status_ok_k, {}, parts);
     check(sent.status() == uc::status_code_t::deferred_k, "deferring the file reply");
     sent_status = co_await sent.wait(loop);
 }
@@ -414,9 +411,8 @@ struct stored_upload_t {
 /** Pulls @p upload's body chunk by chunk, awaiting each on @p loop between the server's rounds,
  *  then streams back how many bytes arrived. */
 static detached_t store(uc::server_t const& server, uc::request_t upload, test_loop_t& loop, stored_upload_t& stored) {
-    uc::deferred<std::string_view> pulled;
     for (;;) {
-        check(server.request_body_chunk(upload, pulled), "pulling the upload");
+        uc::deferred<std::string_view> pulled = server.request_body_chunk(upload);
         auto [chunk, chunk_status] = co_await pulled.wait(loop);
         check(chunk_status, "receiving the upload");
         if (chunk.empty()) break;
@@ -427,12 +423,11 @@ static detached_t store(uc::server_t const& server, uc::request_t upload, test_l
     int const length = std::snprintf(total.data(), total.size(), "%zu", stored.received_bytes);
     ucall_bytes_view_t const headers[] {uc::bytes_view("content-type: text/plain")};
     ucall_reply_part_t const parts[] {uc::bytes_part({total.data(), static_cast<std::size_t>(length)})};
-    uc::deferred<> sent;
-    auto [stream, stream_status] = server.reply_begin(std::move(upload), ucall_http_status_ok_k, headers, sent);
-    check(stream_status, "beginning the upload's reply");
+    uc::reply_stream_t stream = server.reply_begin(std::move(upload), ucall_http_status_ok_k, headers);
+    check(stream.status() == uc::status_code_t::deferred_k, "beginning the upload's reply");
     check(server.reply_append(stream, parts), "appending the byte count");
-    check(server.reply_end(std::move(stream)), "ending the upload's reply");
-    check(co_await sent.wait(loop), "sending the upload's reply");
+    check(server.reply_end(stream), "ending the upload's reply");
+    check(co_await stream.wait(loop), "sending the upload's reply");
     stored.answered = true;
 }
 
@@ -507,8 +502,7 @@ struct late_engine_t {
 
 /** Awaits a call @p engine finishes later on @p loop and copies its answer's length out. */
 static detached_t awaited_late_call(late_engine_t& engine, test_loop_t& loop, std::size_t& answered) {
-    uc::deferred<std::string_view> call; // an empty slot, reused without waiting
-    call.resubmit([&](ucall_outcome_t* outcome, uc::outputs<std::string_view>* written) noexcept {
+    uc::deferred<std::string_view> call([&](ucall_outcome_t* outcome, uc::outputs<std::string_view>* written) noexcept {
         engine.outcome = outcome;
         engine.written = &written->value;
         outcome->status = ucall_status_deferred_k;

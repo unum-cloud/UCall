@@ -32,9 +32,8 @@ void greet(uc::server_t const& server, uc::request_t request) noexcept {
     if (name_status.failed()) return;
     ucall_bytes_view_t const headers[] {uc::bytes_view("content-type: text/plain")};
     ucall_reply_part_t const parts[] {uc::bytes_part("Hello, "), uc::bytes_part(name)};
-    uc::deferred<> sent; // final on return, as the parts are bytes alone
-    [[maybe_unused]] uc::status_t const replied =
-        server.reply_vectored(std::move(request), ucall_http_status_ok_k, headers, parts, sent);
+    // Final on return, as the parts are bytes alone.
+    uc::deferred<> sent = server.reply_vectored(std::move(request), ucall_http_status_ok_k, headers, parts);
 }
 
 /** Drives event loop @p thread of the server @p context names, one pool thread per loop. */
@@ -82,9 +81,7 @@ void list_files(uc::server_t const& server, uc::request_t request) noexcept {
     auto [user, user_status] = server.request_path_parameter(request, "user");
     auto [path, path_status] = server.request_path_parameter(request, "path");
     ucall_reply_part_t const parts[] {uc::bytes_part(user), uc::bytes_part(":"), uc::bytes_part(path)};
-    uc::deferred<> sent;
-    [[maybe_unused]] uc::status_t const replied =
-        server.reply_vectored(std::move(request), ucall_http_status_ok_k, {}, parts, sent);
+    uc::deferred<> sent = server.reply_vectored(std::move(request), ucall_http_status_ok_k, {}, parts);
 }
 
 void not_served(uc::server_t const& server, uc::request_t request) noexcept {
@@ -143,9 +140,7 @@ void order(uc::server_t const& server, uc::request_t request) noexcept {
     ucall_bytes_view_t const headers[] {uc::bytes_view("content-type: text/plain"),
                                         uc::bytes_view("cache-control: no-store")};
     ucall_reply_part_t const parts[] {uc::bytes_part(order_id), uc::bytes_part(" by "), uc::bytes_part(token)};
-    uc::deferred<> sent;
-    [[maybe_unused]] uc::status_t const replied =
-        server.reply_vectored(std::move(request), ucall_http_status_created_k, headers, parts, sent);
+    uc::deferred<> sent = server.reply_vectored(std::move(request), ucall_http_status_created_k, headers, parts);
 }
 ```
 
@@ -156,16 +151,16 @@ Dropping a request does nothing, as its loop answers it 504 at `reply_timeout`, 
 
 ## Files & Streams
 
-A reply or a pull that finishes later runs in a `deferred` slot the caller keeps, which the polling thread finishes as it keeps polling.
+A reply or a pull that finishes later returns a `deferred` call, which the polling thread finishes as it keeps polling.
+The verb builds it in its return statement, so the caller's own object is the one the library writes into, and it never moves.
 Await it through a scheduler between the polling thread's rounds, or wait on it from another thread; waiting on the polling thread inside a round never ends.
-A verb taking a slot answers a refusal at once, or success while the call runs, and the slot reports the final status.
-A slot is reused for the next call, waiting first only if its previous call still runs, so a server keeps a ring of slots rather than one per request.
+A refused call is final at once with its status.
 
-| Verb                                                    | Returns                    | Final when                  |
-| :------------------------------------------------------ | :------------------------- | :-------------------------- |
-| `reply_vectored(request, status, headers, parts, into)` | `status_t`                 | every part is sent          |
-| `reply_begin(request, status, headers, into)`           | `expected<reply_stream_t>` | the stream ended or was cut |
-| `request_body_chunk(request, into)`                     | `status_t`                 | the next bytes arrived      |
+| Verb                                              | Returns                      | Final when                  |
+| :------------------------------------------------ | :--------------------------- | :-------------------------- |
+| `reply_vectored(request, status, headers, parts)` | `deferred<>`                 | every part is sent          |
+| `reply_begin(request, status, headers)`           | `reply_stream_t`             | the stream ended or was cut |
+| `request_body_chunk(request)`                     | `deferred<std::string_view>` | the next bytes arrived      |
 
 A scheduler is any type with `post(void (*poll)(void*) noexcept, void* state)`, which runs `poll(state)` later on its own loop and stores those two words, so awaiting allocates nothing in the binding.
 
@@ -177,8 +172,7 @@ Reply with a file beneath a served directory, which the event loop opens and sen
 task_t send_video(uc::server_t const& server, uc::request_t request, ring_t& ring) {
     auto [name, name_status] = server.request_path_parameter(request, "name");
     ucall_reply_part_t const parts[] {uc::path_part({.directory_index = 0, .relative_path = uc::bytes_view(name)})};
-    uc::deferred<> sent;
-    if (server.reply_vectored(std::move(request), ucall_http_status_ok_k, {}, parts, sent).failed()) co_return;
+    uc::deferred<> sent = server.reply_vectored(std::move(request), ucall_http_status_ok_k, {}, parts);
     uc::status_t const sent_status = co_await sent.wait(ring); // or: sent.wait()
 }
 
@@ -204,19 +198,19 @@ Send a reply of unknown length row by row, as a chunked stream:
 uc::status_t send_rows(uc::server_t const& server, uc::request_t request,
                        std::span<std::string_view const> rows) noexcept {
     ucall_bytes_view_t const headers[] {uc::bytes_view("content-type: text/csv")};
-    uc::deferred<> sent;
-    auto [stream, stream_status] = server.reply_begin(std::move(request), ucall_http_status_ok_k, headers, sent);
-    if (stream_status.failed()) return stream_status;
+    uc::reply_stream_t stream = server.reply_begin(std::move(request), ucall_http_status_ok_k, headers);
+    if (stream.status() != uc::status_code_t::deferred_k) return stream.wait();
     for (std::string_view row : rows) {
         ucall_reply_part_t const parts[] {uc::bytes_part(row)};
         if (uc::status_t const appended = server.reply_append(stream, parts); appended.failed()) return appended;
     }
-    if (uc::status_t const ended = server.reply_end(std::move(stream)); ended.failed()) return ended;
-    return sent.wait();
+    if (uc::status_t const ended = server.reply_end(stream); ended.failed()) return ended;
+    return stream.wait();
 }
 ```
 
-The slot `reply_begin` filled stays deferred for the stream's whole life, so the memory and files appended stay valid until it is final.
+`reply_begin` returns a `reply_stream_t`, which carries the begin's call and never moves: it stays deferred for the stream's whole life, so the memory and files appended stay valid until it is final.
+A refused begin returns a stream final at once with its status, and `status`, `wait()` and `co_await stream.wait(ring)` read it as a `deferred`'s do.
 `reply_append` refuses with `status_code_t::would_block_k` while the peer lags behind, and `reply_end` answers at once.
 
 ### Streaming an Upload
@@ -227,9 +221,8 @@ The handler only hands the request over, and a coroutine on a pool thread pulls 
 ```cpp
 task_t store(uc::server_t const& server, uc::request_t upload, ring_t& ring) {
     std::size_t received_bytes = 0;
-    uc::deferred<std::string_view> pulled;
     for (;;) {
-        if (server.request_body_chunk(upload, pulled).failed()) co_return;
+        uc::deferred<std::string_view> pulled = server.request_body_chunk(upload);
         auto [chunk, chunk_status] = co_await pulled.wait(ring);
         if (chunk_status.failed() || chunk.empty()) break;
         received_bytes += chunk.size();
@@ -238,13 +231,12 @@ task_t store(uc::server_t const& server, uc::request_t upload, ring_t& ring) {
     int const length = std::snprintf(total.data(), total.size(), "%zu", received_bytes);
     ucall_bytes_view_t const headers[] {uc::bytes_view("content-type: text/plain")};
     ucall_reply_part_t const parts[] {uc::bytes_part({total.data(), std::size_t(length)})};
-    uc::deferred<> sent;
-    auto [stream, stream_status] = server.reply_begin(std::move(upload), ucall_http_status_ok_k, headers, sent);
-    if (stream_status.failed()) co_return;
-    // An open stream keeps `sent` deferred, so it ends whatever the append answered.
+    uc::reply_stream_t stream = server.reply_begin(std::move(upload), ucall_http_status_ok_k, headers);
+    if (stream.status() != uc::status_code_t::deferred_k) co_return;
+    // An open stream stays deferred, so it ends whatever the append answered.
     [[maybe_unused]] uc::status_t const appended = server.reply_append(stream, parts);
-    [[maybe_unused]] uc::status_t const ended = server.reply_end(std::move(stream));
-    [[maybe_unused]] uc::status_t const delivered = co_await sent.wait(ring);
+    [[maybe_unused]] uc::status_t const ended = server.reply_end(stream);
+    [[maybe_unused]] uc::status_t const delivered = co_await stream.wait(ring);
 }
 
 /** One pool thread per loop: a round of polling, then the uploads its handlers handed over start on
