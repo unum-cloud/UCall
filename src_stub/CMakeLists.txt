@@ -9,7 +9,7 @@
 #
 # The file names match the engine's, `libucall_shared` and `libucall_static`, in a directory of their own, so a suite
 # chooses an implementation with one `-L` and the two can never shadow one another.
-set(ucall_stub_sources_ types.cpp server.cpp client.cpp ${PROJECT_SOURCE_DIR}/src/types.cpp
+set(ucall_stub_sources_ types.cpp server.cpp client.cpp raft.cpp ${PROJECT_SOURCE_DIR}/src/types.cpp
                         ${PROJECT_SOURCE_DIR}/src/crypto_x25519_serial.cpp
 )
 

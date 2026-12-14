@@ -18,6 +18,7 @@ add_executable(
     network/resolving.cpp
     network/metrics.cpp
     network/loops.cpp
+    network/raft.cpp
     ${ucall_serial_x25519_sources_}
 )
 # The queues of the kernel facilities this system has.

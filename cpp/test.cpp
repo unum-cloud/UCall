@@ -20,6 +20,8 @@
 #include <array>       // `std::array`
 #include <chrono>      // `std::chrono::milliseconds`, `std::chrono::steady_clock`
 #include <coroutine>   // `std::suspend_never`
+#include <filesystem>  // `std::filesystem::temp_directory_path`, `create_directories`, `remove_all`
+#include <span>        // `std::span`, `std::as_bytes`
 #include <string>      // `std::string`
 #include <string_view> // `std::string_view`
 
@@ -572,6 +574,76 @@ static bool test_routes_and_network() {
     return true;
 }
 
+/** Three replicas on loopback, each a server this thread polls in turn, elect a leader, commit a
+ *  command proposed through a follower or the leader alike, and every replica takes it in place. */
+static void test_raft_group() {
+    std::filesystem::path const root = std::filesystem::temp_directory_path() / "ucall-cpp-raft";
+    std::filesystem::remove_all(root);
+    uc::interface_t const interfaces[] {{.address = "127.0.0.1:0"}};
+    // A short reply deadline, the round trip assumed until probes measure one.
+    uc::server_options_t const options {.reply_timeout = std::chrono::milliseconds(100)};
+    std::array<uc::server_t, 3> servers;
+    std::string_view addresses[3] {};
+    std::array<std::string, 3> directories;
+    for (std::size_t index = 0; index != servers.size(); ++index) {
+        auto [server, server_status] = uc::server_t::make(interfaces, options);
+        check(server_status, "starting a replica's server");
+        servers[index] = std::move(server);
+        auto [address, address_status] = servers[index].address(0);
+        check(address_status, "reading a replica's address");
+        addresses[index] = address;
+        directories[index] = (root / std::to_string(index)).string();
+        std::filesystem::create_directories(directories[index]);
+    }
+    // The first replica passes views it lowered, as a list sized at run time arrives.
+    std::array<ucall_bytes_view_t, 3> const lowered {uc::bytes_view(addresses[0]), uc::bytes_view(addresses[1]),
+                                                     uc::bytes_view(addresses[2])};
+    std::array<uc::raft_group_t, 3> groups;
+    for (std::size_t index = 0; index != groups.size(); ++index) {
+        auto [group, group_status] =
+            index ? uc::raft_group_t::make(servers[index].handle(), 0, addresses, index, directories[index])
+                  : uc::raft_group_t::make(servers[index].handle(), 0, std::span {lowered}, index, directories[index]);
+        check(group_status, "opening a replica");
+        groups[index] = std::move(group);
+    }
+    auto const pump = [&servers] {
+        for (uc::server_t& server : servers)
+            check(server.take_call(0, std::chrono::milliseconds(1)), "polling a replica");
+    };
+    std::string_view const command = "first";
+    uc::raft_proposal_id_t const proposal_id {1};
+    uc::deferred<uc::raft_generation_t> committed = groups[1].propose(std::as_bytes(std::span {command}), proposal_id);
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (committed.status() == uc::status_code_t::deferred_k) {
+        check(std::chrono::steady_clock::now() < deadline, "committing in time");
+        pump();
+    }
+    auto [generation, generation_status] = committed.wait();
+    check(generation_status, "committing the command");
+    std::array<uc::raft_entry_t, 4> storage {};
+    for (uc::raft_group_t& group : groups) {
+        std::span<uc::raft_entry_t const> taken {};
+        while (taken.empty()) {
+            check(std::chrono::steady_clock::now() < deadline, "taking the entry in time");
+            pump();
+            taken = group.take_committed(storage);
+        }
+        check(taken.size() == 1 && taken[0].generation == generation &&
+                  std::string_view(reinterpret_cast<char const*>(taken[0].command.data), taken[0].command.length) ==
+                      command,
+              "taking the committed command");
+    }
+    std::size_t leaders = 0;
+    for (uc::raft_group_t const& group : groups) {
+        auto [description, description_status] = group.describe();
+        check(description_status, "describing a replica");
+        leaders += description.role == ucall_raft_role_leader_k;
+        check(description.broadcast_microseconds != 0, "describing a measured broadcast time");
+    }
+    check(leaders == 1, "electing one leader");
+    std::printf("passed raft group\n");
+}
+
 int main(int argc, char** argv) {
     test_names_and_keys();
     test_awaited_late_call();
@@ -583,6 +655,7 @@ int main(int argc, char** argv) {
     }
     test_greeting_round_trip();
     test_pre_shared_key_round_trip();
+    test_raft_group();
     char const* source_directory = setting_text(argc, argv, "UCALL_SOURCE_DIRECTORY", "--source-directory");
     test_awaited_file_reply(source_directory ? source_directory : "cpp");
     test_awaited_streamed_upload();

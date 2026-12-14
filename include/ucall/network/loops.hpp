@@ -357,6 +357,7 @@ struct event_loop {
     using loop_metrics_t = typename network_t::loop_metrics_t;
     using server_t = typename network_t::server_t;
     using client_t = typename network_t::client_t;
+    using raft_group_t = typename network_t::raft_group_t;
     template <typename value_type_>
     using rebound_allocator = typename network_t::template rebound_allocator<value_type_>;
     template <typename value_type_>
@@ -422,6 +423,9 @@ struct event_loop {
 
     /** Queue slots the bound clients add to the loop's own, counted before the loop opens. */
     std::size_t bound_slots {};
+
+    /** The Raft group this loop hosts and advances each round, or null. */
+    raft_group_t* raft_group {};
 
     /** Every exchange the loop allocated, linked through @c next, freed only with the loop. */
     server_exchange_t* exchanges {};

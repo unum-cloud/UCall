@@ -75,6 +75,7 @@ struct ucall_server_handle_t {
         void (*reply_append)(ucall_server_reply_append_t*);
         ucall_status_t (*reply_end)(ucall_server_reply_end_t*);
         ucall_status_t (*release)(ucall_server_t, ucall_received_http_request_t);
+        void (*raft_init)(ucall_raft_init_t*);
     };
 
     /** The verbs of the instantiation that created this server, set once at initialization. */
@@ -105,6 +106,31 @@ struct ucall_client_handle_t {
     };
 
     /** The verbs of the instantiation that created this client, set once at initialization. */
+    api_t const* api {};
+};
+struct ucall_raft_group_handle_t {
+    ucall_raft_group_handle_t() noexcept = default;
+    ucall_raft_group_handle_t(ucall_raft_group_handle_t const&) = delete;
+    ucall_raft_group_handle_t& operator=(ucall_raft_group_handle_t const&) = delete;
+    ucall_raft_group_handle_t(ucall_raft_group_handle_t&&) = delete;
+    ucall_raft_group_handle_t& operator=(ucall_raft_group_handle_t&&) = delete;
+
+    /** Counts the group's verbs while inside; the first close closes it, and later verbs refuse. */
+    fu::lifetime_t lifetime {};
+
+    /** The server whose loop hosts the group, whose close refuses the group's verbs too. */
+    ucall_server_handle_t* server {};
+
+    /** The group verbs of one network instantiation, which the exported functions forward to. */
+    struct api_t {
+        void (*free)(ucall_raft_group_t);
+        void (*close)(ucall_raft_group_t);
+        void (*propose)(ucall_raft_propose_t*);
+        void (*take_committed)(ucall_raft_take_committed_t*);
+        void (*describe)(ucall_raft_describe_t*);
+    };
+
+    /** The verbs of the instantiation that opened this group, set once at initialization. */
     api_t const* api {};
 };
 

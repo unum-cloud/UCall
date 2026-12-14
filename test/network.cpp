@@ -37,6 +37,7 @@ void run_network_cases() {
         run_exchanges_cases(cell, label);
         run_serving_cases(cell, label);
         run_loops_cases(cell, label);
+        run_raft_cases(cell, label);
 #if UCALL_OS_POSIX_
         run_replies_cases(cell, label);
         run_resolving_cases(cell, label);

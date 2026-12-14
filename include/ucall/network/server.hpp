@@ -74,6 +74,7 @@ struct server : ucall_server_handle_t {
     using metrics_t = typename network_t::metrics_t;
     using serving_t = typename network_t::serving_t;
     using client_t = typename network_t::client_t;
+    using raft_group_t = typename network_t::raft_group_t;
     using client_connection_t = typename network_t::client_connection_t;
     using transport_t = typename network_t::transport_t;
     using resolving_t = typename network_t::resolving_t;
@@ -886,10 +887,11 @@ struct server : ucall_server_handle_t {
             return atomic_ref<ucall_status_t> {server.failure}.load(std::memory_order_acquire);
         // A close waiting for the kernel's releases resets at its deadline, metrics go out at
         // theirs, reserves the residue held closed reopen at theirs, held requests are answered at
-        // theirs, and bound clients step at theirs, with nothing to poll.
-        for (std::uint64_t const due :
-             {serving_t::release_deadline(event_loop), event_loop.metrics.due, event_loop.accept_deadline,
-              event_loop.batch_due, event_loop.reply_due, bound_progress(event_loop)})
+        // theirs, and the hosted group and bound clients step at theirs, with nothing to poll; the
+        // group goes first, so the calls it submits dial in the same pass.
+        for (std::uint64_t const due : {serving_t::release_deadline(event_loop), event_loop.metrics.due,
+                                        event_loop.accept_deadline, event_loop.batch_due, event_loop.reply_due,
+                                        raft_group_t::progress(event_loop), bound_progress(event_loop)})
             if (due && (!deadline || due < deadline)) deadline = due;
         // Handshakes waiting their turn, connections their step readied, and already-fired local
         // batches take the next pass without blocking.
@@ -936,6 +938,7 @@ struct server : ucall_server_handle_t {
                 serving_t::shed_sent(event_loop, *acceptor);
                 event_loop.queue.release(completion);
             }
+            else if (raft_group_t::owns(event_loop, completion)) raft_group_t::complete(event_loop, completion);
             else if (client_t* const client = bound_client(event_loop, completion))
                 client_t::step_completion(*client, completion);
             else {
@@ -954,8 +957,9 @@ struct server : ucall_server_handle_t {
         }
         serving_t::server_progress(server, event_loop);
         // Handlers just called out, and answers just arrived, so bound clients step before the
-        // caller reads them.
+        // caller reads them, and the hosted group takes its replicas' answers.
         bound_progress(event_loop);
+        [[maybe_unused]] std::uint64_t const group_due = raft_group_t::progress(event_loop);
         return atomic_ref<ucall_status_t> {server.failure}.load(std::memory_order_acquire);
     }
 
@@ -1314,7 +1318,7 @@ struct server : ucall_server_handle_t {
         server_cut(server);
         retire_event_loops(server);
         if (server.lifetime.template close<waiter_t, atomic_ref>()) release_server(server);
-        // Freed clients the loops did not finish are deleted once their queues hold
+        // Freed clients and groups the loops did not finish are deleted once their queues hold
         // nothing of them.
         for (auto& event_loop : server.event_loops) {
             event_loop->queue.stop();
@@ -1322,6 +1326,7 @@ struct server : ucall_server_handle_t {
                 event_loop->bound_clients = client->next_bound;
                 allocator_delete<client_t, allocator_t> {client->allocator}(client);
             }
+            raft_group_t::forget(*event_loop);
         }
         allocator_delete<server_t, allocator_t> {server.allocator}(&server);
     }
@@ -1936,7 +1941,8 @@ struct server : ucall_server_handle_t {
                                                    &server_reply_begin,
                                                    &server_reply_append,
                                                    &server_reply_end,
-                                                   &server_release};
+                                                   &server_release,
+                                                   &raft_group_t::group_init};
 };
 
 } // namespace unum::ucall::network

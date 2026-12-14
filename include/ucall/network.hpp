@@ -19,6 +19,7 @@
 #include "ucall/network/serving.hpp"      // `server_connection`, `serving`
 #include "ucall/network/server.hpp"       // `server`
 #include "ucall/network/client.hpp"       // `client`, `client_connection`, `client_origin`, `response_pool`
+#include "ucall/network/raft.hpp"         // `raft_group`
 #include "ucall/tunnel/crypto.hpp"        // `secure_tunnel_crypto`, `serial_sha256_kit_t`
 #include "ucall/tunnel/secure_tunnel.hpp" // `secure_tunnel`
 #include "ucall/utilities/types.hpp"      // `byte_t`, `allocated_ptr`
@@ -85,6 +86,7 @@ struct network_variant {
     using client_connection_t = client_connection<network_variant>;
     using client_lookup_t = client_lookup<network_variant>;
     using client_t = client<network_variant>;
+    using raft_group_t = raft_group<network_variant>;
 
     using formatting_t = formatting<network_variant>;
     using replies_t = replies<network_variant>;

@@ -319,6 +319,26 @@ inline descriptor_t datagram_open(sockaddr const* address, socket_length_t lengt
     return descriptor;
 }
 
+/** A nonblocking UDP socket bound to @p address, receiving from any sender, or -1. */
+inline descriptor_t datagram_bind(sockaddr const* address, socket_length_t length) noexcept {
+    if (sockets_start() != ucall_status_success_k) return -1;
+#if UCALL_OS_WINDOWS_
+    descriptor_t descriptor = static_cast<descriptor_t>(
+        WSASocketW(address->sa_family, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED));
+    if (descriptor == -1) return -1;
+    bool const bound = bind(static_cast<SOCKET>(descriptor), address, length) == 0;
+#else
+    descriptor_t descriptor = socket(address->sa_family, SOCK_DGRAM, 0);
+    if (descriptor == -1) return -1;
+    bool const bound = bind(static_cast<int>(descriptor), address, length) == 0;
+#endif
+    if (!bound || nonblocking(descriptor) != ucall_status_success_k) {
+        socket_close(descriptor);
+        return -1;
+    }
+    return descriptor;
+}
+
 /** The receive queues the network device @p device_name has, one or more, or zero when it names
  *  no device or the platform exposes no queues. */
 inline std::size_t receive_queues_count([[maybe_unused]] std::string_view device_name) noexcept {

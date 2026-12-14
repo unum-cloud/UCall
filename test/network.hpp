@@ -649,6 +649,7 @@ void run_serving_cases(sweep_cell_t const& cell, std::string const& cell_label);
 void run_replies_cases(sweep_cell_t const& cell, std::string const& cell_label);
 void run_resolving_cases(sweep_cell_t const& cell, std::string const& cell_label);
 void run_loops_cases(sweep_cell_t const& cell, std::string const& cell_label);
+void run_raft_cases(sweep_cell_t const& cell, std::string const& cell_label);
 } // namespace network
 
 } // namespace unum::ucall::test

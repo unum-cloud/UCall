@@ -1184,6 +1184,33 @@ example(accepts = "warn_comment_only_diffs", path = "include/@project_include_pr
 example(accepts = "warn_comment_only_diffs", path = "src/probe.cpp",
         head = source_file("src/probe.cpp", "int settled(void);\n"), text = source_file("src/probe.cpp", "\nint settled(void);\n"))
 
+RAFT_PATHS = ["c/ucall/raft.h", "cpp/ucall/raft.hpp", "include/ucall/raft/*.hpp", "include/ucall/network/raft.hpp",
+              "src_stub/raft.cpp", "test/network/raft.cpp", "verification/raft/*.pml"]
+
+RAFT_REFUSED = "(?i)position|execut|request[ _]id|member|voter|peer|seal|applied|lane"
+
+def _raft_vocabulary(c):
+    refused = []
+    for hit in c.hits("word"):
+        if not hit.line in refused and re.search(RAFT_REFUSED, re.sub("noise_[a-z_]*", "", hit.text)):
+            refused.append(hit.line)
+    if not refused:
+        return []
+    return [c.deny(refused, "%s names a Raft concept by a refused word - say generation, propose, proposal_id, replica,\n" % c.path() +
+                            "            key epoch and committed; peer stays only in the `noise_*` names:")]
+
+check("raft_vocabulary", _raft_vocabulary, paths = RAFT_PATHS, view = "raw", patterns = {"word": RAFT_REFUSED})
+example(rejects = "raft_vocabulary", path = "include/ucall/raft/probe.hpp", text = source_file("include/ucall/raft/probe.hpp", """/** Seals each datagram for its peer on their lane. */
+inline int probe() { return 0; }
+"""))
+example(rejects = "raft_vocabulary", path = "test/network/raft.cpp", text = source_file("test/network/raft.cpp", """/** Executes a command under its request ID and answers the position a member applied. */
+static int probe() { return 0; }
+"""))
+example(accepts = "raft_vocabulary", path = "include/ucall/raft/probe.hpp", text = source_file("include/ucall/raft/probe.hpp", """/** Proposes a command under its proposal ID, secured for the other replica under
+ *  @c noise_replica_keys, and answers its committed generation. */
+inline int probe() { return 0; }
+"""))
+
 # Shared checks, on the shapes UCall's own rules stay quiet on.
 
 example(rejects = "region_note_above_pragma", path = "include/ucall/probe.h", text = source_file("include/ucall/probe.h", """#if PROBE_TARGET_RELAXED

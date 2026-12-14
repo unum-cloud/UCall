@@ -2,12 +2,13 @@
  *  @file src/types.cpp
  *  @author Ash Vardanian
  *  @date October 19, 2026
- *  @brief Status, backend, CPU class and key exchange names, and the linked version.
+ *  @brief Status, backend, CPU class, key exchange and Raft role names, and the linked version.
  */
 #include <cstddef> // `std::size_t`
 
 #include <string_view> // `std::string_view`
 
+#include "ucall/raft.h"
 #include "ucall/types.h"
 
 #include "lib.hpp" // `cpu_classes_k`
@@ -52,6 +53,10 @@ constexpr ucall_io_backend_t backends_k[] {
 
 /** Every key exchange the C enum names. */
 constexpr ucall_key_exchange_t key_exchanges_k[] {ucall_key_exchange_x25519_mlkem768_k, ucall_key_exchange_x25519_k};
+
+/** Every Raft role the C enum names. */
+constexpr ucall_raft_role_t raft_roles_k[] {ucall_raft_role_follower_k, ucall_raft_role_pre_candidate_k,
+                                            ucall_raft_role_candidate_k, ucall_raft_role_leader_k};
 
 extern "C" {
 
@@ -136,6 +141,21 @@ ucall_status_t ucall_cpu_class_from_name(ucall_bytes_view_t name, ucall_cpu_clas
 
 ucall_status_t ucall_key_exchange_from_name(ucall_bytes_view_t name, ucall_key_exchange_t* key_exchange) {
     return read_name(name, key_exchanges_k, ucall_key_exchange_name, key_exchange);
+}
+
+char const* ucall_raft_role_name(ucall_raft_role_t role) {
+    switch (role) {
+    case ucall_raft_role_follower_k: return "follower";
+    case ucall_raft_role_pre_candidate_k: return "pre-candidate";
+    case ucall_raft_role_candidate_k: return "candidate";
+    case ucall_raft_role_leader_k: return "leader";
+    }
+    return "unrecognized";
+}
+
+ucall_status_t ucall_raft_role_from_name(ucall_bytes_view_t name, ucall_raft_role_t* role) {
+    if (!role) return ucall_status_invalid_argument_k;
+    return read_name(name, raft_roles_k, ucall_raft_role_name, role);
 }
 
 void ucall_version(int* major, int* minor, int* patch) {

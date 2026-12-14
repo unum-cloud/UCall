@@ -157,6 +157,40 @@ void ucall_client_init(ucall_client_init_t* arguments) {
     init_network(arguments);
 }
 
+void ucall_raft_init(ucall_raft_init_t* arguments) {
+    if (!arguments) return;
+    if (arguments->group) *arguments->group = nullptr;
+    if (admit(arguments->server, arguments->outcome) != ucall_status_success_k) return;
+    arguments->server->api->raft_init(arguments);
+}
+
+void ucall_raft_propose(ucall_raft_propose_t* arguments) {
+    if (!arguments) return;
+    if (arguments->generation) *arguments->generation = 0;
+    if (admit(arguments->group, arguments->outcome) != ucall_status_success_k) return;
+    arguments->group->api->propose(arguments);
+}
+
+void ucall_raft_take_committed(ucall_raft_take_committed_t* arguments) {
+    if (!arguments) return;
+    if (arguments->written) *arguments->written = 0;
+    if (admit(arguments->group, arguments->outcome) != ucall_status_success_k) return;
+    arguments->group->api->take_committed(arguments);
+}
+
+void ucall_raft_describe(ucall_raft_describe_t* arguments) {
+    if (!arguments || admit(arguments->group, arguments->outcome) != ucall_status_success_k) return;
+    arguments->group->api->describe(arguments);
+}
+
+void ucall_raft_close(ucall_raft_group_t group) {
+    if (group) group->api->close(group);
+}
+
+void ucall_raft_free(ucall_raft_group_t group) {
+    if (group) group->api->free(group);
+}
+
 void ucall_server_take_call(ucall_server_take_call_t* arguments) {
     forward_to_api<&ucall_server_handle_t::api_t::take_call>(arguments);
 }
