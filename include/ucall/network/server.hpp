@@ -1623,7 +1623,9 @@ struct server : ucall_server_handle_t {
         publish<atomic_ref>(arguments->outcome, ucall_status_success_k);
     }
     static void server_request_peer(ucall_server_request_peer_t* arguments) noexcept {
-        if (arguments->network_interface_index) *arguments->network_interface_index = 0;
+        // A refusal names no interface, as zero would name the first.
+        if (arguments->network_interface_index)
+            *arguments->network_interface_index = (std::numeric_limits<std::size_t>::max)();
         if (arguments->static_key) std::memset(*arguments->static_key, 0, sizeof(ucall_noise_key_t));
         if (arguments->address) *arguments->address = {};
         lifetime_call_t const call {lifetime_of(arguments->server)};

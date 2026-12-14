@@ -177,8 +177,8 @@ struct fixture_t {
         expect_true(outcome.status == ucall_status_success_k, "vectored: {}", ucall_status_name(outcome.status));
     }
 
-    /** Checks the peer is the fixture's client on loopback, then replies with the request body and
-     *  an <tt>X-UCall: passed</tt> header. */
+    /** Checks the peer is the fixture's client on loopback and a peer call missing an output is
+     *  refused, then replies with the request body and an <tt>X-UCall: passed</tt> header. */
     void reply_echo(ucall_received_http_request_t request) {
         ucall_outcome_t outcome {};
         std::size_t network_interface_index = resolved.interfaces_count;
@@ -196,6 +196,14 @@ struct fixture_t {
         expect_true(address.family == ucall_address_family_ipv4_k &&
                         std::memcmp(address.bytes, loopback, sizeof(loopback)) == 0 && address.port,
                     "peer address family {} port {}", address.family, address.port);
+        // Asking for the interface alone is refused, naming no interface a route would trust.
+        std::size_t refused_index = 0;
+        ucall_server_request_peer_t index_only {server, &outcome, request, &refused_index, nullptr, nullptr};
+        ucall_server_request_peer(&index_only);
+        expect_true(outcome.status == ucall_status_invalid_argument_k &&
+                        refused_index == (std::numeric_limits<std::size_t>::max)(),
+                    "a peer call without its key and address answered {} on interface {}",
+                    ucall_status_name(outcome.status), refused_index);
         ucall_bytes_view_t body {};
         ucall_server_request_body_t extract {server, &outcome, request, &body};
         ucall_server_request_body(&extract);

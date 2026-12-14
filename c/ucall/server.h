@@ -1121,7 +1121,8 @@ typedef struct ucall_server_request_peer_t {
     /** A request from any endpoint, plain or batch, until its reply. */
     ucall_received_http_request_t request;
 
-    /** Output for the position of its interface in @c ucall_server_options_t::interfaces. */
+    /** Output for the position of its interface in @c ucall_server_options_t::interfaces, or
+     *  @c SIZE_MAX when the call is refused. */
     size_t* network_interface_index;
 
     /** Output for the peer's authenticated Noise static key; zeroed on plaintext interfaces. */
@@ -1137,7 +1138,8 @@ typedef struct ucall_server_request_peer_t {
  *      which socket address.
  *
  *  All three are copied when the request is received, so they remain readable after its
- *  connection closes, as batched requests often outlive theirs.
+ *  connection closes, as batched requests often outlive theirs. Every output is required, as with
+ *  every request verb, and a refusal leaves the interface at @c SIZE_MAX, never a real one.
  *
  *  @note @b Thread-safe across requests, though two threads must not use one @c request at once.
  *
