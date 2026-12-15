@@ -128,7 +128,7 @@ struct service_t {
     }
 
     void key_value_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
-        for (uc::request_t request : batch) key_value(server, std::move(request));
+        for (uc::request_t& request : batch) key_value(server, std::move(request));
     }
 };
 

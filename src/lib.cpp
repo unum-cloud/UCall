@@ -173,7 +173,7 @@ void ucall_raft_propose(ucall_raft_propose_t* arguments) {
 
 void ucall_raft_take_committed(ucall_raft_take_committed_t* arguments) {
     if (!arguments) return;
-    if (arguments->written) *arguments->written = 0;
+    if (arguments->count) *arguments->count = 0;
     if (admit(arguments->group, arguments->outcome) != ucall_status_success_k) return;
     arguments->group->api->take_committed(arguments);
 }

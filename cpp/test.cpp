@@ -169,7 +169,7 @@ static void greet(uc::server_t const& server, uc::request_t request) noexcept {
 }
 
 static void greet_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
-    for (uc::request_t request : batch) greet(server, std::move(request));
+    for (uc::request_t& request : batch) greet(server, std::move(request));
 }
 
 static void test_greeting_round_trip() {
@@ -203,16 +203,15 @@ static void test_greeting_round_trip() {
     auto [second, second_status] = client.get(url_of(second_url, address, "/echo?second"));
     check(second_status, "calling while another call is in flight");
     check(body_of(second) == "second", "echoing the blocking call");
-    std::array<ucall_completed_call_t, 2> storage {};
+    std::array<uc::completed_t, 2> storage {};
     std::size_t taken = 0;
     while (taken == 0) {
         auto [finished, finished_status] = client.take_completed(storage, std::chrono::milliseconds(100));
         check(finished_status, "taking completions");
-        for (uc::completed_t completed : finished) {
+        for (uc::completed_t const& completed : finished) {
             check(completed.context == &first_context, "completing the submitted context");
-            auto [first, first_status] = std::move(completed.response);
-            check(first_status, "the submitted call");
-            check(body_of(first) == "first", "echoing the submitted call");
+            check(completed.status(), "the submitted call");
+            check(body_of(completed.response) == "first", "echoing the submitted call");
             ++taken;
         }
     }
@@ -348,7 +347,7 @@ static void test_awaited_file_reply(char const* directory) {
     std::array<char, 128> url {};
     check(client.submit({.url = url_of(url, address, "/script")}, nullptr), "submitting the file call");
 
-    std::array<ucall_completed_call_t, 1> storage {};
+    std::array<uc::completed_t, 1> storage {};
     uc::completed_t completed {};
     std::size_t taken = 0;
     while (taken == 0 || sent_status == uc::status_code_t::deferred_k) {
@@ -358,12 +357,12 @@ static void test_awaited_file_reply(char const* directory) {
         auto [finished, finished_status] = client.take_completed(storage, std::chrono::microseconds(0));
         check(finished_status, "taking the file completion");
         taken = finished.size();
-        if (taken != 0) completed = finished.take(0);
+        if (taken != 0) completed = std::move(finished[0]);
     }
     check(sent_status, "sending the file");
-    auto [response, response_status] = std::move(completed.response);
-    check(response_status, "the file call");
-    check(body_of(response) == std::string_view(script.bytes.data(), script.length), "sending the build script");
+    check(completed.status(), "the file call");
+    check(body_of(completed.response) == std::string_view(script.bytes.data(), script.length),
+          "sending the build script");
     std::printf("passed awaited file reply\n");
 }
 
@@ -385,16 +384,15 @@ static void test_local_batch() {
     check(client.submit({.url = url_of(first_url, address, "/pair/first")}, nullptr), "submitting the first call");
     check(client.submit({.url = url_of(second_url, address, "/pair/second")}, nullptr), "submitting the second call");
 
-    std::array<ucall_completed_call_t, 2> storage {};
+    std::array<uc::completed_t, 2> storage {};
     std::size_t taken = 0;
     while (taken != 2) {
         check(server.take_call(0, std::chrono::milliseconds(1)), "polling the batching server");
         auto [finished, finished_status] = client.take_completed(storage, std::chrono::microseconds(0));
         check(finished_status, "taking the batched completions");
-        for (uc::completed_t completed : finished) {
-            auto [response, response_status] = std::move(completed.response);
-            check(response_status, "a batched call");
-            check(body_of(response).starts_with("Hello, "), "greeting from the batch");
+        for (uc::completed_t const& completed : finished) {
+            check(completed.status(), "a batched call");
+            check(body_of(completed.response).starts_with("Hello, "), "greeting from the batch");
             ++taken;
         }
     }
@@ -460,7 +458,7 @@ static void test_awaited_streamed_upload() {
     test_loop_t loop;
     stored_upload_t stored;
     std::size_t stored_count = 0;
-    std::array<ucall_completed_call_t, 1> storage {};
+    std::array<uc::completed_t, 1> storage {};
     uc::completed_t completed {};
     std::size_t taken = 0;
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -477,13 +475,12 @@ static void test_awaited_streamed_upload() {
         auto [finished, finished_status] = client.take_completed(storage, std::chrono::microseconds(0));
         check(finished_status, "taking the upload completion");
         taken = finished.size();
-        if (taken != 0) completed = finished.take(0);
+        if (taken != 0) completed = std::move(finished[0]);
     }
     check(stored.received_bytes == upload_bytes_k, "pulling every byte of the upload");
     check(stored.chunks > 1, "pulling the upload across rounds");
-    auto [response, response_status] = std::move(completed.response);
-    check(response_status, "the upload call");
-    check(body_of(response) == "1048576", "answering the upload's byte count");
+    check(completed.status(), "the upload call");
+    check(body_of(completed.response) == "1048576", "answering the upload's byte count");
     std::printf("passed awaited streamed upload\n");
 }
 
@@ -626,7 +623,9 @@ static void test_raft_group() {
         while (taken.empty()) {
             check(std::chrono::steady_clock::now() < deadline, "taking the entry in time");
             pump();
-            taken = group.take_committed(storage);
+            auto [entries, entries_status] = group.take_committed(storage);
+            check(entries_status, "taking committed entries");
+            taken = entries;
         }
         check(taken.size() == 1 && taken[0].generation == generation &&
                   std::string_view(reinterpret_cast<char const*>(taken[0].command.data), taken[0].command.length) ==

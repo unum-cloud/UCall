@@ -36,7 +36,7 @@ void ucall_raft_propose(ucall_raft_propose_t* arguments) {
 
 void ucall_raft_take_committed(ucall_raft_take_committed_t* arguments) {
     if (!arguments) return;
-    if (arguments->written) *arguments->written = 0;
+    if (arguments->count) *arguments->count = 0;
     publish(arguments->outcome, ucall_status_uninitialized_k);
 }
 

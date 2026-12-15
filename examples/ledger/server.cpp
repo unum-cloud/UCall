@@ -112,7 +112,7 @@ struct service_t {
     }
 
     void transfer_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
-        for (uc::request_t request : batch) transfer(server, std::move(request));
+        for (uc::request_t& request : batch) transfer(server, std::move(request));
     }
 };
 

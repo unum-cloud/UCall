@@ -289,24 +289,22 @@ struct service_t {
 
     void infer_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
         scratch.requests.clear();
-        st::status_t const grown = st::first_failure(scratch.requests.reserve(batch.size()),
-                                                     scratch.queries.resize(batch.size() * dimensions));
-        if (st::failed(grown)) {
-            for (uc::request_t request : batch)
-                reply_error(server, std::move(request), ucall_http_status_service_unavailable_k,
-                            "Storage unavailable\n");
-            return;
-        }
-        for (uc::request_t request : batch) {
+        for (uc::request_t& request : batch) {
             nk::vector_view<query_t> const query = query_of(server, request);
             if (query.empty()) {
                 refuse_query(server, std::move(request));
                 continue;
             }
-            std::memcpy(scratch.queries.data() + scratch.requests.size() * dimensions, query.data(),
-                        dimensions * sizeof(query_t));
-            [[maybe_unused]] st::status_t const reserved = scratch.requests.push_back(st::assume_reserved,
-                                                                                      std::move(request));
+            std::size_t const row = scratch.requests.size();
+            if (st::failed(scratch.queries.resize((row + 1) * dimensions))) {
+                reply_error(server, std::move(request), ucall_http_status_service_unavailable_k,
+                            "Storage unavailable\n");
+                continue;
+            }
+            std::memcpy(scratch.queries.data() + row * dimensions, query.data(), dimensions * sizeof(query_t));
+            if (st::failed(scratch.requests.push_back(std::move(request))))
+                reply_error(server, std::move(request), ucall_http_status_service_unavailable_k,
+                            "Storage unavailable\n");
         }
         std::size_t const scored = scratch.requests.size();
         if (!scored) return;
@@ -324,7 +322,7 @@ struct service_t {
 
     void slow_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
         std::this_thread::sleep_for(std::chrono::microseconds(slow_batch_microseconds));
-        for (uc::request_t request : batch) {
+        for (uc::request_t& request : batch) {
             [[maybe_unused]] uc::status_t const replied = server.reply_content(std::move(request),
                                                                                ucall_http_status_ok_k, {}, {});
         }

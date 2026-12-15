@@ -97,6 +97,10 @@ struct outputs {
 template <>
 struct outputs<void> {};
 
+/** Submits a call with the outcome and outputs it writes into, and throws nothing. */
+template <typename body_type_, typename value_type_>
+concept a_submitter = std::is_nothrow_invocable_r_v<void, body_type_ const&, ucall_outcome_t*, outputs<value_type_>*>;
+
 /** Runs @p poll with @p state later on its own loop, storing the two words and allocating
  *  nothing. */
 template <typename scheduler_type_>
@@ -118,7 +122,7 @@ class awaiter;
 template <typename value_type_ = void>
 class [[nodiscard]] deferred {
     ucall_outcome_t outcome_ {};
-    outputs<value_type_> outputs_ {};
+    [[no_unique_address]] outputs<value_type_> outputs_ {};
 
   public:
     /** What @c wait answers: what the blocking call would have. */
@@ -128,8 +132,7 @@ class [[nodiscard]] deferred {
     deferred() noexcept = default;
 
     /** Runs @p submit with this call's outcome and outputs, where the library reports. */
-    template <typename submit_type_>
-        requires std::invocable<submit_type_ const&, ucall_outcome_t*, outputs<value_type_>*>
+    template <a_submitter<value_type_> submit_type_>
     explicit deferred(submit_type_ const& submit) noexcept {
         submit(&outcome_, &outputs_);
     }
@@ -210,13 +213,17 @@ template <typename value_type_>
 struct answer_value<expected<value_type_>> {
     using type = value_type_;
 };
+template <typename value_type_>
+struct answer_value<deferred<value_type_>> {
+    using type = value_type_;
+};
 template <typename answer_type_>
 using answer_value_t = typename answer_value<answer_type_>::type;
 
 /** Answers @p answer_type_ from a verb's @p body: a deferred call passes C its own outcome and
  *  outputs; a blocking call writes its outputs in place, then takes the C outcome's two words once
  *  it is final. */
-template <typename answer_type_, typename body_type_>
+template <typename answer_type_, a_submitter<answer_value_t<answer_type_>> body_type_>
 answer_type_ answered_(body_type_ const& body) noexcept {
     if constexpr (is_deferred<answer_type_>) return answer_type_(body);
     else {
@@ -240,6 +247,7 @@ answer_type_ answered_(status_t refused) noexcept {
 
 /** Owns one handle of @p handle_type_, which @p free_ releases, moving it and never copying it. */
 template <typename handle_type_, void (*free_)(handle_type_)>
+    requires std::is_pointer_v<handle_type_>
 class owner {
     handle_type_ handle_ = nullptr;
 
@@ -264,6 +272,16 @@ class owner {
     handle_type_* handle_field() noexcept { return &handle_; }
 };
 
+/** Runs the blocking @p verb over @p arguments, pointing their outcome at its own, and answers the
+ *  status it reported. */
+template <typename arguments_type_>
+status_t called_(void (*verb)(arguments_type_*), arguments_type_& arguments) noexcept {
+    return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
+        arguments.outcome = outcome;
+        verb(&arguments);
+    });
+}
+
 /** Creates an @p owner_type_ through @p verb, which writes the new handle into @p field of
  *  @p arguments. */
 template <typename owner_type_, typename arguments_type_, typename handle_type_>
@@ -271,10 +289,7 @@ expected<owner_type_> opened_(void (*verb)(arguments_type_*), arguments_type_& a
                               handle_type_* arguments_type_::* field) noexcept {
     expected<owner_type_> opened;
     arguments.*field = opened.value.handle_field();
-    opened.status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-        arguments.outcome = outcome;
-        verb(&arguments);
-    });
+    opened.status = called_(verb, arguments);
     return opened;
 }
 
@@ -290,6 +305,17 @@ inline ucall_bytes_view_t bytes_view(std::string_view text) noexcept {
 /** Views counted bytes the library owns as text, without a copy. */
 inline std::string_view text_view_(ucall_bytes_view_t bytes) noexcept {
     return {reinterpret_cast<char const*>(bytes.data), bytes.length};
+}
+
+/** Runs the blocking @p verb over @p arguments, whose @p field receives one counted view, and
+ *  answers that view as text. */
+template <typename arguments_type_>
+expected<std::string_view> viewed_(void (*verb)(arguments_type_*), arguments_type_ arguments,
+                                   ucall_bytes_view_t* arguments_type_::* field) noexcept {
+    ucall_bytes_view_t value {};
+    arguments.*field = &value;
+    if (status_t const status = called_(verb, arguments); status.failed()) return {{}, status};
+    return {text_view_(value)};
 }
 
 /** The bytes a call wrote into a counted view, read back as text once the call is final. */
@@ -385,10 +411,7 @@ struct noise_keypair_t {
 inline expected<noise_keypair_t> noise_key_generate() noexcept {
     noise_keypair_t keypair;
     ucall_noise_key_generate_t arguments {.private_key = &keypair.private_key, .public_key = &keypair.public_key};
-    status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-        arguments.outcome = outcome;
-        ucall_noise_key_generate(&arguments);
-    });
+    status_t const status = called_(ucall_noise_key_generate, arguments);
     if (status.failed()) return {{}, status};
     return {keypair};
 }
@@ -398,10 +421,7 @@ inline expected<noise_keypair_t> noise_key_derive(ucall_noise_key_t const& priva
     noise_keypair_t keypair;
     std::memcpy(keypair.private_key, private_key, sizeof(ucall_noise_key_t));
     ucall_noise_key_derive_t arguments {.private_key = &keypair.private_key, .public_key = &keypair.public_key};
-    status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-        arguments.outcome = outcome;
-        ucall_noise_key_derive(&arguments);
-    });
+    status_t const status = called_(ucall_noise_key_derive, arguments);
     if (status.failed()) return {{}, status};
     return {keypair};
 }

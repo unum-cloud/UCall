@@ -12,16 +12,17 @@
 #error "The UCall C++ SDK links the library; link ucall::cpp, not ucall::header"
 #endif
 
-#include <cstddef> // `std::size_t`, `std::byte`
+#include <cstddef> // `std::size_t`, `std::byte`, `offsetof`
 
 #include <chrono>      // `std::chrono::microseconds`
 #include <span>        // `std::span`
 #include <string_view> // `std::string_view`
-#include <utility>     // `std::exchange`, `std::swap`
+#include <type_traits> // `std::is_standard_layout_v`
+#include <utility>     // `std::move`
 
 #include "ucall/client.h"
 #include "ucall/server.hpp" // `server_t`
-#include "ucall/types.hpp"  // `status_t`, `expected`, `owner`, `answered_`, `field_t`, `bytes_view`
+#include "ucall/types.hpp"  // `status_t`, `expected`, `owner`, `called_`, `viewed_`, `field_t`, `bytes_view`
 
 namespace unum::ucall {
 
@@ -123,17 +124,14 @@ struct client_call_t {
     client_call_options_t options {};
 };
 
-/** A received HTTP response, whatever its status, freed on destruction and readable after its
- *  client is gone. */
+/** A received HTTP response, whatever its status: one handle, freed on destruction, readable after
+ *  its client is gone, while a streamed body is pulled through @c client_t::response_body_chunk. */
 class response_t {
-    ucall_client_t client_ = nullptr;
     owner<ucall_received_http_response_t, ucall_client_response_free> owner_ {};
 
   public:
     response_t() noexcept = default;
-    response_t(ucall_client_t client, ucall_received_http_response_t response) noexcept : client_(client) {
-        *owner_.handle_field() = response;
-    }
+    explicit response_t(ucall_received_http_response_t response) noexcept : owner_(response) {}
 
     ucall_received_http_response_t handle() const noexcept { return owner_.handle(); }
 
@@ -141,30 +139,15 @@ class response_t {
     ucall_http_status_t status_code() const noexcept { return ucall_client_response_status(owner_.handle()); }
 
     /** The body, decoded from chunked framing if it arrived that way; a streamed call refuses it,
-     *  as @c body_chunk pulls its body. */
+     *  as @c client_t::response_body_chunk pulls its body. */
     expected<std::string_view> body() const noexcept {
-        ucall_bytes_view_t body {};
-        ucall_client_response_body_t arguments {.response = owner_.handle(), .body = &body};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_client_response_body(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {text_view_(body)};
+        return viewed_(ucall_client_response_body, {.response = owner_.handle()}, &ucall_client_response_body_t::body);
     }
 
     /** The value of header @p name, matched case-insensitively. */
     expected<std::string_view> header(std::string_view name) const noexcept {
-        ucall_bytes_view_t value {};
-        ucall_client_response_header_t arguments {.response = owner_.handle(),
-                                                  .name = bytes_view(name),
-                                                  .value = &value};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_client_response_header(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {text_view_(value)};
+        return viewed_(ucall_client_response_header, {.response = owner_.handle(), .name = bytes_view(name)},
+                       &ucall_client_response_header_t::value);
     }
 
     /** Header field lines, repeated names apart. */
@@ -177,110 +160,38 @@ class response_t {
                                                  .index = index,
                                                  .name = &name,
                                                  .value = &value};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_client_response_field(&arguments);
-        });
+        status_t const status = called_(ucall_client_response_field, arguments);
         if (status.failed()) return {{}, status};
         return {field_t {text_view_(name), text_view_(value)}};
     }
-
-    /**
-     *  @brief Pulls the body bytes of a streamed call decoded since the last pull, empty once the
-     *      body ended, valid until the next pull.
-     *
-     *  Pulls run on the client's thread and never wait: with nothing decoded yet the pull answers
-     *  @c status_code_t::would_block_k, and polling the client moves the next bytes in.
-     */
-    expected<std::string_view> body_chunk() noexcept {
-        ucall_bytes_view_t data {};
-        ucall_client_response_body_chunk_t arguments {.client = client_, .response = owner_.handle(), .data = &data};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_client_response_body_chunk(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return {text_view_(data)};
-    }
 };
 
-/** One finished call: the context it was submitted with, and its response or why none arrived. */
+static_assert(std::is_standard_layout_v<response_t> && sizeof(response_t) == sizeof(ucall_received_http_response_t),
+              "a completed call lays its response out as the library writes the handle");
+
+/** One finished call in storage the caller holds, laid out as the @c ucall_completed_call_t the
+ *  library fills: read in place, freed on destruction, and kept by moving it, or its response, out
+ *  of the storage. */
 struct completed_t {
 
     /** The context passed to @c client_t::submit. */
     void* context = nullptr;
 
-    /** The received response, whatever its HTTP status, or the failed exchange's status. */
-    expected<response_t> response {{}, status_t {status_code_t::would_block_k}};
+    /** The exchange's final outcome, which @c status reads. */
+    ucall_outcome_t outcome {};
+
+    /** The received response, whatever its HTTP status, empty unless the exchange succeeded. */
+    response_t response {};
+
+    /** Success once a response arrived, or why the exchange failed. */
+    status_t status() const noexcept { return {static_cast<status_code_t>(outcome.status), outcome.message}; }
 };
 
-/** The response of the finished @p call of @p client, or why it has none, freeing what a failed
- *  call left. */
-inline expected<response_t> response_of_(ucall_client_t client, ucall_completed_call_t const& call) noexcept {
-    if (status_t const status {static_cast<status_code_t>(call.outcome.status), call.outcome.message};
-        status.failed()) {
-
-        ucall_client_response_free(call.response);
-        return {{}, status};
-    }
-    if (!call.response)
-        return {{}, status_t {status_code_t::internal_k, "A successful call completed without a response"}};
-    return {response_t {client, call.response}};
-}
-
-/** The calls one @c client_t::take_completed finished, in the caller's storage and the order they
- *  finished, each handed over once by @c take or by iterating; the responses never taken are freed
- *  with the view. */
-class completed_view_t {
-    ucall_client_t client_ = nullptr;
-    std::span<ucall_completed_call_t> calls_ {};
-
-    /** Hands over @p call, leaving its slot without a response. */
-    static completed_t taken_(ucall_client_t client, ucall_completed_call_t& call) noexcept {
-        ucall_completed_call_t const taken = call;
-        call.response = nullptr;
-        return {taken.context, response_of_(client, taken)};
-    }
-
-  public:
-    /** Hands over each call it passes, as a range-for over the view takes them all. */
-    class iterator {
-        ucall_client_t client_ = nullptr;
-        std::span<ucall_completed_call_t>::iterator position_ {};
-
-      public:
-        iterator(ucall_client_t client, std::span<ucall_completed_call_t>::iterator position) noexcept
-            : client_(client), position_(position) {}
-        completed_t operator*() const noexcept { return taken_(client_, *position_); }
-        iterator& operator++() noexcept {
-            ++position_;
-            return *this;
-        }
-        bool operator==(iterator const& other) const noexcept { return position_ == other.position_; }
-    };
-
-    completed_view_t() noexcept = default;
-    completed_view_t(ucall_client_t client, std::span<ucall_completed_call_t> calls) noexcept
-        : client_(client), calls_(calls) {}
-    completed_view_t(completed_view_t&& other) noexcept
-        : client_(other.client_), calls_(std::exchange(other.calls_, {})) {}
-    completed_view_t& operator=(completed_view_t&& other) noexcept {
-        std::swap(client_, other.client_);
-        std::swap(calls_, other.calls_);
-        return *this;
-    }
-    completed_view_t(completed_view_t const&) = delete;
-    completed_view_t& operator=(completed_view_t const&) = delete;
-
-    ~completed_view_t() noexcept {
-        for (ucall_completed_call_t const& call : calls_) ucall_client_response_free(call.response);
-    }
-
-    std::size_t size() const noexcept { return calls_.size(); }
-    completed_t take(std::size_t index) const noexcept { return taken_(client_, calls_[index]); }
-    iterator begin() const noexcept { return {client_, calls_.begin()}; }
-    iterator end() const noexcept { return {client_, calls_.end()}; }
-};
+static_assert(std::is_standard_layout_v<completed_t> && sizeof(completed_t) == sizeof(ucall_completed_call_t) &&
+                  offsetof(completed_t, context) == offsetof(ucall_completed_call_t, context) &&
+                  offsetof(completed_t, outcome) == offsetof(ucall_completed_call_t, outcome) &&
+                  offsetof(completed_t, response) == offsetof(ucall_completed_call_t, response),
+              "the library fills completed_t storage as an array of ucall_completed_call_t");
 
 /**
  *  @brief An HTTP client, made, submitted to, polled and destroyed by one owner at a time.
@@ -311,10 +222,7 @@ class client_t {
             .event_loop = options.event_loop};
         client_t client;
         ucall_client_init_t arguments {.client = client.owner_.handle_field(), .options = &config};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_client_init(&arguments);
-        });
+        status_t const status = called_(ucall_client_init, arguments);
         if (status.failed()) return {{}, status};
         return {std::move(client)};
     }
@@ -342,28 +250,36 @@ class client_t {
                         .key_exchange = options.key_exchange,
                         .body_delivery = options.body_delivery},
             .context = context};
-        return answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_client_call(&arguments);
-        });
+        return called_(ucall_client_call, arguments);
     }
 
     /** Drives every admitted call on this thread and fills the front of @p storage with finished
-     *  ones, waiting up to @p timeout for the first; empty @p storage only advances the network. */
-    expected<completed_view_t> take_completed(std::span<ucall_completed_call_t> storage,
-                                              std::chrono::microseconds timeout) noexcept {
+     *  ones, waiting up to @p timeout for the first, after freeing whatever the slots still held;
+     *  empty @p storage only advances the network. */
+    expected<std::span<completed_t>> take_completed(std::span<completed_t> storage,
+                                                    std::chrono::microseconds timeout) noexcept {
+        for (completed_t& slot : storage) slot = {};
         std::size_t count = 0;
         ucall_client_take_completed_t arguments {.client = owner_.handle(),
-                                                 .calls = storage.data(),
+                                                 .calls = reinterpret_cast<ucall_completed_call_t*>(storage.data()),
                                                  .capacity = storage.size(),
                                                  .count = &count,
                                                  .timeout_microseconds = static_cast<std::size_t>(timeout.count())};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_client_take_completed(&arguments);
-        });
+        status_t const status = called_(ucall_client_take_completed, arguments);
         if (status.failed()) return {{}, status};
-        return {completed_view_t {owner_.handle(), storage.first(count)}};
+        return {storage.first(count)};
+    }
+
+    /**
+     *  @brief Pulls the body bytes of streamed @p response decoded since the last pull, empty once
+     *      the body ended, valid until the next pull.
+     *
+     *  Pulls run on this client's thread and never wait: with nothing decoded yet the pull answers
+     *  @c status_code_t::would_block_k, and polling the client moves the next bytes in.
+     */
+    expected<std::string_view> response_body_chunk(response_t& response) noexcept {
+        return viewed_(ucall_client_response_body_chunk, {.client = owner_.handle(), .response = response.handle()},
+                       &ucall_client_response_body_chunk_t::data);
     }
 
     /** Submits @p call and polls until it finishes, leaving the completions of other calls queued
@@ -371,16 +287,14 @@ class client_t {
     expected<response_t> call(client_call_t const& call) noexcept {
         std::byte marker {};
         if (status_t const status = submit(call, &marker); status.failed()) return {{}, status};
-        ucall_completed_call_t completed {};
+        completed_t completed {};
         ucall_client_take_completed_call_t arguments {.client = owner_.handle(),
                                                       .context = &marker,
-                                                      .call = &completed};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_client_take_completed_call(&arguments);
-        });
-        if (status.failed()) return {{}, status};
-        return response_of_(owner_.handle(), completed);
+                                                      .call = reinterpret_cast<ucall_completed_call_t*>(&completed)};
+        if (status_t const status = called_(ucall_client_take_completed_call, arguments); status.failed())
+            return {{}, status};
+        if (status_t const status = completed.status(); status.failed()) return {{}, status};
+        return {std::move(completed.response)};
     }
 
     /** Fetches @p url and polls until the response arrives. */

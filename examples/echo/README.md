@@ -26,7 +26,7 @@ The batch handler reuses the individual one, and the shared `tools/server.hpp` p
 
 ```cpp
 void echo_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
-    for (uc::request_t request : batch) echo(server, std::move(request));
+    for (uc::request_t& request : batch) echo(server, std::move(request));
 }
 
 auto [batch, batch_status] = server.add_http_pooled_batch_endpoint<&service_t::echo_batch>(

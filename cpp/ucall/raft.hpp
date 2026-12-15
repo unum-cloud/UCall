@@ -22,7 +22,7 @@
 
 #include "ucall/raft.h"
 #include "ucall/server.hpp" // `server_t`
-#include "ucall/types.hpp"  // `status_t`, `expected`, `deferred`, `owner`, `answered_`, `bytes_view`
+#include "ucall/types.hpp"  // `status_t`, `expected`, `deferred`, `owner`, `called_`, `bytes_view`
 
 namespace unum::ucall {
 
@@ -81,10 +81,7 @@ class raft_group_t {
                                      .security = raft_security.security,
                                      .noise_private_key = raft_security.noise_private_key,
                                      .noise_replica_keys = raft_security.noise_replica_keys.data()};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_raft_init(&arguments);
-        });
+        status_t const status = called_(ucall_raft_init, arguments);
         if (status.failed()) return {{}, status};
         return {std::move(group)};
     }
@@ -116,30 +113,24 @@ class raft_group_t {
         });
     }
 
-    /** Takes the next committed entries into the front of @p storage, each once and in log order;
-     *  none once the group is closed. */
-    std::span<raft_entry_t const> take_committed(std::span<raft_entry_t> storage) noexcept {
-        std::size_t written = 0;
+    /** Takes the next committed entries into the front of @p storage, each once and in log order,
+     *  answering the front it filled. */
+    expected<std::span<raft_entry_t const>> take_committed(std::span<raft_entry_t> storage) noexcept {
+        std::size_t count = 0;
         ucall_raft_take_committed_t arguments {.group = owner_.handle(),
                                                .entries = storage.data(),
                                                .capacity = storage.size(),
-                                               .written = &written};
-        [[maybe_unused]] status_t const status = answered_<status_t>(
-            [&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-                arguments.outcome = outcome;
-                ucall_raft_take_committed(&arguments);
-            });
-        return storage.first(written);
+                                               .count = &count};
+        status_t const status = called_(ucall_raft_take_committed, arguments);
+        if (status.failed()) return {{}, status};
+        return {storage.first(count)};
     }
 
     /** This replica's term, role, leader and generations. */
     expected<raft_description_t> describe() const noexcept {
         raft_description_t description {};
         ucall_raft_describe_t arguments {.group = owner_.handle(), .description = &description};
-        status_t const status = answered_<status_t>([&](ucall_outcome_t* outcome, outputs<void>*) noexcept {
-            arguments.outcome = outcome;
-            ucall_raft_describe(&arguments);
-        });
+        status_t const status = called_(ucall_raft_describe, arguments);
         if (status.failed()) return {{}, status};
         return {description};
     }

@@ -215,7 +215,7 @@ typedef struct ucall_raft_take_committed_t {
     size_t capacity;
 
     /** Output for the number of entries written. */
-    size_t* written;
+    size_t* count;
 
 } ucall_raft_take_committed_t;
 
@@ -228,7 +228,7 @@ typedef struct ucall_raft_take_committed_t {
  *
  *  @par Statuses:
  *  - @c ucall_status_uninitialized_k The @c group is @c NULL or closed.
- *  - @c ucall_status_invalid_argument_k The @c written output is @c NULL, or @c entries is @c NULL
+ *  - @c ucall_status_invalid_argument_k The @c count output is @c NULL, or @c entries is @c NULL
  *    with a nonzero @c capacity.
  */
 UCALL_EXPORT void ucall_raft_take_committed(ucall_raft_take_committed_t* arguments);

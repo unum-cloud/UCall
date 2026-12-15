@@ -266,7 +266,7 @@ A pooled batch endpoint gathers matching requests from every event loop into one
 
 ```cpp
 void infer(uc::server_t const& server, uc::batch_t batch) noexcept {
-    for (uc::request_t request : batch) {
+    for (uc::request_t& request : batch) {
         auto [body, body_status] = server.request_body(request);
         std::array<char, 24> score {};
         int const length = std::snprintf(score.data(), score.size(), "%zu", body.size());
@@ -292,7 +292,7 @@ auto [endpoint, endpoint_status] = server.add_http_pooled_batch_endpoint<infer>(
 
 `batching_t` holds `min_batch_size`, `max_batch_size` and `max_latency`, which dispatch as the [C rules](../c/README.md#batches) describe.
 The handler runs on the thread inside `take_pooled_batch` or `take_pooled_batches` for its endpoint, never on an event loop, so a slow batch never stalls the network.
-A `batch_t` is a view of the library's array, valid during the callback, yielding each request by value in arrival order, by iterating or by index.
+A `batch_t` is drained once, in arrival order, during the callback: each step takes the next request into the batch, which `*it` reads and a move keeps.
 `add_http_local_batch_endpoint` takes the same handlers and `batching_t`, but each event loop fires its own batches inside `take_call` or `take_calls`; its `local_batch_endpoint_t` serves only `batch_endpoint_statistics`.
 
 ## Calling
@@ -310,14 +310,12 @@ for (std::size_t index = 0; index != contexts.size(); ++index) {
                                   .body = {&bodies[index], 1}};
     uc::status_t const submitted = client.submit(call, &contexts[index]);
 }
-std::array<ucall_completed_call_t, 16> storage {};
+std::array<uc::completed_t, 16> storage {};
 for (std::size_t remaining = contexts.size(); remaining != 0;) {
     auto [finished, finished_status] = client.take_completed(storage, std::chrono::seconds(1));
-    for (uc::completed_t done : finished) {
-        auto [response, response_status] = std::move(done.response);
+    for (uc::completed_t const& done : finished)
         std::printf("call %llu answered %u\n", *static_cast<unsigned long long*>(done.context),
-                    response_status.failed() ? 0u : unsigned(response.status_code()));
-    }
+                    done.status().failed() ? 0u : unsigned(done.response.status_code()));
     remaining -= finished.size();
 }
 
@@ -326,9 +324,9 @@ auto [cache_control, cache_control_status] = health.header("cache-control");
 ```
 
 `submit` takes a `client_call_t`, whose URL, header lines and body the caller keeps until the call completes, and tags it with a `void*` context.
-`take_completed` fills the front of the storage the caller passes with finished calls, answering a `completed_view_t` that hands each `completed_t` over once and frees the responses never taken.
+`take_completed` frees whatever the caller's `completed_t` storage still holds, fills its front with finished calls and answers that front, read in place, while `std::move(finished[index])` keeps a call past the next refill.
 `get`, `post`, `put`, `delete_`, `patch` and `call` submit one call and wait for it alone, and `client_call_t::options` carries its own `client_call_options_t`.
-A `response_t` owns its received bytes, frees them when destroyed, stays readable after its `client_t` is destroyed and may move to another thread.
+A `response_t` is one handle that owns its received bytes, frees them when destroyed, may move to another thread and stays readable after its `client_t` is destroyed.
 Admission, completion and pipelining follow the [C rules](../c/README.md#calling).
 
 ### Streamed Response Bodies
@@ -341,7 +339,7 @@ uc::client_call_t const call {.url = "http://127.0.0.1:8545/dataset.bin",
 auto [response, response_status] = client.call(call);
 std::size_t received_bytes = 0;
 for (;;) {
-    auto [chunk, chunk_status] = response.body_chunk();
+    auto [chunk, chunk_status] = client.response_body_chunk(response);
     if (chunk_status == uc::status_code_t::would_block_k) {
         auto [advanced, advanced_status] = client.take_completed({}, std::chrono::milliseconds(1));
         continue;
@@ -351,7 +349,7 @@ for (;;) {
 }
 ```
 
-A call whose `body_delivery` is `ucall_body_delivery_streamed_k` is pulled through `response_t::body_chunk`, while `response_t::body` reads empty.
+A call whose `body_delivery` is `ucall_body_delivery_streamed_k` is pulled through `client_t::response_body_chunk`, as `server_t::request_body_chunk` pulls a request, while `response_t::body` reads empty.
 A pull never waits: with nothing decoded yet it answers `status_code_t::would_block_k`, and an empty `take_completed` advances the client.
 Destroy the response early to close its connection, as the [C rules](../c/README.md#streamed-response-bodies) describe.
 
@@ -398,7 +396,7 @@ if (status == uc::status_code_t::connection_failed_k) fmt::println(stderr, "nobo
 
 ```
 
-A submitted call that fails completes with a failed `completed_t::response`, and HTTP error statuses are ordinary responses; the [status table](../c/README.md#errors) lists every code.
+A submitted call that fails completes with a failed `completed_t::status()` and an empty response, and HTTP error statuses are ordinary responses; the [status table](../c/README.md#errors) lists every code.
 `status_name`, `io_backend_name` and `cpu_class_name` spell stable names, like "linux-uring618" and "intel-icelake", and their `_from_name` twins parse them back, failing with `status_code_t::invalid_argument_k` on a name no value has.
 `version_name()` spells the linked library's version, candidate suffix included, and `decode_percent` decodes a path or a query value, which requests hold still percent-encoded.
 

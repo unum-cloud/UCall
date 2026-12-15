@@ -1250,11 +1250,11 @@ struct raft_group : ucall_raft_group_handle_t {
     }
 
     static void group_take_committed(ucall_raft_take_committed_t* arguments) noexcept {
-        if (arguments->written) *arguments->written = 0;
+        if (arguments->count) *arguments->count = 0;
         auto& group = *static_cast<raft_group*>(arguments->group);
         lifetime_call_t const call {group.lifetime};
         if (!call.entered()) return publish<atomic_ref>(arguments->outcome, ucall_status_uninitialized_k);
-        if (!arguments->written || (arguments->capacity && !arguments->entries))
+        if (!arguments->count || (arguments->capacity && !arguments->entries))
             return publish<atomic_ref>(arguments->outcome, ucall_status_invalid_argument_k);
         consensus_t const& consensus = group.consensus;
         std::size_t written = 0;
@@ -1268,7 +1268,7 @@ struct raft_group : ucall_raft_group_handle_t {
             proposal_id_t const id = consensus.proposal_id_at(generation);
             std::memcpy(entry.proposal_id, id.data(), id.size());
         }
-        *arguments->written = written;
+        *arguments->count = written;
         publish<atomic_ref>(arguments->outcome, ucall_status_success_k);
     }
 

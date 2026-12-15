@@ -121,7 +121,7 @@ struct service_t {
     }
 
     void echo_batch(uc::server_t const& server, uc::batch_t batch) noexcept {
-        for (uc::request_t request : batch) echo(server, std::move(request));
+        for (uc::request_t& request : batch) echo(server, std::move(request));
     }
 };
 
