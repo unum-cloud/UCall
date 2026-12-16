@@ -31,8 +31,8 @@ namespace unum::ucall::test::network {
 #if UCALL_OS_POSIX_
 #pragma region Fixture
 
-/** A reply deadline short enough that an election takes a fraction of a second. */
-inline constexpr std::size_t group_deadline_microseconds_k = 100'000;
+/** The round trip a replica takes before it measures one, as the hosting layer does. */
+inline constexpr std::uint64_t initial_round_trip_k = std::uint64_t {linger_microseconds_k} * 1000;
 
 /** Replicas of the groups below: the smallest group that outlives a replica. */
 inline constexpr std::size_t group_replicas_k = 3;
@@ -114,7 +114,6 @@ struct group_fixture_t {
         config.interfaces_count = 1;
         config.backend = cell.backend;
         config.cpu_class_ceiling = cell.cpu_class_ceiling;
-        config.reply_timeout_microseconds = group_deadline_microseconds_k;
         ucall_server_init_t init {&replica.server, &outcome, &config, &resolved};
         init_server(&init);
         if (!expect_true(outcome.status == ucall_status_success_k, "server {}: {}", index,
@@ -129,8 +128,16 @@ struct group_fixture_t {
         group_replica_t& replica = replicas[index];
         std::string const directory = replica.directory.string();
         ucall_outcome_t outcome {};
-        ucall_raft_init_t init {&replica.group,    &outcome, replica.server,        0,        list.data(),
-                                list.size(),       index,    bytes_view(directory), security, &private_keys[index],
+        ucall_raft_init_t init {&replica.group,
+                                &outcome,
+                                replica.server,
+                                0,
+                                list.data(),
+                                list.size(),
+                                static_cast<ucall_raft_replica_id_t>(index),
+                                bytes_view(directory),
+                                security,
+                                &private_keys[index],
                                 public_keys.data()};
         ucall_raft_init(&init);
         replica.committed.clear();
@@ -599,8 +606,8 @@ struct consensus_pair_t {
         std::size_t kept = 0;
         for (std::uint32_t index : {std::uint32_t {0}, follower_index}) {
             consensus_t& replica = index ? follower : leader;
-            if (replica.open(static_cast<std::uint32_t>(group_replicas_k), index, digest, 1'000'000, 1, index + 1) !=
-                    ucall_status_success_k ||
+            if (replica.open(static_cast<std::uint32_t>(group_replicas_k), index, digest, initial_round_trip_k, 1,
+                             index + 1) != ucall_status_success_k ||
                 replica.replay({}, kept) != ucall_status_success_k)
                 return false;
             replica.unsaved.clear();
@@ -1163,7 +1170,8 @@ struct datagram_pair_t {
             group.security = security;
             group.key_epoch = replica + 1;
             std::size_t kept = 0;
-            if (group.consensus.open(2, replica, digest, 1'000'000, 1232, replica + 1) != ucall_status_success_k ||
+            if (group.consensus.open(2, replica, digest, initial_round_trip_k, 1232, replica + 1) !=
+                    ucall_status_success_k ||
                 group.consensus.replay({}, kept) != ucall_status_success_k)
                 return false;
             for (std::uint32_t link = 0; link != 2; ++link)
@@ -1192,7 +1200,8 @@ struct datagram_pair_t {
     static std::vector<std::byte> take_queued(raft_group_t& group) {
         raft_group_t::replica_link_t& link = group.links[1 - group.consensus.self];
         std::uint32_t length = 0;
-        if (link.queued.size() >= sizeof(length)) std::memcpy(&length, link.queued.data(), sizeof(length));
+        if (link.queued.size() < sizeof(length)) return {};
+        std::memcpy(&length, link.queued.data(), sizeof(length));
         std::vector<std::byte> datagram(link.queued.data() + sizeof(length),
                                         link.queued.data() + fu::min_of(link.queued.size(), sizeof(length) + length));
         link.queued.clear();
@@ -1230,7 +1239,13 @@ static std::vector<datagram_seed_t> seed_datagrams(datagram_pair_t& pair) {
     receiver.links[1].probe_due = (std::numeric_limits<std::uint64_t>::max)();
     std::vector<std::byte> probe = datagram_pair_t::take_queued(receiver);
     raft_group_t::take_datagram(sender, probe, pair.now);
-    seeds.push_back({datagram_pair_t::take_queued(sender), receiver.links[1].request_sequence});
+    std::vector<std::byte> answer = datagram_pair_t::take_queued(sender);
+    uc::raft::datagram_header_t header {};
+    if (answer.size() >= sizeof(header)) std::memcpy(&header, answer.data(), sizeof(header));
+    if (!expect_true(header.kind == kind_t::probe_answer_k, "the sender queued kind {} first, not its answer",
+                     static_cast<std::uint32_t>(header.kind)))
+        return {};
+    seeds.push_back({std::move(answer), receiver.links[1].request_sequence});
     // The receiver's pre-vote, vote and append, answered by the sender's engine.
     if (receiver.consensus.campaign(pair.now) != ucall_status_success_k ||
         !receiver.consensus.compose_vote_request(1, pair.now, receiver.composed) ||
@@ -1278,6 +1293,37 @@ static std::vector<datagram_seed_t> seed_datagrams(datagram_pair_t& pair) {
         return {};
     send();
     return seeds;
+}
+
+/** A secured pair whose first replica probed before the second listened keys both ways once the
+ *  second probes: the first answers, so the second keys and probes back, echoing the first
+ *  replica's challenge, which keys its side too without waiting for a probe to come due. */
+static void test_raft_group_keys_both_sides_by_probing_back() {
+    std::filesystem::path const root = std::filesystem::temp_directory_path() /
+                                       fmt::format("ucall-raft-{}-probe-back", ::getpid());
+    std::filesystem::remove_all(root);
+    datagram_pair_t pair;
+    if (!expect_true(pair.open(ucall_security_noise_kk_k, root), "the pair did not open")) return;
+    raft_group_t& early = pair.receiver;
+    raft_group_t& late = pair.sender;
+    early.links[1].data_keying = pair_key_t::unkeyed_k;
+    late.links[0].data_keying = pair_key_t::unkeyed_k;
+    // The early replica's probe goes before the late one listens, and no probe comes due again.
+    raft_group_t::send_probe(early, 1, pair.now);
+    [[maybe_unused]] std::vector<std::byte> const lost = datagram_pair_t::take_queued(early);
+    early.links[1].probe_due = (std::numeric_limits<std::uint64_t>::max)();
+    raft_group_t::send_probe(late, 0, pair.now);
+    late.links[0].probe_due = (std::numeric_limits<std::uint64_t>::max)();
+    std::vector<std::byte> probe = datagram_pair_t::take_queued(late);
+    raft_group_t::take_datagram(early, probe, pair.now);
+    std::vector<std::byte> answer = datagram_pair_t::take_queued(early);
+    raft_group_t::take_datagram(late, answer, pair.now);
+    std::vector<std::byte> back = datagram_pair_t::take_queued(late);
+    raft_group_t::take_datagram(early, back, pair.now);
+    expect_true(late.links[0].data_keying == pair_key_t::keyed_k && early.links[1].data_keying == pair_key_t::keyed_k,
+                "the late replica keyed {} and the early one {}", late.links[0].data_keying == pair_key_t::keyed_k,
+                early.links[1].data_keying == pair_key_t::keyed_k);
+    std::filesystem::remove_all(root);
 }
 
 /** Mutated datagrams of every kind, plaintext and secured, reach the receive path: each one either
@@ -1344,6 +1390,8 @@ void run_raft_cases([[maybe_unused]] sweep_cell_t const& cell, [[maybe_unused]] 
                       test_raft_consensus_stays_safe_among_three);
         run_cell_case(cell_label, "test_raft_consensus_stays_safe_among_five",
                       test_raft_consensus_stays_safe_among_five);
+        run_cell_case(cell_label, "test_raft_group_keys_both_sides_by_probing_back",
+                      test_raft_group_keys_both_sides_by_probing_back);
         run_cell_case(cell_label, "test_raft_group_drops_mutated_datagrams", test_raft_group_drops_mutated_datagrams);
     }
     if (cell.security != ucall_security_none_k) return;

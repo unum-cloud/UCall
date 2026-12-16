@@ -7,7 +7,7 @@
  */
 #pragma once
 
-#include <cerrno>  // `errno`, `ENOENT`, `EWOULDBLOCK`
+#include <cerrno> // `errno`, `ECONNREFUSED`, `ENOENT`, `EWOULDBLOCK`
 #include <cstddef> // `offsetof`
 #include <cstring> // `std::memcpy`, `std::memcmp`
 
@@ -16,7 +16,7 @@
 
 #include "ucall/io/types.hpp"          // `io_request_t`, `io_operation_t`, `io_completion_t`
 #include "ucall/network/loops.hpp"     // `event_loop_stage_t`
-#include "ucall/network/types.hpp"     // `lifetime_call`
+#include "ucall/network/types.hpp"     // `lifetime_call`, `linger_microseconds_k`
 #include "ucall/raft/consensus.hpp"    // `consensus`, `proposal_id_t`, `datagram_header_t`
 #include "ucall/tunnel/crypto.hpp"     // `system_entropy_kit_t`
 #include "ucall/utilities/sockets.hpp" // `monotonic_ns`, `datagram_open`, `datagram_bind`
@@ -91,8 +91,8 @@ enum class group_ownership_t : std::uint8_t { owned_k, retiring_k };
  *  answer. */
 enum class pair_key_t : std::uint8_t { unkeyed_k, keyed_k };
 
-/** Whether a socket's one operation is in the queue. */
-enum class datagram_operation_t : std::uint8_t { idle_k, submitted_k };
+/** Whether a socket's one operation is queued, and whether it is a refused send going again. */
+enum class datagram_operation_t : std::uint8_t { idle_k, submitted_k, resubmitted_k };
 
 #if UCALL_OS_WINDOWS_
 
@@ -299,6 +299,10 @@ struct raft_group : ucall_raft_group_handle_t {
         /** When the next probe goes while its round trip is unmeasured. */
         nanoseconds_t probe_due {};
 
+        /** The wait before the next probe, doubled by each one left unanswered, or zero once an
+         *  answer measured a round trip. */
+        nanoseconds_t probe_interval {};
+
         /** The latest sequence accepted from it, and a bit per earlier one in the window. */
         sequence_t latest_sequence {};
         std::uint64_t accepted_window {};
@@ -437,7 +441,7 @@ struct raft_group : ucall_raft_group_handle_t {
         group->event_loop = &event_loop;
         group->api = &raft_api_k;
         group->security = arguments.security;
-        ucall_status_t status = prepare(*group, server, arguments);
+        ucall_status_t status = prepare(*group, arguments);
         // The receive and one send per other replica take queue slots, sized before the loop opens.
         std::size_t const slots = arguments.replicas_count;
         if (status == ucall_status_success_k) {
@@ -457,7 +461,7 @@ struct raft_group : ucall_raft_group_handle_t {
     }
 
     /** Opens the consensus, replays the log, opens the sockets and derives the pairwise keys. */
-    static ucall_status_t prepare(raft_group& group, server_t& server, ucall_raft_init_t const& arguments) noexcept {
+    static ucall_status_t prepare(raft_group& group, ucall_raft_init_t const& arguments) noexcept {
         std::uint64_t seeds[2] {};
         if (tunnel::system_entropy_kit_t::fill(std::as_writable_bytes(std::span {seeds})) !=
             tunnel::secure_tunnel_fault_t::none_k)
@@ -479,12 +483,12 @@ struct raft_group : ucall_raft_group_handle_t {
             datagram_bytes -= crypto_t::tag_size_k;
         }
         auto const replicas = static_cast<std::uint32_t>(arguments.replicas_count);
-        // Until a replica answers a probe, its round trip is taken as the longest wait the server
-        // allows a request.
-        nanoseconds_t const deadline = nanoseconds_t {server.config.reply_timeout_microseconds} * 1000;
+        // Until a replica answers a probe, its round trip is taken as RFC 6298's initial timeout.
+        nanoseconds_t const initial_round_trip = nanoseconds_t {linger_microseconds_k} * 1000;
         if (ucall_status_t const opened = group.consensus.open(
                 replicas, static_cast<std::uint32_t>(arguments.replica_id),
-                consensus_t::digest_of({arguments.replicas, arguments.replicas_count}), deadline, datagram_bytes, seed);
+                consensus_t::digest_of({arguments.replicas, arguments.replicas_count}), initial_round_trip,
+                datagram_bytes, seed);
             opened != ucall_status_success_k)
             return opened;
         vector<char> path {rebound_allocator<char> {group.allocator}};
@@ -677,9 +681,9 @@ struct raft_group : ucall_raft_group_handle_t {
                 if (link.descriptor >= 0) [[maybe_unused]]
                     int const closed = queue.close_socket(std::exchange(link.descriptor, -1));
         }
-        if (group.receive_operation == datagram_operation_t::submitted_k) return;
+        if (group.receive_operation != datagram_operation_t::idle_k) return;
         for (replica_link_t const& link : group.links)
-            if (link.send_operation == datagram_operation_t::submitted_k) return;
+            if (link.send_operation != datagram_operation_t::idle_k) return;
         group.event_loop->raft_group = nullptr;
         if (group.ownership == group_ownership_t::retiring_k)
             allocator_delete<raft_group, allocator_t> {group.allocator}(&group);
@@ -786,7 +790,7 @@ struct raft_group : ucall_raft_group_handle_t {
             link.request_sent = now;
         }
         if (secured && !secure(group, link, sent_kind, sequence)) return;
-        if (link.send_operation == datagram_operation_t::submitted_k) {
+        if (link.send_operation != datagram_operation_t::idle_k) {
             auto const length = static_cast<std::uint32_t>(datagram.size());
             [[maybe_unused]] bool const queued = raft::append_value(link.queued, length) &&
                                                  raft::append_bytes(link.queued, datagram);
@@ -826,6 +830,13 @@ struct raft_group : ucall_raft_group_handle_t {
         }
         for (replica_link_t& link : group.links) {
             if (completion.request != &link.send_request) continue;
+            // An earlier datagram's port unreachable error refuses the next send and clears,
+            // leaving that send's datagram unsent, so the same request goes again, at most once.
+            if (completion.result == -ECONNREFUSED && group.sockets == group_sockets_t::queued_k &&
+                link.send_operation == datagram_operation_t::submitted_k) {
+                link.send_operation = datagram_operation_t::resubmitted_k;
+                return event_loop.queue.submit(link.send_request);
+            }
             link.send_operation = datagram_operation_t::idle_k;
             if (group.sockets != group_sockets_t::queued_k || link.queued.empty()) return;
             std::uint32_t length;
@@ -898,6 +909,7 @@ struct raft_group : ucall_raft_group_handle_t {
         if (echoed != link.request_sequence || !link.request_sent) return;
         group.consensus.sample_round_trip(replica, now - link.request_sent, now);
         link.request_sent = 0;
+        link.probe_interval = 0;
     }
 
     /** Opens @p datagram from @p header's sender in place, trimming it to its header and body: a
@@ -949,10 +961,13 @@ struct raft_group : ucall_raft_group_handle_t {
             !raft::append_value(group.composed, link.replica_challenge))
             return;
         send(group, replica, now);
-        group.links[replica].probe_due = now + consensus.broadcast_time();
+        // Each probe left unanswered doubles the wait for the next, as RFC 6298 backs off a
+        // retransmission, so a path slower than the initial timeout still answers one.
+        link.probe_interval = link.probe_interval ? 2 * link.probe_interval : consensus.broadcast_time();
+        link.probe_due = now + link.probe_interval;
     }
 
-    /** Probes @p replica at once, unless a probe went within the last broadcast time. */
+    /** Probes @p replica at once, unless the wait after its last probe is still running. */
     static void reprobe(raft_group& group, std::uint32_t replica, nanoseconds_t now) noexcept {
         if (now >= group.links[replica].probe_due) send_probe(group, replica, now);
     }
@@ -985,10 +1000,16 @@ struct raft_group : ucall_raft_group_handle_t {
         key_epoch_t const key_epoch = reader.take<key_epoch_t>();
         std::uint64_t const challenge = reader.take<std::uint64_t>();
         std::uint64_t const echo = reader.take<std::uint64_t>();
-        if (!reader.finished()) return;
-        link.replica_challenge = challenge;
+        if (!reader.finished() || (!answer && !challenge)) return;
+        if (challenge) link.replica_challenge = challenge;
+        pair_key_t const keying = link.data_keying;
         if (!take_key_epoch(group, header.sender, key_epoch, echo)) reprobe(group, header.sender, now);
-        if (answer) return time_round_trip(group, header.sender, datagram, now);
+        if (answer) time_round_trip(group, header.sender, datagram, now);
+        // A pair keyed here for the first time probes back at once, echoing the other replica's
+        // challenge, which keys its side too when its own probes went out before this one listened.
+        if (keying == pair_key_t::unkeyed_k && link.data_keying == pair_key_t::keyed_k)
+            send_probe(group, header.sender, now);
+        if (answer) return;
         if (!consensus.begin_datagram(group.composed, message_kind_t::probe_answer_k, consensus.term) ||
             !raft::append_value(group.composed, header.sequence) ||
             !raft::append_value(group.composed, group.key_epoch) ||

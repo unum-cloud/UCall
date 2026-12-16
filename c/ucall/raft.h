@@ -16,8 +16,8 @@
  *  trips are measured, then a follower that hears no leader for ten such broadcast times, plus a
  *  random share of as much again, first asks for pre-votes and stands only once a majority would
  *  elect it. A leader appends at least every half of that wait and steps down once a majority went
- *  unheard for one. A round trip not yet measured counts as the server's reply deadline,
- *  @c reply_timeout_microseconds.
+ *  unheard for one. A round trip not yet measured counts as 1 s, RFC 6298's initial timeout, and
+ *  each probe left unanswered doubles the wait for the next.
  *
  *  A datagram never exceeds its path's MTU less the IP and UDP headers, or 1232 bytes where the
  *  system reports none, so a command must fit one append with its framing. The term, the vote and

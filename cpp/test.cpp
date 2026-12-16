@@ -577,13 +577,11 @@ static void test_raft_group() {
     std::filesystem::path const root = std::filesystem::temp_directory_path() / "ucall-cpp-raft";
     std::filesystem::remove_all(root);
     uc::interface_t const interfaces[] {{.address = "127.0.0.1:0"}};
-    // A short reply deadline, the round trip assumed until probes measure one.
-    uc::server_options_t const options {.reply_timeout = std::chrono::milliseconds(100)};
     std::array<uc::server_t, 3> servers;
     std::string_view addresses[3] {};
     std::array<std::string, 3> directories;
     for (std::size_t index = 0; index != servers.size(); ++index) {
-        auto [server, server_status] = uc::server_t::make(interfaces, options);
+        auto [server, server_status] = uc::server_t::make(interfaces);
         check(server_status, "starting a replica's server");
         servers[index] = std::move(server);
         auto [address, address_status] = servers[index].address(0);
