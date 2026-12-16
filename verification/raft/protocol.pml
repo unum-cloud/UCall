@@ -6,10 +6,13 @@
  *      votes and appends as datagrams that may be lost, duplicated and reordered.
  *
  *  Every handler is one step, and what it changed is durable before anything it composed leaves, as
- *  the host syncs @c unsaved first, unless @c save_before_answer is off for votes. A crash keeps
- *  the log and the synced term and vote. An append carries at most one entry, as a small
- *  @c max_datagram_bytes caps them. Each channel between two replicas holds @c channel_depth
- *  datagrams, at most @c datagram_limit are in flight at once, and a send past either is lost.
+ *  the host syncs @c unsaved first, unless @c save_before_answer is off for votes. A proposal is
+ *  the exception: its entry waits for the round's @c save, which comes before any append leaves
+ *  unless @c sync_before_append is off, and which alone counts the leader's own log towards a
+ *  majority unless @c count_when_synced is off. A crash keeps the synced log, term and vote, and
+ *  drops every later entry. An append carries at most one entry, as a small @c max_datagram_bytes
+ *  caps them. Each channel between two replicas holds @c channel_depth datagrams, at most
+ *  @c datagram_limit are in flight at once, and a send past either is lost.
  *
  *  - At most one replica leads each term.
  *  - Two logs holding an entry of one term at one generation hold the same entries up to it.
@@ -52,6 +55,12 @@
 #ifndef save_before_answer
 #define save_before_answer true
 #endif
+#ifndef sync_before_append
+#define sync_before_append true
+#endif
+#ifndef count_when_synced
+#define count_when_synced true
+#endif
 #if channel_depth < 1 || channel_depth > 2
 #error "channel_free reads the first and last slot of a channel, so a channel holds one or two"
 #endif
@@ -69,6 +78,9 @@
  *  end. */
 #define term_at(m, generation) ((generation) == 0 || (generation) > last[m] -> 0 : log[m].terms[(generation) - 1])
 #define record_of(m, j) ((m) * replicas + (j))
+
+/** Whether the round of leader @p m reached its appends, which follow its sync. */
+#define may_append(m) (!sync_before_append || saved_last[m] == last[m])
 #define min_of(a, b) ((a) < (b) -> (a) : (b))
 #define max_of(a, b) ((a) > (b) -> (a) : (b))
 
@@ -99,6 +111,7 @@ byte matched_generation[replicas * replicas]; // replica_t::matched_generation, 
 byte votes[replicas];                      // a candidate's granted replica_t::vote, one bit per replica
 byte saved_term[replicas];                 // the term the log replays
 byte saved_vote[replicas];                 // the vote the log replays
+byte saved_last[replicas];                 // the last entry the log replays
 bit unsaved[replicas];                     // consensus::unsaved holds a vote record
 datagram_t network[slot_count];
 
@@ -114,9 +127,6 @@ inline boot() {
     voted_for[0] = no_replica; voted_for[1] = no_replica; voted_for[2] = no_replica;
     saved_vote[0] = no_replica; saved_vote[1] = no_replica; saved_vote[2] = no_replica
 }
-
-/** The host's @c save of replica @p m: its term and vote sync. */
-inline save(m) { saved_term[m] = term[m]; saved_vote[m] = voted_for[m]; unsaved[m] = 0 }
 
 /** Clears what replica @p m keeps only while it stands or leads, which @c stand and @c lead
  *  rewrite before reading. */
@@ -217,6 +227,19 @@ inline advance_commit(m) {
     generation = 0 // a d_step must not end on a break out of a loop
 }
 
+/** Counts leader @p m's own log towards a majority. */
+inline count_own_log(m) { matched_generation[record_of(m, m)] = last[m]; advance_commit(m) }
+
+/** The host's @c save of replica @p m: its term, vote and entries sync, and then
+ *  @c consensus::count_synced counts a leader's. */
+inline save(m) {
+    saved_term[m] = term[m]; saved_vote[m] = voted_for[m]; saved_last[m] = last[m]; unsaved[m] = 0;
+    if
+    :: count_when_synced && role[m] == leader -> count_own_log(m)
+    :: else
+    fi
+}
+
 /** Two logs holding one entry at one generation hold the same entries up to it. */
 inline logs_match(a, b) {
     cursor = min_of(last[a], last[b]);
@@ -242,7 +265,7 @@ inline stand(m) {
 }
 
 /** @c consensus::lead: replica @p m leads its term, holding every entry committed earlier, and
- *  appends its term's empty entry. */
+ *  appends its term's empty entry, which the caller saves. */
 inline lead(m) {
     led[term[m]]++;
     assert(led[term[m]] == 1);
@@ -260,17 +283,21 @@ inline lead(m) {
     next_generation[record_of(m, 2)] = last[m] + 1;
     last[m]++;
     log[m].terms[last[m] - 1] = term[m];
-    matched_generation[record_of(m, m)] = last[m];
     all_logs_match();
-    advance_commit(m)
+    if
+    :: !count_when_synced -> count_own_log(m)
+    :: else
+    fi
 }
 
-/** @c consensus::propose: leader @p m appends an entry of its term. */
+/** @c consensus::propose: leader @p m appends an entry of its term, volatile until @c save. */
 inline propose(m) {
     last[m]++;
     log[m].terms[last[m] - 1] = term[m];
-    matched_generation[record_of(m, m)] = last[m];
-    advance_commit(m)
+    if
+    :: !count_when_synced -> count_own_log(m)
+    :: else
+    fi
 }
 
 /** @c consensus::compose_vote_request from candidate @p m to replica @p j, asked again whenever
@@ -319,7 +346,8 @@ inline take_vote(s) {
        votes[receiver] = votes[receiver] | (1 << sender);
        if
        :: (votes[receiver] & 1) + ((votes[receiver] >> 1) & 1) + ((votes[receiver] >> 2) & 1) >= majority ->
-          lead(receiver)
+          lead(receiver);
+          save(receiver)
        :: else
        fi
     :: else
@@ -424,8 +452,12 @@ inline take(s) {
     fi
 }
 
-/** A crash of replica @p m: the log and the synced term and vote replay, and nothing else stays. */
+/** A crash of replica @p m: the synced log, term and vote replay, and nothing else stays. */
 inline crash(m) {
+    if
+    :: last[m] > saved_last[m] -> truncate_from(m, saved_last[m] + 1)
+    :: else
+    fi;
     term[m] = saved_term[m];
     voted_for[m] = saved_vote[m];
     unsaved[m] = 0;

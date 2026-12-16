@@ -11,13 +11,14 @@
  *  are called on that loop's polling thread, between rounds or from the loop's own callbacks.
  *
  *  The replica set is fixed at initialization, every replica votes, and a majority of all replicas
- *  commits. Each replica probes the others at start and smooths every round trip as TCP does, and a
- *  leader advertises the slowest bound to its followers. Elections wait until a majority's round
- *  trips are measured, then a follower that hears no leader for ten such broadcast times, plus a
- *  random share of as much again, first asks for pre-votes and stands only once a majority would
- *  elect it. A leader appends at least every half of that wait and steps down once a majority went
- *  unheard for one. A round trip not yet measured counts as 1 s, RFC 6298's initial timeout, and
- *  each probe left unanswered doubles the wait for the next.
+ *  commits. Each replica probes the others at start and smooths every round trip and every sync of
+ *  its log as TCP smooths round trips. Its election timeout is ten round trips to the slowest
+ *  replica and four syncs, each at its bound, and a leader advertises its own to its followers.
+ *  Elections wait until a majority's round trips are measured, then a follower that hears no leader
+ *  for that timeout, plus a random share of as much again, first asks for pre-votes and stands only
+ *  once a majority would elect it. A leader appends at least every half of the timeout and steps
+ *  down once a majority went unheard for one. A round trip not yet measured counts as 1 s, RFC
+ *  6298's initial timeout, and each probe left unanswered doubles the wait for the next.
  *
  *  A datagram never exceeds its path's MTU less the IP and UDP headers, or 1232 bytes where the
  *  system reports none, so a command must fit one append with its framing. The term, the vote and
@@ -251,8 +252,8 @@ typedef struct ucall_raft_description_t {
     /** The last generation this replica knows committed. */
     ucall_raft_generation_t committed_generation;
 
-    /** The broadcast time this replica's elections wait on, in microseconds: the leader's, or the
-     *  slowest measured round trip and two log syncs, each bounded as RFC 6298 bounds a trip. */
+    /** The time this replica expects a broadcast to take, in microseconds: the slowest measured
+     *  round trip and two log syncs, each bounded as RFC 6298 bounds a trip. */
     uint64_t broadcast_microseconds;
 
 } ucall_raft_description_t;

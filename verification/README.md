@@ -1,6 +1,6 @@
 # Verification
 
-Model checking for the words UCall's threads share and the stages a connection leaves by: reply segments, the replied queue, the reply claim, batch rings, response pools, bound clients and transport stages.
+Model checking for the words UCall's threads share, the stages a connection leaves by and the Raft groups servers host: reply segments, the replied queue, the reply claim, batch rings, response pools, bound clients, transport stages, elections and the replicated log.
 [Spin](https://spinroot.com) checks each protocol as a Promela model, and [GenMC](https://github.com/MPI-SWS/genmc) checks the C++ against ForkUnion's atomic references where it fits.
 
 - `segment_links.pml`: a replier linking an exchange's reply segments while the loop adopts and retires them.
@@ -10,6 +10,12 @@ Model checking for the words UCall's threads share and the stages a connection l
 - `response_pool.pml`: a client's responses freed from other threads, and the pool outliving the client.
 - `client_binding.pml`: freeing a client bound to a server's event loop from another thread.
 - `transport_stages.pml`: one server connection's stages from open to idle, through lingers, cancels, releases and resets.
+- `raft/protocol.pml`: the steps of a Raft replica that the next four scenarios share: votes, appends, commits, syncs and crashes.
+- `raft/leader_completeness.pml`: three replicas standing across four terms, the Raft paper's Figure 8.
+- `raft/restarts.pml`: elections across a crash that replays the synced term and vote.
+- `raft/stale_appends.pml`: one leader's appends reaching its followers late, twice or never.
+- `raft/unsynced_entries.pml`: a leader crashing between a proposal and the sync of its round.
+- `raft/forwarded_proposals.pml`: a follower forwarding two proposals under one ID to its leader.
 
 ## Running
 
@@ -34,12 +40,14 @@ A `pass` line is the header's own choice, and every `fail` or `stuck` line flips
 - With three responses out, a relaxed push leaks one, so the push releases: [`response_pool.pml`](response_pool.pml).
 - The owner of a bound client only stores its binding word, and the loop alone fails and deletes its connections: [`client_binding.pml`](client_binding.pml).
 - A reset close holds its connection in `closed_holding_k` until the releases of what it sent arrive, or the connection turns idle under them: [`transport_stages.pml`](transport_stages.pml).
+- A Raft leader counts its own log towards a majority only once synced, or an append that overtook the sync commits an entry a crash then drops: [`raft/unsynced_entries.pml`](raft/unsynced_entries.pml).
 
 ## What Is Not Covered
 
 The models prove less than the code does, and these parts rest on tests, fuzzing and review instead.
 
 - __Small instances:__ each model checks two or three threads and a few exchanges, segments or responses, so a bug needing more never appears.
+- __Raft's clock:__ elections, heartbeats and resends may happen at any step, so the models prove what a group never does, while how soon it elects a leader rests on tests.
 - __Two memory models:__ the models run under sequential consistency and RC11, and only `claims.cpp` checks compiled C++ through GenMC; the others mirror the functions their headers name by hand.
 - __Kernel queues:__ io_uring, epoll, kqueue, IOCP and Registered I/O are not modeled, so the order and failures of completions are taken as each kernel documents them.
 - __Parsers:__ HTTP framing, routing, multipart, percent-decoding and DNS answers are checked by the seeded properties of `test/properties.hpp` and the libFuzzer harnesses in `test/fuzz/`, not by these models.

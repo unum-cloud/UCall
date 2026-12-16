@@ -239,21 +239,6 @@ struct group_fixture_t {
         return total;
     }
 
-    /** The slowest broadcast time a live replica's elections wait on, as its description
-     *  reports. */
-    std::uint64_t slowest_broadcast_microseconds() {
-        std::uint64_t slowest = 0;
-        for (group_replica_t const& replica : replicas) {
-            if (!replica.group) continue;
-            ucall_outcome_t outcome {};
-            ucall_raft_description_t description {};
-            ucall_raft_describe_t describe {replica.group, &outcome, &description};
-            ucall_raft_describe(&describe);
-            slowest = fu::max_of(slowest, description.broadcast_microseconds);
-        }
-        return slowest;
-    }
-
     /** Live replicas leading, as their descriptions report. */
     std::size_t leaders() {
         std::size_t count = 0;
@@ -366,10 +351,22 @@ static void test_raft_group_survives_killed_replicas(sweep_cell_t const& cell) {
     survive_killed_replicas(cell, &ucall_server_init, "killed");
 }
 
+using raft_group_t = serial_network<uc::io_queues_t>::raft_group_t;
+
+static void serial_server_init(ucall_server_init_t* init) {
+    serial_network<uc::io_queues_t>::server_t::server_init(init, {});
+}
+
+/** The group of replica @p index of @p fixture, whose servers @ref serial_server_init made. */
+static raft_group_t& group_of(group_fixture_t& fixture, std::size_t index) {
+    return *static_cast<raft_group_t*>(fixture.replicas[index].group);
+}
+
 /** A group of one is its own majority: it leads on its loop's first round, commits alone, and
- *  after a restart leads again at once, replaying its log. */
+ *  after a restart leads again at once, replaying its log, while an entry whose sync fails never
+ *  commits, as nothing stored it. */
 static void test_raft_group_of_one(sweep_cell_t const& cell) {
-    group_fixture_t fixture {cell, &ucall_server_init, "one", ucall_security_none_k, 1};
+    group_fixture_t fixture {cell, &serial_server_init, "one", ucall_security_none_k, 1};
     if (!fixture.start()) return;
     fixture.pump();
     expect_true(fixture.leaders() == 1, "a lone replica did not lead on its first round");
@@ -385,6 +382,14 @@ static void test_raft_group_of_one(sweep_cell_t const& cell) {
     expect_true(fixture.propose(0, "again", 1) == ucall_status_deferred_k, "propose after the restart refused");
     expect_true(fixture.pump_until([&] { return fixture.succeeded() == 2 && fixture.agree(2); }),
                 "a restarted lone replica committed {} proposals", fixture.succeeded());
+    group_of(fixture, 0).log.close();
+    expect_true(fixture.propose(0, "unsynced", 2) == ucall_status_deferred_k,
+                "propose before the failing sync refused");
+    ucall_outcome_t& unsynced = fixture.proposals.back().outcome;
+    fixture.pump_until([&] { return ucall_outcome_status(&unsynced) != ucall_status_deferred_k; });
+    expect_true(ucall_outcome_status(&unsynced) == ucall_status_io_k && fixture.agree(2),
+                "an entry that failed to sync ended with {} among {} taken",
+                ucall_status_name(ucall_outcome_status(&unsynced)), fixture.replicas[0].committed.size());
 }
 
 /** A group of two needs both replicas, each its majority's half: one leads, and proposals through
@@ -415,8 +420,6 @@ static void test_raft_group_rejoins_after_quick_restarts(sweep_cell_t const& cel
                 "the restarted replica committed {} and took {} entries", fixture.succeeded(0),
                 fixture.replicas[0].committed.size());
 }
-
-using raft_group_t = serial_network<uc::io_queues_t>::raft_group_t;
 
 /** A secured group of two whose pair shares a fixed agreement, as two replicas' static keys
  *  would. */
@@ -537,34 +540,58 @@ static void test_raft_group_refuses_other_replica_lists(sweep_cell_t const& cell
                 "the foreign replica committed {} entries", fixture.replicas[2].committed.size());
 }
 
-/** Round trips a failover takes at most, counted in broadcast times: each of two campaigns, as a
- *  split vote makes one more, waits up to two election timeouts and spends a pre-vote round and a
- *  vote round, then the new leader's first append, the forwarded proposal and its commit take one
- *  round trip each. */
-inline constexpr std::uint64_t failover_broadcasts_k = 2 * (2 * uc::raft::broadcasts_per_election_k + 2) + 3;
+/** One log sync far slower than the rest, as a disk busy with other work has. */
+inline constexpr std::uint64_t slow_sync_ns_k = 1'000'000'000;
 
-/** Each replica in turn is killed, the leader among them, and the time from the kill to a commit
- *  through a survivor stays within @ref failover_broadcasts_k of the broadcast times the replicas
- *  wait on as the kill begins, so a slow sync or round trip that stretches their elections
- *  stretches the bound alike; the host's load is reported beside each failure. */
+/** The longest a failover of @p campaigns takes on the estimates of @p fixture's live replicas, in
+ *  nanoseconds: each campaign waits up to two election timeouts, of ten round trips and the syncs
+ *  of two broadcasts, then spends a pre-vote's round trip and a vote's broadcast; the new leader's
+ *  first entry, the forwarded proposal and its commit take a broadcast each. */
+static std::uint64_t failover_bound(group_fixture_t& fixture, std::uint64_t campaigns) {
+    std::uint64_t round_trip = 0, broadcast = 0;
+    for (std::size_t index = 0; index != group_replicas_k; ++index) {
+        if (!fixture.replicas[index].group) continue;
+        round_trip = fu::max_of(round_trip, group_of(fixture, index).consensus.round_trip_bound());
+        broadcast = fu::max_of(broadcast, group_of(fixture, index).consensus.broadcast_time());
+    }
+    std::uint64_t const timeout = (uc::raft::round_trips_per_election_k - 2) * round_trip + 2 * broadcast;
+    return campaigns * (2 * timeout + round_trip + broadcast) + 3 * broadcast;
+}
+
+/** Each replica in turn is killed, the leader among them, right after the leader timed one sync of
+ *  @ref slow_sync_ns_k, and a survivor commits within @ref failover_bound of the campaigns the term
+ *  counted: a slow sync delays an election by its own length a few times over, never tenfold. The
+ *  host's load is reported beside each failure. */
 static void test_raft_group_fails_over_within_round_trips(sweep_cell_t const& cell) {
-    group_fixture_t fixture {cell, &ucall_server_init, "failover"};
+    group_fixture_t fixture {cell, &serial_server_init, "failover"};
     if (!fixture.start()) return;
     // The first commit waits for the first election.
     if (!expect_true(fixture.time_commit(0) >= 0, "the group never committed")) return;
     for (std::size_t killed = 0; killed != group_replicas_k; ++killed) {
-        std::uint64_t const broadcast = fixture.slowest_broadcast_microseconds();
-        auto const started = steady_clock::now();
-        fixture.kill(killed);
-        if (!expect_true(fixture.time_commit((killed + 1) % group_replicas_k) >= 0, "no commit after killing {}",
+        // A sync stalling every replica past the timeout ends a term, so await the next leader.
+        if (!expect_true(fixture.pump_until([&] { return fixture.leaders() == 1; }), "no leader before killing {}",
                          killed))
             return;
-        auto const failover = std::chrono::duration_cast<std::chrono::microseconds>(steady_clock::now() - started);
+        std::size_t leader = 0;
+        while (group_of(fixture, leader).consensus.role != uc::raft::role_t::leader_k) ++leader;
+        group_of(fixture, leader).consensus.sample_sync(slow_sync_ns_k);
+        // The next append advertises the timeout that sync stretched.
+        if (!expect_true(fixture.time_commit(leader) >= 0, "the slowed leader never committed")) return;
+        std::size_t const survivor = (killed + 1) % group_replicas_k;
+        std::uint64_t const term = group_of(fixture, survivor).consensus.term;
+        std::uint64_t const expected = failover_bound(fixture, 1);
+        auto const started = steady_clock::now();
+        fixture.kill(killed);
+        if (!expect_true(fixture.time_commit(survivor) >= 0, "no commit after killing {}", killed)) return;
+        auto const failover = std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - started);
+        std::uint64_t const campaigns = fu::max_of<std::uint64_t>(1, group_of(fixture, survivor).consensus.term - term);
+        // A sync slowed meanwhile stretches the estimates after it, so the longer bound holds.
+        std::uint64_t const bound = fu::max_of(campaigns * expected, failover_bound(fixture, campaigns));
         double load[1] {};
         [[maybe_unused]] int const sampled = ::getloadavg(load, 1);
-        expect_true(static_cast<std::uint64_t>(failover.count()) <= failover_broadcasts_k * broadcast,
-                    "killing {} took {} us, over {} of {} us, at a load of {:.2f}", killed, failover.count(),
-                    failover_broadcasts_k, broadcast, load[0]);
+        expect_true(static_cast<std::uint64_t>(failover.count()) <= bound,
+                    "killing {} took {} ns over {} campaigns, past {} ns, at a load of {:.2f}", killed,
+                    failover.count(), campaigns, bound, load[0]);
         if (!fixture.restart(killed)) return;
         if (!expect_true(fixture.pump_until([&] { return fixture.agree(fixture.proposals.size()); }),
                          "replica {} did not catch up", killed))
@@ -619,10 +646,12 @@ struct consensus_pair_t {
     /** Elects the leader with the follower's vote. */
     bool elect() {
         ucall_status_t status = ucall_status_success_k;
-        return leader.stand(now) == ucall_status_success_k &&
-               leader.compose_vote_request(follower.self, now, message) &&
-               follower.answer_vote(message, now, reply, status) == uc::raft::verdict_t::answered_k &&
-               leader.take_vote(reply, now) == ucall_status_success_k && leader.role == uc::raft::role_t::leader_k;
+        bool const voted = leader.stand(now) == ucall_status_success_k &&
+                           leader.compose_vote_request(follower.self, now, message) &&
+                           follower.answer_vote(message, now, reply, status) == uc::raft::verdict_t::answered_k &&
+                           leader.take_vote(reply, now) == ucall_status_success_k;
+        leader.count_synced();
+        return voted && leader.role == uc::raft::role_t::leader_k;
     }
 
     /** Proposes @p count commands. */
@@ -634,6 +663,7 @@ struct consensus_pair_t {
             if (leader.propose(id, std::as_bytes(std::span {"command", 7}), generation) != ucall_status_success_k)
                 return false;
         }
+        leader.count_synced();
         return true;
     }
 
@@ -688,7 +718,9 @@ static void test_raft_consensus_takes_stale_and_malformed_appends() {
 }
 
 /** A leader's election keeps the round trips it measured to each replica, as the replicas and their
- *  links outlive the term. */
+ *  links outlive the term, while the election timeout it advertises lasts only while it leads: its
+ *  follower draws its wait from that, and from its own estimate once a later term begins. It also
+ *  refuses pre-votes while its majority answers, and grants them once it stepped down. */
 static void test_raft_consensus_keeps_round_trips_across_terms() {
     consensus_pair_t pair;
     if (!expect_true(pair.open(1), "the pair")) return;
@@ -699,6 +731,38 @@ static void test_raft_consensus_keeps_round_trips_across_terms() {
         pair.leader.replicas[1].smoothed_round_trip == 2'000 && pair.leader.replicas[2].smoothed_round_trip == 3'000,
         "the election reset the round trips to {} and {} ns", pair.leader.replicas[1].smoothed_round_trip,
         pair.leader.replicas[2].smoothed_round_trip);
+    pair.leader.sample_sync(slow_sync_ns_k);
+    std::uint64_t const own = pair.follower.election_timeout(), advertised = pair.leader.election_timeout();
+    if (!expect_true(own != advertised && pair.compose(pair.message), "no append")) return;
+    expect_true(pair.deliver(pair.message) == uc::raft::verdict_t::answered_k, "the append was refused");
+    std::uint64_t const wait = pair.follower.election_due - pair.now;
+    expect_true(pair.follower.election_timeout() == advertised && wait >= advertised && wait < 2 * advertised,
+                "the follower waits {} ns under an advertised {} ns", wait, advertised);
+    // A timeout later the follower answers once more, then campaigns as if it missed a heartbeat.
+    pair.now += advertised;
+    if (!expect_true(pair.compose(pair.message), "no heartbeat")) return;
+    expect_true(pair.deliver(pair.message) == uc::raft::verdict_t::answered_k, "the heartbeat was refused");
+    ucall_status_t status = ucall_status_success_k;
+    std::uint64_t due = 0;
+    expect_true(pair.follower.campaign(pair.now) == ucall_status_success_k &&
+                pair.follower.compose_vote_request(0, pair.now, pair.message));
+    expect_true(
+        pair.leader.answer_vote(pair.message, pair.now, pair.reply, status) == uc::raft::verdict_t::answered_k &&
+            pair.follower.take_vote(pair.reply, pair.now) == ucall_status_success_k &&
+            pair.follower.role == uc::raft::role_t::pre_candidate_k,
+        "a leader its majority hears granted a pre-vote");
+    pair.now += 2 * advertised;
+    expect_true(
+        pair.leader.tick(pair.now, due) == ucall_status_success_k && pair.leader.role == uc::raft::role_t::follower_k,
+        "a leader its majority left kept leading");
+    expect_true(
+        pair.leader.answer_vote(pair.message, pair.now, pair.reply, status) == uc::raft::verdict_t::answered_k &&
+            pair.follower.take_vote(pair.reply, pair.now) == ucall_status_success_k &&
+            pair.follower.role == uc::raft::role_t::candidate_k,
+        "a leader that stepped down refused a pre-vote");
+    expect_true(pair.follower.follow_term(pair.follower.term + 1, pair.now) == ucall_status_success_k);
+    expect_true(pair.follower.election_timeout() == own, "a later term kept the timeout of the last at {} ns",
+                pair.follower.election_timeout());
 }
 
 #pragma endregion Consensus
@@ -819,6 +883,7 @@ struct simulated_group_t {
         if (simulated.tears_next_write && landed) landed = generator.below(landed);
         simulated.log.insert(simulated.log.end(), unsaved.data(), unsaved.data() + landed);
         if (landed == unsaved.size()) {
+            if (landed) simulated.engine->count_synced();
             unsaved.clear();
             return true;
         }
@@ -1129,7 +1194,7 @@ static std::vector<std::uint64_t> state_of(raft_group_t const& group) {
                                       engine.election_due,
                                       engine.heard_leader,
                                       engine.led_since,
-                                      engine.advertised_broadcast,
+                                      engine.advertised_election,
                                       engine.random_state,
                                       engine.last_generation(),
                                       engine.entry_bytes.size(),
@@ -1297,7 +1362,8 @@ static std::vector<datagram_seed_t> seed_datagrams(datagram_pair_t& pair) {
 
 /** A secured pair whose first replica probed before the second listened keys both ways once the
  *  second probes: the first answers, so the second keys and probes back, echoing the first
- *  replica's challenge, which keys its side too without waiting for a probe to come due. */
+ *  replica's challenge, which keys its side too without waiting for a probe to come due. Requests
+ *  then time round trips only where no log sync delays their answers. */
 static void test_raft_group_keys_both_sides_by_probing_back() {
     std::filesystem::path const root = std::filesystem::temp_directory_path() /
                                        fmt::format("ucall-raft-{}-probe-back", ::getpid());
@@ -1323,6 +1389,26 @@ static void test_raft_group_keys_both_sides_by_probing_back() {
     expect_true(late.links[0].data_keying == pair_key_t::keyed_k && early.links[1].data_keying == pair_key_t::keyed_k,
                 "the late replica keyed {} and the early one {}", late.links[0].data_keying == pair_key_t::keyed_k,
                 early.links[1].data_keying == pair_key_t::keyed_k);
+    raft_group_t::consensus_t& engine = early.consensus;
+    auto const times_its_answer = [&] {
+        raft_group_t::send(early, 1, pair.now);
+        return early.links[1].request_sent == pair.now;
+    };
+    expect_true(engine.campaign(pair.now) == ucall_status_success_k &&
+                    engine.compose_vote_request(1, pair.now, early.composed) && times_its_answer(),
+                "a pre-vote timed no round trip");
+    expect_true(engine.stand(pair.now) == ucall_status_success_k &&
+                    engine.compose_vote_request(1, pair.now, early.composed) && !times_its_answer(),
+                "a vote timed the other replica's sync");
+    expect_true(engine.lead(pair.now) == ucall_status_success_k && engine.compose_append(1, pair.now, early.composed) &&
+                    !times_its_answer(),
+                "an entry timed the follower's sync");
+    engine.replicas[1].next_generation = engine.last_generation() + 1;
+    engine.replicas[1].due = 0;
+    expect_true(engine.compose_append(1, pair.now, early.composed) && times_its_answer(),
+                "a heartbeat timed no round trip");
+    expect_true(raft_group_t::save(early) == ucall_status_success_k && !early.links[1].request_sent,
+                "a heartbeat in flight timed this replica's sync");
     std::filesystem::remove_all(root);
 }
 

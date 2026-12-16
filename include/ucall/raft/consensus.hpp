@@ -53,13 +53,13 @@ inline constexpr std::size_t record_frame_bytes_k = sizeof(std::uint32_t) + 1 + 
 inline constexpr std::size_t entry_frame_bytes_k = sizeof(term_t) + sizeof(std::uint32_t) + 16;
 
 /** Bytes of an append's head after the datagram header: previous generation and term, commit,
- *  broadcast time and the count of entries. */
+ *  election timeout and the count of entries. */
 inline constexpr std::size_t append_head_bytes_k = 2 * sizeof(generation_t) + sizeof(term_t) + sizeof(nanoseconds_t) +
                                                    sizeof(std::uint32_t);
 
-/** Election timeouts span this many broadcast times, Raft's "order of magnitude" in §5.6 of
+/** Election timeouts span this many round trips, Raft's "order of magnitude" in §5.6 of
  *  Ongaro and Ousterhout, "In Search of an Understandable Consensus Algorithm". */
-inline constexpr std::uint64_t broadcasts_per_election_k = 10;
+inline constexpr std::uint64_t round_trips_per_election_k = 10;
 
 /** A replica's part in the group, numbered as the C interface's @c ucall_raft_role_t. */
 enum class role_t : std::uint8_t { follower_k, pre_candidate_k, candidate_k, leader_k };
@@ -174,7 +174,8 @@ struct byte_reader_t {
  *
  *  Every handler updates the state at once and appends the records making it durable to
  *  @c unsaved; the host writes and syncs those before any message it composes or answers next
- *  leaves, so no reply and no request ever promises what a crash could forget.
+ *  leaves, so no reply and no request ever promises what a crash could forget, and only then
+ *  counts this replica's own log towards a majority through @c count_synced.
  *
  *  @tparam hash_kit_type_ Hashes bytes with a seed, through a static @c hash, for the replica
  *      list's digest and the records' checks; its hashes must agree on every CPU class.
@@ -236,8 +237,8 @@ struct consensus {
     /** The round trip assumed of every replica until one is measured, in nanoseconds. */
     nanoseconds_t initial_round_trip {};
 
-    /** The broadcast time the leader last advertised, in nanoseconds, or zero. */
-    nanoseconds_t advertised_broadcast {};
+    /** The election timeout @c leader last advertised, in nanoseconds, or zero. */
+    nanoseconds_t advertised_election {};
 
     /** The smoothed time this replica's log takes to sync, and its smoothed deviation, in
      *  nanoseconds, or zero before a sync. */
@@ -281,7 +282,7 @@ struct consensus {
     /** Generations less one, by proposal ID, for retries. */
     proposals_index_t proposals;
 
-    /** One record per replica; this replica's own matched generation is its last. */
+    /** One record per replica; a leader's own matched generation is the last it synced. */
     vector<replica_t> replicas;
 
     /** Framed records the host must make durable before anything it sends next. */
@@ -404,23 +405,30 @@ struct consensus {
         smoothed_sync = (7 * smoothed_sync + sample) / 8;
     }
 
-    /** The time a broadcast waits for: RFC 6298's bound, the smoothed round trip and four
-     *  deviations, of the slowest replica measured, plus two syncs bounded alike, the sender's
-     *  before it sends and the receiver's before it answers, as this replica measures its own. A
-     *  follower takes its leader's, and before any sample a replica takes the initial round trip
-     *  for every other replica. */
-    nanoseconds_t broadcast_time() const noexcept {
-        if (role != role_t::leader_k && advertised_broadcast) return advertised_broadcast;
+    /** RFC 6298's bound, the smoothed round trip and four deviations, of the slowest replica
+     *  measured, or the initial round trip before any sample. */
+    nanoseconds_t round_trip_bound() const noexcept {
         nanoseconds_t slowest = 0;
         for (std::uint32_t replica = 0; replica != replicas_count; ++replica)
             if (replica != self && replicas[replica].smoothed_round_trip)
                 slowest = fu::max_of(
                     slowest, replicas[replica].smoothed_round_trip + 4 * replicas[replica].round_trip_variation);
-        return (slowest ? slowest : initial_round_trip) + 2 * (smoothed_sync + 4 * sync_variation);
+        return slowest ? slowest : initial_round_trip;
     }
 
-    /** The shortest a follower waits for its leader before standing. */
-    nanoseconds_t election_timeout() const noexcept { return broadcasts_per_election_k * broadcast_time(); }
+    /** The time a broadcast waits for: a round trip and two syncs bounded alike, the sender's
+     *  before it sends and the receiver's before it answers, as this replica measures its own. */
+    nanoseconds_t broadcast_time() const noexcept {
+        return round_trip_bound() + 2 * (smoothed_sync + 4 * sync_variation);
+    }
+
+    /** The shortest a follower waits for its leader before standing, as that leader advertised it,
+     *  so both time one wait; a replica with no leader takes its own estimate: its round trips, and
+     *  the syncs of two broadcasts, as each of the two heartbeats the wait spans may meet both. */
+    nanoseconds_t election_timeout() const noexcept {
+        if (role == role_t::follower_k && leader != no_replica_k && advertised_election) return advertised_election;
+        return (round_trips_per_election_k - 2) * round_trip_bound() + 2 * broadcast_time();
+    }
 
     /** Resets the election wait from @p now: the timeout and a random share of as much again. */
     void restart_election_wait(nanoseconds_t now) noexcept {
@@ -609,9 +617,10 @@ struct consensus {
         return save_vote();
     }
 
-    /** Whether no leader was heard for an election timeout, so this replica may grant a vote. */
+    /** Whether no leader was heard for an election timeout, so this replica may grant a vote; one
+     *  that leads is its own leader, until its quorum goes unheard and it steps down. */
     bool leader_lost(nanoseconds_t now) const noexcept {
-        return leader == no_replica_k || now >= heard_leader + election_timeout();
+        return role != role_t::leader_k && (leader == no_replica_k || now >= heard_leader + election_timeout());
     }
 
     /** Asks for pre-votes for the next term, changing no durable state, so a replica returning from
@@ -656,10 +665,7 @@ struct consensus {
         if (ucall_status_t const appended = append_entry(term, proposal_id_t {}, {});
             appended != ucall_status_success_k)
             return appended;
-        replicas[self].matched_generation = last_generation();
-        if (ucall_status_t const saved = save_entry(last_generation()); saved != ucall_status_success_k) return saved;
-        advance_commit();
-        return ucall_status_success_k;
+        return save_entry(last_generation());
     }
 
     /** Whether a majority answered this leader within an election timeout, as check-quorum asks, so
@@ -711,6 +717,14 @@ struct consensus {
         }
     }
 
+    /** Counts this leader's own log towards a majority once the host synced @c unsaved, so nothing
+     *  commits on a copy that a crash or a failed sync could still drop. */
+    void count_synced() noexcept {
+        if (role != role_t::leader_k) return;
+        replicas[self].matched_generation = last_generation();
+        advance_commit();
+    }
+
     /** Appends @p command under @p id as the leader, answering its generation, or the generation of
      *  an entry @p id already names with the same command, and refuses @p id naming another command
      *  as one that already exists. */
@@ -729,10 +743,7 @@ struct consensus {
             return appended;
         generation = last_generation();
         for (replica_t& record : replicas) record.due = 0;
-        replicas[self].matched_generation = generation;
-        if (ucall_status_t const saved = save_entry(generation); saved != ucall_status_success_k) return saved;
-        advance_commit();
-        return ucall_status_success_k;
+        return save_entry(generation);
     }
 
     /** Most command bytes an entry may carry, so an append of it alone fits one datagram. */
@@ -851,7 +862,7 @@ struct consensus {
         std::size_t const count_offset = sizeof(datagram_header_t) + append_head_bytes_k - sizeof(std::uint32_t);
         if (!begin_datagram(output, message_kind_t::append_k, term) || !append_value(output, previous) ||
             !append_value(output, term_at(previous)) || !append_value(output, commit) ||
-            !append_value(output, broadcast_time()) || !append_value(output, std::uint32_t {0}))
+            !append_value(output, election_timeout()) || !append_value(output, std::uint32_t {0}))
             return false;
         std::uint32_t count = 0;
         for (generation_t generation = record.next_generation; generation <= last_generation(); ++generation, ++count) {
@@ -878,7 +889,7 @@ struct consensus {
         generation_t const previous = reader.take<generation_t>();
         term_t const previous_term = reader.take<term_t>();
         generation_t const leader_commit = reader.take<generation_t>();
-        nanoseconds_t const broadcast = reader.take<nanoseconds_t>();
+        nanoseconds_t const election = reader.take<nanoseconds_t>();
         std::uint32_t const count = reader.take<std::uint32_t>();
         // The whole datagram is checked before the term or log moves, so a bad one changes nothing.
         if (!reader.intact() || !entries_fit(reader, count)) return verdict_t::malformed_k;
@@ -888,7 +899,7 @@ struct consensus {
             if (header.term > term || role != role_t::follower_k) status = follow_term(header.term, now);
             leader = header.sender;
             heard_leader = now;
-            advertised_broadcast = broadcast;
+            advertised_election = election;
             restart_election_wait(now);
             if (status == ucall_status_success_k && previous <= last_generation() && term_at(previous) == previous_term)
                 status = store_entries(reader, previous, count, leader_commit, matched, accepted);

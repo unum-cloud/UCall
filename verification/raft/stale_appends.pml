@@ -29,7 +29,7 @@
 proctype leading(byte t) {
 end_leading:
     do
-    :: d_step { last[t] < log_capacity; propose(t) }
+    :: d_step { last[t] < log_capacity; propose(t); save(t) }
     :: d_step { channel_free(t, 1); compose_append(t, 1) }
     :: d_step { channel_free(t, 2); compose_append(t, 2) }
     od
@@ -63,6 +63,7 @@ init {
         voted_for[0] = 0; voted_for[1] = 0; voted_for[2] = 0;
         save(0); save(1); save(2);
         lead(0);
+        save(0);
         run leading(0);
         run datagrams(1)
     }

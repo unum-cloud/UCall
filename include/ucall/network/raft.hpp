@@ -292,7 +292,8 @@ struct raft_group : ucall_raft_group_handle_t {
 
         pair_key_t data_keying {pair_key_t::unkeyed_k};
 
-        /** The sequence of the latest request to it, which its answer echoes, and when it left. */
+        /** The sequence of the latest request to it, which its answer echoes, and when it left, or
+         *  zero where a log sync delays the answer. */
         sequence_t request_sequence {};
         nanoseconds_t request_sent {};
 
@@ -391,6 +392,9 @@ struct raft_group : ucall_raft_group_handle_t {
             nanoseconds_t const started = monotonic_ns();
             status = group.log.append(group.consensus.unsaved);
             group.consensus.sample_sync(monotonic_ns() - started);
+            // Answers that landed meanwhile would time this sync, not the network.
+            for (replica_link_t& link : group.links) link.request_sent = 0;
+            if (status == ucall_status_success_k) group.consensus.count_synced();
         }
         group.consensus.unsaved.clear();
         if (status != ucall_status_success_k && group.failure == ucall_status_success_k) group.failure = status;
@@ -785,9 +789,13 @@ struct raft_group : ucall_raft_group_handle_t {
         std::memcpy(datagram.data() + offsetof(datagram_header_t, sequence), &sequence, sizeof(sequence));
         bool const request = sent_kind == message_kind_t::probe_k || sent_kind == message_kind_t::pre_vote_k ||
                              sent_kind == message_kind_t::vote_k || sent_kind == message_kind_t::append_k;
+        // A vote or an entry is synced before it is answered, so it would time the log.
+        bool const synced = sent_kind == message_kind_t::vote_k ||
+                            (sent_kind == message_kind_t::append_k &&
+                             datagram.size() != sizeof(datagram_header_t) + raft::append_head_bytes_k);
         if (request) {
             link.request_sequence = sequence;
-            link.request_sent = now;
+            link.request_sent = synced ? 0 : now;
         }
         if (secured && !secure(group, link, sent_kind, sequence)) return;
         if (link.send_operation != datagram_operation_t::idle_k) {
@@ -1040,7 +1048,7 @@ struct raft_group : ucall_raft_group_handle_t {
                 ucall_status_t const saved = save(group, proposed);
             return answer_proposal(group, header.sender, id, 0, proposal_verdict_t::not_leading_k, now);
         }
-        if (save(group) != ucall_status_success_k) return;
+        // The round's sync covers the entry before an append of it leaves or this replica counts.
         if (generation <= consensus.commit)
             return answer_proposal(group, header.sender, id, generation, proposal_verdict_t::committed_k, now);
         [[maybe_unused]] st::status_t const listed = group.held.push_back({header.sender, id, generation});
@@ -1114,9 +1122,13 @@ struct raft_group : ucall_raft_group_handle_t {
             group.proposals.clear();
             return 0;
         }
-        nanoseconds_t const now = monotonic_ns();
+        nanoseconds_t now = monotonic_ns();
         nanoseconds_t due = 0;
-        if (save(group, group.consensus.tick(now, due)) != ucall_status_success_k) return 0;
+        ucall_status_t status = group.consensus.tick(now, due);
+        if (status == ucall_status_success_k) status = append_proposals(group);
+        if (save(group, status) != ucall_status_success_k) return 0;
+        // What leaves now is timed from after the sync.
+        now = monotonic_ns();
         probe(group, now, due);
         settle_proposals(group, now, due);
         answer_held(group, now);
@@ -1139,37 +1151,45 @@ struct raft_group : ucall_raft_group_handle_t {
         }
     }
 
-    /** Finishes proposals whose entries committed, appends those waiting here once this replica
-     *  leads, forwards one at a time to a known leader, and sends back to forwarding those whose
-     *  entries a new leader replaced or whose forwarding was lost. */
-    static void settle_proposals(raft_group& group, nanoseconds_t now, nanoseconds_t& due) noexcept {
+    /** Appends every proposal waiting here while this replica leads, so one sync covers them all
+     *  and a burst never holds up the next heartbeat for one sync each. */
+    static ucall_status_t append_proposals(raft_group& group) noexcept {
         consensus_t& consensus = group.consensus;
+        for (std::size_t index = 0; consensus.role == role_t::leader_k && index != group.proposals.size();) {
+            proposal_t& proposal = group.proposals[index];
+            if (proposal.phase == proposal_phase_t::appended_k) {
+                ++index;
+                continue;
+            }
+            ucall_status_t const proposed = consensus.propose(
+                proposal.proposal_id, {reinterpret_cast<byte_t const*>(proposal.command.data), proposal.command.length},
+                proposal.generation);
+            // Another replica appended the ID with another command since it was accepted here.
+            if (proposed == ucall_status_already_exists_k) {
+                finish(proposal, ucall_status_already_exists_k, 0);
+                group.proposals.erase(index);
+                continue;
+            }
+            if (proposed != ucall_status_success_k) return proposed;
+            proposal.phase = proposal_phase_t::appended_k;
+            ++index;
+        }
+        return ucall_status_success_k;
+    }
+
+    /** Finishes proposals whose entries committed, and forwards one at a time to a known leader,
+     *  again where the forwarding was lost or a new leader replaced the entry. */
+    static void settle_proposals(raft_group& group, nanoseconds_t now, nanoseconds_t& due) noexcept {
+        consensus_t const& consensus = group.consensus;
         bool forwarding = false;
         for (std::size_t index = 0; index != group.proposals.size();) {
             proposal_t& proposal = group.proposals[index];
             if (proposal.phase == proposal_phase_t::forwarded_k && now >= proposal.due)
                 proposal.phase = proposal_phase_t::forwarding_k;
+            // A follower may already hold it from its leader.
             if (proposal.phase == proposal_phase_t::forwarding_k) {
-                // A leader appends what waits here; a follower may already hold it from its leader.
-                generation_t generation = consensus.find(proposal.proposal_id);
-                ucall_status_t const proposed = consensus.role == role_t::leader_k
-                                                    ? consensus.propose(
-                                                          proposal.proposal_id,
-                                                          {reinterpret_cast<byte_t const*>(proposal.command.data),
-                                                           proposal.command.length},
-                                                          generation)
-                                                    : ucall_status_success_k;
-                // Another replica appended the ID with another command since it was accepted here.
-                if (proposed == ucall_status_already_exists_k) {
-                    finish(proposal, ucall_status_already_exists_k, 0);
-                    group.proposals.erase(index);
-                    continue;
-                }
-                if (save(group, proposed) != ucall_status_success_k) return;
-                if (generation) {
-                    proposal.generation = generation;
-                    proposal.phase = proposal_phase_t::appended_k;
-                }
+                proposal.generation = consensus.find(proposal.proposal_id);
+                if (proposal.generation) proposal.phase = proposal_phase_t::appended_k;
             }
             // An entry a new leader replaced sends its proposal forwarding again, while one this
             // log has yet to receive is waited for.
