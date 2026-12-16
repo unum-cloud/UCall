@@ -22,7 +22,7 @@
 #include "ucall/network/raft.hpp"         // `raft_group`
 #include "ucall/tunnel/crypto.hpp"        // `secure_tunnel_crypto`, `serial_sha256_kit_t`
 #include "ucall/tunnel/secure_tunnel.hpp" // `secure_tunnel`
-#include "ucall/utilities/types.hpp"      // `byte_t`, `allocated_ptr`
+#include "ucall/utilities/types.hpp"      // `byte_t`, `allocated_pointer`
 
 namespace unum::ucall::network {
 
@@ -35,7 +35,7 @@ using tunnel::serial_aes256_gcm_kit_t;
 using tunnel::serial_mlkem768_kit_t;
 using tunnel::serial_sha256_kit_t;
 using tunnel::serial_x25519_kit_t;
-using utilities::allocated_ptr;
+using utilities::allocated_pointer;
 using utilities::byte_t;
 
 /** The kits, queue and allocator one network is built from, and the names of its records and verb
@@ -59,7 +59,7 @@ struct network_variant {
     template <typename value_type_>
     using vector = st::vector<value_type_, rebound_allocator<value_type_>>;
     template <typename value_type_>
-    using owner = allocated_ptr<value_type_, allocator_t>;
+    using owner = allocated_pointer<value_type_, allocator_t>;
     template <typename value_type_>
     using atomic_ref = atomic_ref_template_<value_type_>;
     using http_message_t = typename http_t::http_message_t;

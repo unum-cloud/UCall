@@ -548,7 +548,8 @@ struct server : ucall_server_handle_t {
         server->config.interfaces = server->resolved.data();
         server->config.metrics_tags = server->metrics_tag_views.data();
         if (!server->config.metrics_sample_rate) server->config.metrics_sample_rate = 1.f;
-        if (!server->config.metrics_interval_microseconds) server->config.metrics_interval_microseconds = 1'000'000;
+        if (!server->config.metrics_interval_microseconds)
+            server->config.metrics_interval_microseconds = linger_microseconds_k;
         if (!server->config.reply_timeout_microseconds)
             server->config.reply_timeout_microseconds = reply_timeout_microseconds_default_k;
         if (arguments->resolved) *arguments->resolved = server->config;

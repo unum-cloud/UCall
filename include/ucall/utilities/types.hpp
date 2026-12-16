@@ -104,11 +104,11 @@ struct allocator_delete {
 };
 
 template <typename value_type_, typename allocator_type_>
-using allocated_ptr = std::unique_ptr<value_type_, allocator_delete<value_type_, allocator_type_>>;
+using allocated_pointer = std::unique_ptr<value_type_, allocator_delete<value_type_, allocator_type_>>;
 
 template <typename value_type_, typename allocator_type_, typename... arguments_types_>
-allocated_ptr<value_type_, allocator_type_> allocate_unique(allocator_type_ const& allocator,
-                                                            arguments_types_&&... arguments) noexcept {
+allocated_pointer<value_type_, allocator_type_> allocate_unique(allocator_type_ const& allocator,
+                                                                arguments_types_&&... arguments) noexcept {
     static_assert(std::is_nothrow_constructible_v<value_type_, arguments_types_...>,
                   "construction follows the allocation in noexcept code, so a throw would leak the block");
     using deleter_t = allocator_delete<value_type_, allocator_type_>;

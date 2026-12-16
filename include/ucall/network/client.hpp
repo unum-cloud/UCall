@@ -1786,7 +1786,7 @@ struct client : ucall_client_handle_t {
         client->config = *arguments->options;
         auto& config = client->config;
         if (!config.connect_timeout_microseconds) config.connect_timeout_microseconds = 5'000'000;
-        if (!config.call_timeout_microseconds) config.call_timeout_microseconds = 30'000'000;
+        if (!config.call_timeout_microseconds) config.call_timeout_microseconds = reply_timeout_microseconds_default_k;
         if (!config.max_response_bytes) {
             if (ucall_status_t const started = sockets_start(); started != ucall_status_success_k) {
                 publish<atomic_ref>(arguments->outcome, started);

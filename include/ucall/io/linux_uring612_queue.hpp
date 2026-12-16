@@ -18,12 +18,12 @@
 
 #include "ucall/io/types.hpp"          // `operation_list_t`, `io_request_t`, `io_statistics_t`, `tally`
 #include "ucall/utilities/sockets.hpp" // `socket_reset_linger_k`, `page_size`, `native_file_open_flags_k`
-#include "ucall/utilities/types.hpp"   // `descriptor_t`, `byte_t`, `allocated_ptr`, `allocator_delete`
+#include "ucall/utilities/types.hpp"   // `descriptor_t`, `byte_t`, `allocated_pointer`, `allocator_delete`
 
 namespace unum::ucall::io {
 
 using utilities::allocate_unique;
-using utilities::allocated_ptr;
+using utilities::allocated_pointer;
 using utilities::allocator_delete;
 using utilities::byte_t;
 using utilities::bytes_of;
@@ -450,7 +450,7 @@ struct uring_state {
     io_statistics_t& statistics;
 
     /** What the kernel reads at submission, kept at one address; null before @c reserve. */
-    allocated_ptr<storage_t, allocator_t> storage;
+    allocated_pointer<storage_t, allocator_t> storage;
 
     /** Where the one synchronous command in flight lands. */
     control_t control {};

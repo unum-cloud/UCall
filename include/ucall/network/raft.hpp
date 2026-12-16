@@ -1083,7 +1083,7 @@ struct raft_group : ucall_raft_group_handle_t {
             return;
         }
         proposal.phase = proposal_phase_t::forwarding_k;
-        proposal.due = now + group.consensus.heartbeat_interval();
+        proposal.due = now + group.consensus.broadcast_time();
     }
 
 #pragma endregion Datagrams
@@ -1191,7 +1191,8 @@ struct raft_group : ucall_raft_group_handle_t {
         }
     }
 
-    /** Sends @p proposal to the leader, counting it lost after a heartbeat interval unanswered. */
+    /** Sends @p proposal to the leader, counting it lost after a broadcast time unanswered, as a
+     *  vote request is. */
     static bool forward(raft_group& group, proposal_t& proposal, nanoseconds_t now) noexcept {
         consensus_t const& consensus = group.consensus;
         if (!consensus.begin_datagram(group.composed, message_kind_t::propose_k, consensus.term) ||
@@ -1201,7 +1202,7 @@ struct raft_group : ucall_raft_group_handle_t {
             return false;
         send(group, consensus.leader, now);
         proposal.phase = proposal_phase_t::forwarded_k;
-        proposal.due = now + consensus.heartbeat_interval();
+        proposal.due = now + consensus.broadcast_time();
         return true;
     }
 
