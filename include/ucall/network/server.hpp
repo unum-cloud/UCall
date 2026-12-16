@@ -595,6 +595,11 @@ struct server : ucall_server_handle_t {
         if (lifetime_call_t const draining {server.lifetime}; draining.entered()) {
             advance_stage(server, server_stage_t::draining_k);
             retire_event_loops(server);
+            // Loops left to their owners retire on their takes, whose replies enter the lifetime.
+            atomic_ref<std::uint32_t> const retired {server.retired_event_loops};
+            for (std::uint32_t seen = retired.load(std::memory_order_acquire); seen != server.event_loops.size();
+                 seen = retired.load(std::memory_order_acquire))
+                waiter_t {}(&server.retired_event_loops, seen, std::size_t {0});
         }
         if (!server.lifetime.template close<waiter_t, atomic_ref>()) return;
         release_server(server);

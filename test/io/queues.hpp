@@ -186,6 +186,12 @@ void test_accept_batch() {
             auto const found = std::find(ports.begin(), ports.end(), port);
             expect_true(peer.ss_family == AF_INET && found != ports.end(), "a peer at port {} connected", port);
             if (found != ports.end()) ports.erase(found);
+            // This listener has no `TCP_NODELAY` to pass on; a ring answers handles of its own.
+            if (owned != listener) continue;
+            int enabled = 0;
+            socklen_t length = sizeof(enabled);
+            expect_true(::getsockopt(completed.result, IPPROTO_TCP, TCP_NODELAY, &enabled, &length) == 0 && enabled,
+                        "an accepted socket kept the delay of Nagle");
         }
         if (!expect_true(util::monotonic_ns() < deadline, "{} of {} accepted", accepted.size(), connections_k)) return;
     }

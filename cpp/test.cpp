@@ -402,9 +402,9 @@ static void test_local_batch() {
     std::printf("passed local batch\n");
 }
 
-/** What a stored upload left behind: the bytes and the pulls it took. */
+/** What a stored upload left behind: its bytes, and whether its reply left. */
 struct stored_upload_t {
-    std::size_t received_bytes = 0, chunks = 0;
+    std::size_t received_bytes = 0;
     bool answered = false;
 };
 
@@ -413,11 +413,11 @@ struct stored_upload_t {
 static detached_t store(uc::server_t const& server, uc::request_t upload, test_loop_t& loop, stored_upload_t& stored) {
     for (;;) {
         uc::deferred<std::string_view> pulled = server.request_body_chunk(upload);
+        check(pulled.status() == uc::status_code_t::deferred_k, "deferring the pull to the loop's next round");
         auto [chunk, chunk_status] = co_await pulled.wait(loop);
         check(chunk_status, "receiving the upload");
         if (chunk.empty()) break;
         stored.received_bytes += chunk.size();
-        ++stored.chunks;
     }
     std::array<char, 24> total {};
     int const length = std::snprintf(total.data(), total.size(), "%zu", stored.received_bytes);
@@ -478,7 +478,6 @@ static void test_awaited_streamed_upload() {
         if (taken != 0) completed = std::move(finished[0]);
     }
     check(stored.received_bytes == upload_bytes_k, "pulling every byte of the upload");
-    check(stored.chunks > 1, "pulling the upload across rounds");
     check(completed.status(), "the upload call");
     check(body_of(completed.response) == "1048576", "answering the upload's byte count");
     std::printf("passed awaited streamed upload\n");

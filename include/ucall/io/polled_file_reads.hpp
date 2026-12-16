@@ -252,7 +252,6 @@ struct polled_file_reads {
     void release(unsigned owner) noexcept {
         for (unsigned slot = reads[owner].first; slot != absent_k;) {
             unsigned const next = blocks[slot].next;
-            blocks[slot].owner = absent_k;
             [[maybe_unused]] st::status_t const kept = free_blocks.push_back(st::assume_reserved, unsigned {slot});
             slot = next;
         }

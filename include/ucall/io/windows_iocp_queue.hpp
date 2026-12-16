@@ -630,7 +630,7 @@ struct windows_overlapped {
             peer->length = fu::min_of<int>(remote_length, static_cast<int>(sizeof(peer->address)));
             std::memcpy(&peer->address, remote, static_cast<std::size_t>(peer->length));
         }
-        descriptor_t const descriptor = accepted_socket(static_cast<descriptor_t>(accepted), remote->sa_family);
+        descriptor_t const descriptor = accepted_socket(static_cast<descriptor_t>(accepted), *remote);
         if (descriptor < 0 || associate(reinterpret_cast<HANDLE>(descriptor)) == ucall_status_success_k)
             return descriptor;
         socket_close(descriptor);

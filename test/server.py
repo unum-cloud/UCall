@@ -1045,10 +1045,10 @@ def test_subclass_finalizers_call_super(loopback):
     assert sorted(finalized) == ["client", "server"]
 
 
-def test_close_lets_handlers_take_the_gil(loopback):
+def test_close_lets_handlers_take_the_gil(backend, loopback):
     """A close from another thread waits for the request in flight, whose handler needs the GIL to
     reply, then `run` returns."""
-    server = ucall.Server(loopback())
+    server = ucall.Server(loopback(), backend=backend)
     entered = threading.Event()
 
     @server.get("/slow")

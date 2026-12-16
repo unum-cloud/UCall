@@ -585,8 +585,8 @@ inline descriptor_t attempt_io(io_request_t& request, operation_stage_t& stage, 
         io_peer_address_t unnamed {};
         auto& peer = request.data ? *reinterpret_cast<io_peer_address_t*>(request.data) : unnamed;
         peer.length = sizeof(peer.address);
-        return accepted_socket(accept(descriptor, reinterpret_cast<sockaddr*>(&peer.address), &peer.length),
-                               peer.address.ss_family);
+        auto& address = reinterpret_cast<sockaddr&>(peer.address);
+        return accepted_socket(accept(descriptor, &address, &peer.length), address);
     }
     case io_operation_t::connect_k:
         if (stage == operation_stage_t::fresh_k) {

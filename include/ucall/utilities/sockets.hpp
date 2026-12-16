@@ -471,8 +471,9 @@ inline void socket_prefer_pinned_cpu([[maybe_unused]] descriptor_t descriptor) n
 }
 
 /** An accepted socket set up for the loop, or a negated error; the accepted socket's own setup
- *  failures report @c ECONNABORTED, so they never read as the listener's. */
-inline descriptor_t accepted_socket(descriptor_t descriptor, int family) noexcept {
+ *  failures report @c ECONNABORTED, so they never read as the listener's. Takes @p peer by
+ *  reference, as the accept passed beside it may still be writing it. */
+inline descriptor_t accepted_socket(descriptor_t descriptor, sockaddr const& peer) noexcept {
     if (descriptor == -1) return -socket_last_error();
     if (nonblocking(descriptor) != ucall_status_success_k) {
         socket_close(descriptor);
@@ -480,7 +481,7 @@ inline descriptor_t accepted_socket(descriptor_t descriptor, int family) noexcep
     }
     int enabled = 1;
     // Unix-domain sockets have no TCP options to set.
-    if ((family == AF_INET || family == AF_INET6) &&
+    if ((peer.sa_family == AF_INET || peer.sa_family == AF_INET6) &&
         socket_option(descriptor, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) != 0) {
         socket_close(descriptor);
         return -ECONNABORTED;

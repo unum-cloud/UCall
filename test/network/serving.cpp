@@ -583,8 +583,8 @@ static void test_bound_client_free_off_the_loop(sweep_cell_t const& cell) {
 }
 
 /** A close on a thread other than the one polling the loop drains a request held when it began:
- *  that thread keeps taking until its take answers the loop retired, which a ring only it may enter
- *  needs, and the held request's reply arrives whole. */
+ *  the polling thread replies once the close is under way and takes until the loop retired, which a
+ *  ring only it may enter needs, and the held request's reply arrives whole. */
 static void test_close_off_the_polling_thread(sweep_cell_t const& cell) {
     polling_fixture_t fixture {cell};
     if (!expect_true(fixture.status == ucall_status_success_k, "setup: {}", ucall_status_name(fixture.status))) return;
@@ -592,6 +592,7 @@ static void test_close_off_the_polling_thread(sweep_cell_t const& cell) {
     held.submit(fixture, 0, "/hold");
     if (!expect_true(fixture.await_held(0), "the held request never arrived")) return;
     std::thread closing {[&] { ucall_server_close(fixture.server); }};
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
     fixture.reply(std::exchange(fixture.held, nullptr));
     ucall_completed_call_t completed {};
     ucall_outcome_t polled {};
