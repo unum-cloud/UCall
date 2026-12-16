@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -254,8 +255,9 @@ func TestPooledBatchRepliesInReverse(t *testing.T) {
 	}
 	batching := ucall.Batching{MinSize: 4, MaxSize: 4, MaxLatency: 5 * time.Second}
 	endpoint, err := server.AddHTTPPooledBatchEndpoint("/batch", ucall.VerbPut, batching, func(server *ucall.Server, batch ucall.Batch) {
+		requests := slices.Collect(batch.Requests())
 		for index := batch.Len() - 1; index >= 0; index-- {
-			request := batch.Take(index)
+			request := requests[index]
 			body, err := server.RequestBody(request)
 			if err != nil {
 				t.Error(err)
@@ -304,8 +306,8 @@ func TestPooledBatchRepliesInReverse(t *testing.T) {
 
 // Vectored and streamed replies finish on the polling goroutine, so a worker waits on them while
 // the route's handler stays registered: the wait claims nocallback, and a handler run inside it
-// would crash the process. Forced zero-copy sends pin the memory parts even on loopback, and a
-// release leaves a begun stream to its end.
+// would crash the process. Forced zero-copy sends pin the memory parts even on loopback, a begun
+// stream holds its request, which a release then finds taken, and the client pulls it streamed.
 func TestVectoredAndStreamedReplies(t *testing.T) {
 	directory := t.TempDir()
 	if err := os.WriteFile(filepath.Join(directory, "clip"), []byte("frame"), 0o644); err != nil {
@@ -336,24 +338,24 @@ func TestVectoredAndStreamedReplies(t *testing.T) {
 			return
 		}
 		request := <-handed
-		ended, err := replying.ReplyBegin(request, ucall.HTTPStatusOK, nil)
+		stream, err := replying.ReplyBegin(request, ucall.HTTPStatusOK, nil)
 		if err != nil {
 			sent <- err
 			return
 		}
-		if err := replying.Release(request); !errors.Is(err, ucall.StatusAlreadyExists) {
-			sent <- fmt.Errorf("a release of a begun stream answered %v", err)
+		if err := replying.Release(request); !errors.Is(err, ucall.StatusUninitialized) {
+			sent <- fmt.Errorf("a release of a request moved into its stream answered %v", err)
 			return
 		}
-		if err := replying.ReplyAppend(request, []ucall.ReplyPart{ucall.MemoryPart(tensor), ucall.BytesPart([]byte("|"))}); err != nil {
+		if err := replying.ReplyAppend(stream, []ucall.ReplyPart{ucall.MemoryPart(tensor), ucall.BytesPart([]byte("|"))}); err != nil {
 			sent <- err
 			return
 		}
-		if err := replying.ReplyEnd(request); err != nil {
+		if err := replying.ReplyEnd(stream); err != nil {
 			sent <- err
 			return
 		}
-		_, err = ended.Wait()
+		_, err = stream.Wait()
 		sent <- err
 	}()
 	client := client(t, 1)
@@ -365,12 +367,28 @@ func TestVectoredAndStreamedReplies(t *testing.T) {
 	if body := bodyOf(t, whole); body != "keyframe"+string(tensor) {
 		t.Fatalf("answered %d bytes", len(body))
 	}
-	streamed, err := client.Get(url + "/clip")
+	streamed, err := client.Call(ucall.ClientCall{Verb: ucall.VerbGet, URL: url + "/clip",
+		Options: ucall.ClientCallOptions{BodyDelivery: ucall.BodyStreamed}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer streamed.Close()
-	if body := bodyOf(t, streamed); body != string(tensor)+"|" {
+	var body []byte
+	for {
+		chunk, err := client.ResponseBodyChunk(streamed)
+		if errors.Is(err, ucall.StatusWouldBlock) {
+			_, _ = client.TakeCompleted(nil, time.Millisecond)
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(chunk) == 0 {
+			break
+		}
+		body = append(body, chunk...)
+	}
+	if string(body) != string(tensor)+"|" {
 		t.Fatalf("streamed %d bytes", len(body))
 	}
 	if err := <-sent; err != nil {

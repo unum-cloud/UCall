@@ -485,10 +485,6 @@ typedef struct Request {
 
     /** Live buffer exports over its bytes, each of which a reply or a pull would leave dangling. */
     Py_ssize_t exports;
-
-    /** The parts list of the @c Deferred its begun reply answered, which keeps every @c Memory
-     *  and @c File part appended alive until that reply is final, or NULL. */
-    PyObject* appended;
 } Request;
 
 /** The exporter behind a body's, a part's or a chunk's memoryview, counted among its request's
@@ -557,6 +553,18 @@ typedef struct Deferred {
     /** The @c File and @c Memory parts the reply reads until final, a list. */
     PyObject* files;
 } Deferred;
+
+/** An open streamed reply: the begin's @c Deferred, whose parts list every append extends, and the
+ *  request the begin moved in. */
+typedef struct ReplyStream {
+    Deferred deferred;
+
+    /** The request the appends read and the end consumes, NULL once ended. */
+    ucall_received_http_request_t handle;
+
+    /** The identity of the server that received it, which every verb compares with its own. */
+    uint64_t identity;
+} ReplyStream;
 
 typedef struct BodyChunks {
     PyObject ob_base;
@@ -640,7 +648,6 @@ static PyObject* request_new(Server* server, ucall_received_http_request_t handl
     request->handle = handle;
     request->identity = server->identity;
     request->exports = 0;
-    request->appended = NULL;
     return (PyObject*)request;
 }
 
@@ -1324,20 +1331,17 @@ static char const doc_Server_release[] =                                        
     "\n"                                                                                       //
     "Answers 500 at once for a request never replied to, rather than at its reply deadline.\n" //
     "\n"                                                                                       //
-    "A reply `reply_begin` opened stays open, and `reply_end` still ends it.\n"                //
-    "\n"                                                                                       //
     "Raises:\n"                                                                                //
     "  BufferError: A view over the request's bytes is still alive.\n"                         //
-    "  Error: The request was already answered, with `Status.ALREADY_EXISTS`.\n"               //
+    "  Error: The request was already answered or moved into a `ReplyStream`, with\n"          //
+    "    `Status.UNINITIALIZED`.\n"                                                            //
     "\n"                                                                                       //
     "Example:\n"                                                                               //
     "  >>> server.release(request)";
 
 static PyObject* Server_release(Server* self, PyObject* object) {
-    Request* const request = server_request(self, object);
+    Request* const request = server_live_request(self, object);
     if (!request) return NULL;
-    // The library leaves a begun stream to its end, which needs the handle kept.
-    if (request->appended) Py_RETURN_NONE;
     ucall_bytes_view_t own;
     if (request_claim_reply(request, NULL, &own) != 0) return NULL;
     ucall_received_http_request_t const handle = request_take(request);
@@ -1791,6 +1795,34 @@ PyType_Spec DeferredSpec = {
 
 PyTypeObject* DeferredType = NULL;
 
+static char const doc_ReplyStream[] =                                                                  //
+    "An open streamed reply, from `Server.reply_begin`, holding the request the begin moved in.\n"     //
+    "\n"                                                                                               //
+    "`Server.reply_append` borrows it and `Server.reply_end` consumes it. Its `status`, `wait()`\n"    //
+    "and `await` read the stream's outcome as a `Deferred`'s do, final once the last part is sent\n"   //
+    "after `reply_end`, or once a cut, the reply deadline or a stop ended it; it keeps the appended\n" //
+    "`Memory` and `File` parts alive until then.\n"                                                    //
+    "\n"                                                                                               //
+    "Example:\n"                                                                                       //
+    "  >>> stream = server.reply_begin(request, headers=(\"content-type: text/event-stream\",))\n"     //
+    "  >>> server.reply_append(stream, [b\"data: 1\\n\\n\"])\n"                                        //
+    "  >>> server.reply_end(stream)\n"                                                                 //
+    "  >>> await stream  # or, off the polling thread: stream.wait()";
+
+static PyType_Slot ReplyStream_slots[] = {
+    {Py_tp_doc, (void*)doc_ReplyStream}, {Py_tp_dealloc, (void*)Deferred_dealloc}, {Py_am_await, (void*)Deferred_await},
+    {Py_tp_methods, Deferred_methods},   {Py_tp_getset, Deferred_getset},          {0, NULL},
+};
+
+PyType_Spec ReplyStreamSpec = {
+    .name = "ucall.ReplyStream",
+    .basicsize = sizeof(ReplyStream),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = ReplyStream_slots,
+};
+
+PyTypeObject* ReplyStreamType = NULL;
+
 #pragma endregion Deferred Replies
 
 #pragma region Vectored Replies
@@ -1882,34 +1914,34 @@ static PyObject* Server_reply_vectored(Server* self, PyObject* const* values, Py
     return answer;
 }
 
-static char const doc_Server_reply_begin[] =                                                         //
-    "reply_begin(request, status=200, headers=()) -> Deferred\n"                                     //
-    "\n"                                                                                             //
-    "Answers the request with a body sent in parts, emitting the status line and headers now.\n"     //
-    "\n"                                                                                             //
-    "The body is chunked for HTTP/1.1 peers, unless `headers` declare Content-Length, which the\n"   //
-    "parts must then sum to. `reply_append` queues the parts, and `reply_end` completes it.\n"       //
-    "\n"                                                                                             //
-    "Args:\n"                                                                                        //
-    "  request (Request): The request to answer.\n"                                                  //
-    "  status (int, optional): The HTTP status. Defaults to 200.\n"                                  //
-    "  headers (Sequence[str | bytes], optional): \"name: value\" lines.\n"                          //
-    "\n"                                                                                             //
-    "Returns:\n"                                                                                     //
-    "  Deferred: The reply's outcome, final once its last part is sent after `reply_end`, or once\n" //
-    "    a cut, the reply deadline or a stop ended it; it keeps the appended `Memory` and `File`\n"  //
-    "    parts alive until then.\n"                                                                  //
-    "\n"                                                                                             //
-    "Raises:\n"                                                                                      //
-    "  BufferError: A view over the request's bytes is still alive.\n"                               //
-    "  Error: A malformed header, a peer that left, which consumes the request, or a request\n"      //
-    "    already answered, with `Status.ALREADY_EXISTS`.\n"                                          //
-    "\n"                                                                                             //
-    "Example:\n"                                                                                     //
-    "  >>> sent = server.reply_begin(request, headers=(\"content-type: text/event-stream\",))\n"     //
-    "  >>> server.reply_append(request, [b\"data: 1\\n\\n\"])\n"                                     //
-    "  >>> server.reply_end(request)\n"                                                              //
-    "  >>> await sent";
+static char const doc_Server_reply_begin[] =                                                        //
+    "reply_begin(request, status=200, headers=()) -> ReplyStream\n"                                 //
+    "\n"                                                                                            //
+    "Answers the request with a body sent in parts, emitting the status line and headers now.\n"    //
+    "\n"                                                                                            //
+    "The body is chunked for HTTP/1.1 peers, unless `headers` declare Content-Length, which the\n"  //
+    "parts must then sum to. The request moves into the returned stream, on which `reply_append`\n" //
+    "queues the parts and `reply_end` completes it.\n"                                              //
+    "\n"                                                                                            //
+    "Args:\n"                                                                                       //
+    "  request (Request): The request to answer.\n"                                                 //
+    "  status (int, optional): The HTTP status. Defaults to 200.\n"                                 //
+    "  headers (Sequence[str | bytes], optional): \"name: value\" lines.\n"                         //
+    "\n"                                                                                            //
+    "Returns:\n"                                                                                    //
+    "  ReplyStream: The open stream, final once its last part is sent after `reply_end`, or once\n" //
+    "    a cut, the reply deadline or a stop ended it.\n"                                           //
+    "\n"                                                                                            //
+    "Raises:\n"                                                                                     //
+    "  BufferError: A view over the request's bytes is still alive.\n"                              //
+    "  Error: A malformed header, which leaves the request for another reply, a peer that left,\n"  //
+    "    which consumes it, or a request already answered, with `Status.ALREADY_EXISTS`.\n"         //
+    "\n"                                                                                            //
+    "Example:\n"                                                                                    //
+    "  >>> stream = server.reply_begin(request, headers=(\"content-type: text/event-stream\",))\n"  //
+    "  >>> server.reply_append(stream, [b\"data: 1\\n\\n\"])\n"                                     //
+    "  >>> server.reply_end(stream)\n"                                                              //
+    "  >>> await stream";
 
 static PyObject* Server_reply_begin(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     PyObject *object = NULL, *status = NULL, *headers = NULL;
@@ -1921,63 +1953,89 @@ static PyObject* Server_reply_begin(Server* self, PyObject* const* values, Py_ss
     ucall_py_header_lines_t lines;
     if (ucall_py_header_lines_from_object(headers, &lines) != 0) return NULL;
     PyObject* const files = PyList_New(0);
-    Deferred* const deferred = files ? deferred_new(files) : NULL;
-    ucall_received_http_request_t handle = deferred ? request_take(request) : NULL;
+    ReplyStream* const stream = files ? PyObject_New(ReplyStream, ReplyStreamType) : NULL;
+    if (stream) {
+        stream->deferred.outcome = (ucall_outcome_t) {0};
+        stream->deferred.files = Py_NewRef(files);
+        stream->handle = NULL;
+        stream->identity = self->identity;
+    }
+    Py_XDECREF(files);
+    ucall_received_http_request_t handle = stream ? request_take(request) : NULL;
     PyObject* answer = NULL;
     if (handle) {
         ucall_server_reply_begin_t begin = {
-            self->handle, &deferred->outcome, &handle, http_status, lines.views, lines.count,
+            self->handle, &stream->deferred.outcome, &handle, http_status, lines.views, lines.count,
         };
         ucall_server_reply_begin(&begin);
-        // A begun reply keeps its handle for the appends and the end; a closed connection took it.
-        if (handle) request_restore(request, handle);
-        ucall_status_t const begun = ucall_outcome_status(&deferred->outcome);
+        ucall_status_t const begun = ucall_outcome_status(&stream->deferred.outcome);
         if (begun == ucall_status_success_k || begun == ucall_status_deferred_k) {
-            Py_XDECREF(request->appended);
-            request->appended = Py_NewRef(files);
-            answer = Py_NewRef((PyObject*)deferred);
+            stream->handle = handle;
+            answer = Py_NewRef((PyObject*)stream);
         }
-        else ucall_py_raise_outcome(&deferred->outcome);
+        else {
+            // A stream its loop cut before this read still holds the request, so it ends here.
+            ucall_server_reply_end_t end = {self->handle, &handle};
+            if (handle && (begun == ucall_status_connection_closed_k || begun == ucall_status_timeout_k))
+                ucall_server_reply_end(&end);
+            if (handle) request_restore(request, handle);
+            ucall_py_raise_outcome(&stream->deferred.outcome);
+        }
     }
-    else if (deferred) request_raise_replied();
+    else if (stream) request_raise_replied();
     ucall_py_header_lines_release(&lines);
-    Py_XDECREF((PyObject*)deferred);
-    Py_XDECREF(files);
+    Py_XDECREF((PyObject*)stream);
     return answer;
 }
 
-static char const doc_Server_reply_append[] =                                                       //
-    "reply_append(request, parts, /) -> None\n"                                                     //
-    "\n"                                                                                            //
-    "Queues `parts` on a reply `reply_begin` opened, after the ones before, all of them or none.\n" //
-    "\n"                                                                                            //
-    "Bytes-like parts are copied before the call returns; `Memory` and `File` parts stay alive\n"   //
-    "with the `Deferred` of `reply_begin` until it is final.\n"                                     //
-    "\n"                                                                                            //
-    "Args:\n"                                                                                       //
-    "  request (Request): The request whose reply began.\n"                                         //
-    "  parts (Sequence[Buffer | Memory | File | Path]): The next parts of the body.\n"              //
-    "\n"                                                                                            //
-    "Raises:\n"                                                                                     //
-    "  Error: `Status.WOULD_BLOCK` while the peer lags, to retry once it caught up, or\n"           //
-    "    `Status.CONNECTION_CLOSED` once it left; nothing was queued either way.\n"                 //
-    "\n"                                                                                            //
-    "Example:\n"                                                                                    //
-    "  >>> server.reply_append(request, [b\"data: \", payload, b\"\\n\\n\"])";
+/** The stream @p object names, refusing any other object, another server's stream and an ended
+ *  one before its handle is read. */
+static ReplyStream* server_stream(Server* self, PyObject* object) {
+    if (!Py_IS_TYPE(object, ReplyStreamType)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(object));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'stream' must be a ucall.ReplyStream, got %U", type_name);
+        Py_XDECREF(type_name);
+        return NULL;
+    }
+    ReplyStream* const stream = (ReplyStream*)object;
+    if (stream->identity != self->identity)
+        ucall_py_raise_status(ucall_status_invalid_argument_k, "the stream was opened by another server");
+    else if (!stream->handle) ucall_py_raise_status(ucall_status_uninitialized_k, "the stream already ended");
+    else return stream;
+    return NULL;
+}
+
+static char const doc_Server_reply_append[] =                                                        //
+    "reply_append(stream, parts, /) -> None\n"                                                       //
+    "\n"                                                                                             //
+    "Queues `parts` on a stream `reply_begin` opened, after the ones before, all of them or none.\n" //
+    "\n"                                                                                             //
+    "Bytes-like parts are copied before the call returns; `Memory` and `File` parts stay alive\n"    //
+    "with the stream until it is final.\n"                                                           //
+    "\n"                                                                                             //
+    "Args:\n"                                                                                        //
+    "  stream (ReplyStream): The stream `reply_begin` opened.\n"                                     //
+    "  parts (Sequence[Buffer | Memory | File | Path]): The next parts of the body.\n"               //
+    "\n"                                                                                             //
+    "Raises:\n"                                                                                      //
+    "  Error: `Status.WOULD_BLOCK` while the peer lags, to retry once it caught up, or\n"            //
+    "    `Status.CONNECTION_CLOSED` once it left; nothing was queued either way.\n"                  //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> server.reply_append(stream, [b\"data: \", payload, b\"\\n\\n\"])";
 
 static PyObject* Server_reply_append(Server* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
     PyObject *object = NULL, *parts = NULL;
-    ucall_py_argument_t const arguments[] = {{"request", &object}, {"parts", &parts}};
+    ucall_py_argument_t const arguments[] = {{"stream", &object}, {"parts", &parts}};
     if (ucall_py_parse_fast("reply_append", values, count, names, 2, 2, arguments, 2) != 0) return NULL;
-    Request* const request = server_live_request(self, object);
+    ReplyStream* const stream = server_stream(self, object);
     reply_parts_t source;
-    if (!request || reply_parts_from_object(parts, &source) != 0) return NULL;
-    // Kept before the call, since a refused append queues nothing and the extra references are
-    // harmless; a request whose reply never began has no list, and the library refuses the append.
-    int appended = source.deferring_count && request->appended ? reply_parts_keep_files(&source, request->appended) : 0;
+    if (!stream || reply_parts_from_object(parts, &source) != 0) return NULL;
+    // Kept before the call, as a refused append queues nothing and extra references are harmless.
+    int appended = source.deferring_count ? reply_parts_keep_files(&source, stream->deferred.files) : 0;
     if (appended == 0) {
         ucall_outcome_t outcome = {0};
-        ucall_server_reply_append_t append = {self->handle, &outcome, request->handle, source.parts, source.count};
+        ucall_server_reply_append_t append = {self->handle, &outcome, stream->handle, source.parts, source.count};
         ucall_server_reply_append(&append);
         appended = ucall_py_raise_outcome(&outcome);
     }
@@ -1987,29 +2045,27 @@ static PyObject* Server_reply_append(Server* self, PyObject* const* values, Py_s
 }
 
 static char const doc_Server_reply_end[] =                                                   //
-    "reply_end(request, /) -> None\n"                                                        //
+    "reply_end(stream, /) -> None\n"                                                         //
     "\n"                                                                                     //
-    "Completes a reply `reply_begin` opened, consuming the request whatever happens.\n"      //
+    "Completes a stream `reply_begin` opened, consuming it whatever happens.\n"              //
     "\n"                                                                                     //
-    "The `Deferred` of `reply_begin` turns final once the last part is sent.\n"              //
+    "The stream turns final once the last part is sent.\n"                                   //
     "\n"                                                                                     //
     "Raises:\n"                                                                              //
     "  Error: The parts fell short of a declared Content-Length, with `Status.MALFORMED`,\n" //
-    "    or the request was already answered, with `Status.ALREADY_EXISTS`.\n"               //
+    "    or the stream already ended, with `Status.UNINITIALIZED`.\n"                        //
     "\n"                                                                                     //
     "Example:\n"                                                                             //
-    "  >>> server.reply_end(request)";
+    "  >>> server.reply_end(stream)";
 
 static PyObject* Server_reply_end(Server* self, PyObject* object) {
-    Request* const request = server_request(self, object);
-    if (!request) return NULL;
-    ucall_received_http_request_t handle = request_take(request);
-    if (!handle) return request_raise_replied();
-    ucall_server_reply_end_t end = {self->handle, &handle};
-    ucall_status_t const ended = ucall_server_reply_end(&end);
-    // The begin's Deferred keeps the appended parts from here on.
-    Py_CLEAR(request->appended);
-    if (handle) request_restore(request, handle);
+    ReplyStream* const stream = server_stream(self, object);
+    if (!stream) return NULL;
+    ucall_py_section_t section;
+    ucall_py_section_begin(&section, object);
+    ucall_server_reply_end_t end = {self->handle, &stream->handle};
+    ucall_status_t const ended = stream->handle ? ucall_server_reply_end(&end) : ucall_status_uninitialized_k;
+    ucall_py_section_end(&section);
     if (ended == ucall_status_success_k || ended == ucall_status_connection_closed_k) Py_RETURN_NONE;
     return ucall_py_raise_status(ended, "the streamed reply could not end");
 }
@@ -2212,7 +2268,6 @@ static PyObject* Server_request_body_chunks(Server* self, PyObject* object) {
 
 static void Request_dealloc(Request* self) {
     PyTypeObject* const type = Py_TYPE((PyObject*)self);
-    Py_CLEAR(self->appended);
     ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
     Py_DECREF(type);
 }

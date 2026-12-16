@@ -33,9 +33,6 @@ typedef struct Client {
     /** The @c ucall.Server whose event loop drives a bound client, kept alive past it, or NULL. */
     PyObject* server;
 
-    /** Completions a blocking call retrieved for others, which `take_completed` hands out first. */
-    PyObject* buffered;
-
     /** Accepted calls not yet retrieved, linked through their own objects. */
     Completed* in_flight;
 } Client;
@@ -89,16 +86,6 @@ typedef struct Response {
     /** The received response, freed with the object. */
     ucall_received_http_response_t handle;
 
-    /** The client it came from, which a streamed body's pulls name and advance; a pull never
-     *  reads through it, and once it is freed no body still arrives to advance. */
-    ucall_client_t client;
-
-    /** The thread owning that client, the only one a streamed body is pulled on. */
-    unsigned long owner;
-
-    /** Whether a server's event loop advances that client, so an empty pull returns to it. */
-    int bound;
-
     /** Live buffer exports over the last pulled chunk, which the next pull would leave dangling. */
     Py_ssize_t exports;
 } Response;
@@ -116,6 +103,16 @@ typedef struct ResponseBytes {
 
 typedef struct ResponseBodyChunks {
     PyObject ob_base;
+
+    /** The client the response came from, which the pulls name and advance; a pull never reads
+     *  through it, and once it is freed no body still arrives to advance. */
+    ucall_client_t client;
+
+    /** The thread owning that client, the only one the body is pulled on. */
+    unsigned long owner;
+
+    /** Whether a server's event loop advances that client, so an empty pull returns to it. */
+    int bound;
 
     /** The response whose body it pulls. */
     Response* response;
@@ -299,48 +296,9 @@ static PyObject* Response_fields(Response* self, [[maybe_unused]] PyObject* unus
     return fields;
 }
 
-static char const doc_Response_body_chunks[] =                                                      //
-    "body_chunks() -> ResponseBodyChunks\n"                                                         //
-    "\n"                                                                                            //
-    "Iterates the body of a `BodyDelivery.STREAMED` call as it arrives, each chunk the bytes\n"     //
-    "decoded since the last pull.\n"                                                                //
-    "\n"                                                                                            //
-    "Each chunk is a read-only memoryview valid until the next pull, which releases it. Pulls\n"    //
-    "run on the client's thread and advance the client while nothing was decoded; a client\n"       //
-    "bound to a server advances only as its loop polls, so there a pull finding nothing\n"          //
-    "raises `Status.WOULD_BLOCK`, and `async for` yields until it polled. Every streamed\n"         //
-    "response is pulled to its end or released, bodiless ones too, as its connection holds no\n"    //
-    "other call meanwhile; releasing it early closes that connection, failing the calls\n"          //
-    "pipelined behind it with `Status.CONNECTION_CLOSED`.\n"                                        //
-    "\n"                                                                                            //
-    "Returns:\n"                                                                                    //
-    "  ResponseBodyChunks: The iterator, ending once the body did.\n"                               //
-    "\n"                                                                                            //
-    "Raises:\n"                                                                                     //
-    "  BufferError: From a pull, while a view derived from the last chunk is still alive.\n"        //
-    "  Error: From a pull, `Status.CONNECTION_CLOSED` or `Status.MALFORMED` for a body cut short\n" //
-    "    or badly framed, or `Status.INVALID_ARGUMENT` for a buffered response or another\n"        //
-    "    thread.\n"                                                                                 //
-    "\n"                                                                                            //
-    "Example:\n"                                                                                    //
-    "  >>> response = client.get(url, body_delivery=ucall.BodyDelivery.STREAMED)\n"                 //
-    "  >>> for chunk in response.body_chunks():  # or: async for chunk in ...\n"                    //
-    "  ...     file.write(chunk)";
-
-static PyObject* Response_body_chunks(Response* self, [[maybe_unused]] PyObject* unused) {
-    ResponseBodyChunks* const chunks = PyObject_New(ResponseBodyChunks, ResponseBodyChunksType);
-    if (!chunks) return NULL;
-    chunks->response = (Response*)Py_NewRef((PyObject*)self);
-    chunks->chunk = NULL;
-    chunks->outcome = (ucall_outcome_t) {0};
-    chunks->data = (ucall_bytes_view_t) {0};
-    return (PyObject*)chunks;
-}
-
 static PyMethodDef Response_methods[] = {
     {"header", (PyCFunction)Response_header, METH_O, doc_Response_header},
     {"fields", (PyCFunction)Response_fields, METH_NOARGS, doc_Response_fields},
-    {"body_chunks", (PyCFunction)Response_body_chunks, METH_NOARGS, doc_Response_body_chunks},
     {NULL, NULL, 0, NULL},
 };
 
@@ -355,7 +313,7 @@ static char const doc_Response[] =                                              
     "One received HTTP response, which owns its bytes and outlives its client.\n"              //
     "\n"                                                                                       //
     "`body` and the buffer protocol view the received bytes without a copy, and a streamed\n"  //
-    "call's body is pulled through `body_chunks` instead.\n"                                   //
+    "call's body is pulled through `Client.response_body_chunks` instead.\n"                   //
     "\n"                                                                                       //
     "Example:\n"                                                                               //
     "  >>> response = client.post(\"http://127.0.0.1:8545/sum\", json={\"a\": 1, \"b\": 2})\n" //
@@ -435,7 +393,7 @@ static int response_chunks_release(ResponseBodyChunks* self) {
 static int response_chunks_pull(ResponseBodyChunks* self) {
     Response* const response = self->response;
     if (response_chunks_release(self) != 0) return -1;
-    if (PyThread_get_thread_ident() != response->owner) {
+    if (PyThread_get_thread_ident() != self->owner) {
         ucall_py_raise_status(ucall_status_invalid_argument_k,
                               "a streamed ucall.Response is pulled on the thread that owns its client");
         return -1;
@@ -449,7 +407,7 @@ static int response_chunks_pull(ResponseBodyChunks* self) {
     }
     self->outcome = (ucall_outcome_t) {0};
     self->data = (ucall_bytes_view_t) {0};
-    ucall_client_response_body_chunk_t pull = {response->client, &self->outcome, response->handle, &self->data};
+    ucall_client_response_body_chunk_t pull = {self->client, &self->outcome, response->handle, &self->data};
     ucall_client_response_body_chunk(&pull);
     return 0;
 }
@@ -470,10 +428,10 @@ static PyObject* response_chunks_yield(ResponseBodyChunks* self) {
  *  whether still nothing was; only a body still arriving proves that its client was not freed. */
 static PyObject* response_chunks_pending(ResponseBodyChunks* self, [[maybe_unused]] PyObject* unused) {
     if (response_chunks_pull(self) != 0) return NULL;
-    if (self->outcome.status == ucall_status_would_block_k && !self->response->bound) {
+    if (self->outcome.status == ucall_status_would_block_k && !self->bound) {
         size_t count = 0;
         ucall_outcome_t outcome = {0};
-        ucall_client_take_completed_t take = {self->response->client, &outcome, NULL, 0, &count, 0};
+        ucall_client_take_completed_t take = {self->client, &outcome, NULL, 0, &count, 0};
         Py_BEGIN_ALLOW_THREADS;
         ucall_client_take_completed(&take);
         Py_END_ALLOW_THREADS;
@@ -484,7 +442,7 @@ static PyObject* response_chunks_pending(ResponseBodyChunks* self, [[maybe_unuse
 
 static PyObject* ResponseBodyChunks_next(ResponseBodyChunks* self) {
     if (response_chunks_pull(self) != 0) return NULL;
-    while (self->outcome.status == ucall_status_would_block_k && !self->response->bound) {
+    while (self->outcome.status == ucall_status_would_block_k && !self->bound) {
         PyObject* const pending = response_chunks_pending(self, NULL);
         Py_XDECREF(pending);
         if (!pending || PyErr_CheckSignals() != 0) return NULL;
@@ -554,15 +512,15 @@ static void ResponseBodyChunks_dealloc(ResponseBodyChunks* self) {
     Py_DECREF(type);
 }
 
-static char const doc_ResponseBodyChunks[] =                                                        //
-    "The iterator `Response.body_chunks` returns, yielding memoryviews of a streamed body.\n"       //
-    "\n"                                                                                            //
-    "`for` advances the client on this thread until bytes arrive, and `async for` returns a\n"      //
-    "chunk already decoded at once and advances the client between the running loop's other\n"      //
-    "tasks otherwise.\n"                                                                            //
-    "\n"                                                                                            //
-    "Example:\n"                                                                                    //
-    "  >>> async for chunk in response.body_chunks():  # or: for chunk in response.body_chunks()\n" //
+static char const doc_ResponseBodyChunks[] =                                                         //
+    "The iterator `Client.response_body_chunks` returns, yielding memoryviews of a streamed body.\n" //
+    "\n"                                                                                             //
+    "`for` advances the client on this thread until bytes arrive, and `async for` returns a\n"       //
+    "chunk already decoded at once and advances the client between the running loop's other\n"       //
+    "tasks otherwise.\n"                                                                             //
+    "\n"                                                                                             //
+    "Example:\n"                                                                                     //
+    "  >>> async for chunk in client.response_body_chunks(response):  # or: for chunk in ...\n"      //
     "  ...     digest.update(chunk)";
 
 static PyType_Slot ResponseBodyChunks_slots[] = {
@@ -707,11 +665,6 @@ static PyObject* Client_new(PyTypeObject* type, PyObject* positional, PyObject* 
     self->peer_authorizer = Py_XNewRef(peer_authorizer);
     self->log = Py_XNewRef(log);
     self->server = Py_XNewRef(server);
-    self->buffered = PyList_New(0);
-    if (!self->buffered) {
-        Py_DECREF(self);
-        return NULL;
-    }
     if (noise_private_key) config.noise_private_key = (ucall_noise_key_t const*)PyBytes_AsString(noise_private_key);
     if (peer_authorizer) {
         config.peer_authorizer = ucall_py_authorize_peer;
@@ -731,7 +684,6 @@ static int Client_traverse(Client* self, visitproc visit, void* arg) {
     Py_VISIT(Py_TYPE((PyObject*)self));
     Py_VISIT(self->peer_authorizer);
     Py_VISIT(self->log);
-    Py_VISIT(self->buffered);
     Py_VISIT(self->server);
     for (Completed* call = self->in_flight; call; call = call->next) Py_VISIT(call->context);
     return 0;
@@ -751,7 +703,6 @@ static void Client_finalize(Client* self) {
 static int Client_clear(Client* self) {
     Py_CLEAR(self->peer_authorizer);
     Py_CLEAR(self->log);
-    Py_CLEAR(self->buffered);
     for (Completed* call = self->in_flight; call; call = call->next) Py_CLEAR(call->context);
     return 0;
 }
@@ -864,7 +815,26 @@ refused:
     return NULL;
 }
 
-/** Drives the client's I/O and answers up to @p capacity finished calls, bypassing the buffer. */
+/** Unlinks a retrieved call and fills it in, answering the reference its cookie held; its response
+ *  stays NULL, with an exception set, if wrapping the received one failed. */
+static Completed* client_retrieved(Client* self, ucall_completed_call_t const* record) {
+    Completed* const call = (Completed*)record->context;
+    completed_release_inputs(self, call);
+    call->status = record->outcome.status;
+    call->message = record->outcome.message;
+    if (!record->response) return call;
+    Response* const response = PyObject_New(Response, ResponseType);
+    if (!response) {
+        ucall_client_response_free(record->response);
+        return call;
+    }
+    response->handle = record->response;
+    response->exports = 0;
+    call->response = (PyObject*)response;
+    return call;
+}
+
+/** Drives the client's I/O and answers up to @p capacity finished calls. */
 static PyObject* client_take(Client* self, size_t timeout_microseconds, size_t capacity) {
     ucall_completed_call_t* const records = PyMem_Calloc(capacity ? capacity : 1, sizeof(ucall_completed_call_t));
     if (!records) return PyErr_NoMemory();
@@ -878,21 +848,8 @@ static PyObject* client_take(Client* self, size_t timeout_microseconds, size_t c
     // Every record is unlinked and owned even if building the list fails part way.
     PyObject* list = PyList_New((Py_ssize_t)taken);
     for (size_t index = 0; index != taken; ++index) {
-        Completed* const call = (Completed*)records[index].context;
-        completed_release_inputs(self, call);
-        call->status = records[index].outcome.status;
-        call->message = records[index].outcome.message;
-        Response* const response = records[index].response ? PyObject_New(Response, ResponseType) : NULL;
-        if (response) {
-            response->handle = records[index].response;
-            response->client = self->handle;
-            response->owner = self->owner;
-            response->bound = self->server != NULL;
-            response->exports = 0;
-            call->response = (PyObject*)response;
-        }
-        else ucall_client_response_free(records[index].response);
-        if (list && records[index].response && !response) Py_CLEAR(list);
+        Completed* const call = client_retrieved(self, &records[index]);
+        if (list && records[index].response && !call->response) Py_CLEAR(list);
         if (list) PyList_SetItem(list, (Py_ssize_t)index, (PyObject*)call);
         else Py_DECREF(call);
     }
@@ -936,7 +893,7 @@ static char const doc_Client_submit[] =                                         
     "  max_retries (int, optional): Connection attempts before sending; 0 takes 3.\n"                     //
     "  max_redirects (int, optional): Redirect hops followed before failing; 0 takes 5.\n"                //
     "  body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` completes once the head\n"         //
-    "    arrived, the body pulled through `Response.body_chunks` past `max_response_bytes`.\n"            //
+    "    arrived, the body pulled through `response_body_chunks` past `max_response_bytes`.\n"            //
     "  context (object, optional): Anything, handed back as `Completed.context`.\n"                       //
     "\n"                                                                                                  //
     "Raises:\n"                                                                                           //
@@ -976,27 +933,25 @@ static PyObject* Client_submit(Client* self, PyObject* const* values, Py_ssize_t
     Py_RETURN_NONE;
 }
 
-static char const doc_Client_take_completed[] =                                                    //
-    "take_completed(timeout_microseconds=0, capacity=64) -> list[Completed]\n"                     //
-    "\n"                                                                                           //
-    "Drives the client's I/O on this thread and returns the calls that finished.\n"                //
-    "\n"                                                                                           //
-    "Completions a blocking call retrieved for other calls come first, without driving any I/O.\n" //
-    "\n"                                                                                           //
-    "Args:\n"                                                                                      //
-    "  timeout_microseconds (int, optional): The longest wait for the first, in microseconds;\n"   //
-    "    0 polls once.\n"                                                                          //
-    "  capacity (int, optional): The most to return. Defaults to 64.\n"                            //
-    "\n"                                                                                           //
-    "Returns:\n"                                                                                   //
-    "  list[Completed]: The finished calls in the order they finished, maybe none.\n"              //
-    "\n"                                                                                           //
-    "Raises:\n"                                                                                    //
-    "  Error: An I/O failure, or `Status.INVALID_ARGUMENT` from another thread.\n"                 //
-    "\n"                                                                                           //
-    "Example:\n"                                                                                   //
-    "  >>> finished = []\n"                                                                        //
-    "  >>> while len(finished) != 4:\n"                                                            //
+static char const doc_Client_take_completed[] =                                                  //
+    "take_completed(timeout_microseconds=0, capacity=64) -> list[Completed]\n"                   //
+    "\n"                                                                                         //
+    "Drives the client's I/O on this thread and returns the calls that finished.\n"              //
+    "\n"                                                                                         //
+    "Args:\n"                                                                                    //
+    "  timeout_microseconds (int, optional): The longest wait for the first, in microseconds;\n" //
+    "    0 polls once.\n"                                                                        //
+    "  capacity (int, optional): The most to return. Defaults to 64.\n"                          //
+    "\n"                                                                                         //
+    "Returns:\n"                                                                                 //
+    "  list[Completed]: The finished calls in the order they finished, maybe none.\n"            //
+    "\n"                                                                                         //
+    "Raises:\n"                                                                                  //
+    "  Error: An I/O failure, or `Status.INVALID_ARGUMENT` from another thread.\n"               //
+    "\n"                                                                                         //
+    "Example:\n"                                                                                 //
+    "  >>> finished = []\n"                                                                      //
+    "  >>> while len(finished) != 4:\n"                                                          //
     "  ...     finished += client.take_completed(timeout_microseconds=1_000_000)";
 
 static PyObject* Client_take_completed(Client* self, PyObject* const* values, Py_ssize_t count, PyObject* names) {
@@ -1008,19 +963,61 @@ static PyObject* Client_take_completed(Client* self, PyObject* const* values, Py
     if (ucall_py_size_from_object(timeout, "timeout_microseconds", &microseconds) != 0 ||
         ucall_py_size_from_object(capacity_object, "capacity", &capacity) != 0)
         return NULL;
-    Py_ssize_t const buffered = PyList_Size(self->buffered);
-    if (!buffered) return client_take(self, microseconds, capacity);
-    Py_ssize_t const handed = capacity < (size_t)buffered ? (Py_ssize_t)capacity : buffered;
-    PyObject* const taken = PyList_GetSlice(self->buffered, 0, handed);
-    if (!taken || PyList_SetSlice(self->buffered, 0, handed, NULL) != 0) {
-        Py_XDECREF(taken);
+    return client_take(self, microseconds, capacity);
+}
+
+static char const doc_Client_response_body_chunks[] =                                               //
+    "response_body_chunks(response, /) -> ResponseBodyChunks\n"                                     //
+    "\n"                                                                                            //
+    "Iterates the body of a `BodyDelivery.STREAMED` call as it arrives, each chunk the bytes\n"     //
+    "decoded since the last pull.\n"                                                                //
+    "\n"                                                                                            //
+    "Each chunk is a read-only memoryview valid until the next pull, which releases it. Pulls\n"    //
+    "run on the client's thread and advance the client while nothing was decoded; a client\n"       //
+    "bound to a server advances only as its loop polls, so there a pull finding nothing\n"          //
+    "raises `Status.WOULD_BLOCK`, and `async for` yields until it polled. Every streamed\n"         //
+    "response is pulled to its end or released, bodiless ones too, as its connection holds no\n"    //
+    "other call meanwhile; releasing it early closes that connection, failing the calls\n"          //
+    "pipelined behind it with `Status.CONNECTION_CLOSED`.\n"                                        //
+    "\n"                                                                                            //
+    "Args:\n"                                                                                       //
+    "  response (Response): A response this client received.\n"                                     //
+    "\n"                                                                                            //
+    "Returns:\n"                                                                                    //
+    "  ResponseBodyChunks: The iterator, ending once the body did.\n"                               //
+    "\n"                                                                                            //
+    "Raises:\n"                                                                                     //
+    "  BufferError: From a pull, while a view derived from the last chunk is still alive.\n"        //
+    "  Error: From a pull, `Status.CONNECTION_CLOSED` or `Status.MALFORMED` for a body cut short\n" //
+    "    or badly framed, or `Status.INVALID_ARGUMENT` for a buffered response or another\n"        //
+    "    thread.\n"                                                                                 //
+    "\n"                                                                                            //
+    "Example:\n"                                                                                    //
+    "  >>> response = client.get(url, body_delivery=ucall.BodyDelivery.STREAMED)\n"                 //
+    "  >>> for chunk in client.response_body_chunks(response):  # or: async for chunk in ...\n"     //
+    "  ...     file.write(chunk)";
+
+static PyObject* Client_response_body_chunks(Client* self, PyObject* response) {
+    if (!Py_IS_TYPE(response, ResponseType)) {
+        PyObject* const type_name = ucall_py_type_name(Py_TYPE(response));
+        if (type_name) PyErr_Format(PyExc_TypeError, "'response' must be a ucall.Response, got %U", type_name);
+        Py_XDECREF(type_name);
         return NULL;
     }
-    return taken;
+    ResponseBodyChunks* const chunks = PyObject_New(ResponseBodyChunks, ResponseBodyChunksType);
+    if (!chunks) return NULL;
+    chunks->client = self->handle;
+    chunks->owner = self->owner;
+    chunks->bound = self->server != NULL;
+    chunks->response = (Response*)Py_NewRef(response);
+    chunks->chunk = NULL;
+    chunks->outcome = (ucall_outcome_t) {0};
+    chunks->data = (ucall_bytes_view_t) {0};
+    return (PyObject*)chunks;
 }
 
 /**
- *  @brief Submits one exchange and polls until its own completion, buffering every other one.
+ *  @brief Submits one exchange and takes its own completion, leaving every other one queued.
  *  @return The @c Response, or NULL with an exception set, a @c ucall.Error for a failed exchange.
  */
 static PyObject* client_request(Client* self, ucall_verb_t verb, PyObject* url, PyObject* body, PyObject* json,
@@ -1050,23 +1047,21 @@ static PyObject* client_request(Client* self, ucall_verb_t verb, PyObject* url, 
     Py_XDECREF(lines);
     Py_XDECREF(encoded);
     if (!own) return NULL;
-    Py_INCREF((PyObject*)own);
-    int failed = 0;
-    while (!failed && own->status == ucall_status_deferred_k) {
-        PyObject* const taken = client_take(self, ucall_py_interrupt_period_microseconds_k, 64);
-        Py_ssize_t const taken_count = taken ? PyList_Size(taken) : 0;
-        failed = !taken;
-        for (Py_ssize_t index = 0; !failed && index != taken_count; ++index) {
-            PyObject* const completed = PyList_GetItem(taken, index);
-            if (completed != (PyObject*)own) failed = PyList_Append(self->buffered, completed) != 0;
-        }
-        Py_XDECREF(taken);
-        if (!failed && own->status == ucall_status_deferred_k) failed = PyErr_CheckSignals() != 0;
-    }
+    ucall_completed_call_t record = {0};
+    ucall_outcome_t outcome = {0};
+    ucall_client_take_completed_call_t take = {self->handle, &outcome, own, &record,
+                                               ucall_py_interrupt_period_microseconds_k};
+    do {
+        Py_BEGIN_ALLOW_THREADS;
+        ucall_client_take_completed_call(&take);
+        Py_END_ALLOW_THREADS;
+    } while (outcome.status == ucall_status_would_block_k && PyErr_CheckSignals() == 0);
+    if (PyErr_Occurred() || ucall_py_raise_outcome(&outcome) != 0) return NULL;
+    Completed* const call = client_retrieved(self, &record);
     PyObject* response = NULL;
-    if (!failed && own->status != ucall_status_success_k) ucall_py_raise_status(own->status, own->message);
-    else if (!failed) response = Py_NewRef(own->response ? own->response : Py_None);
-    Py_DECREF(own);
+    if (call->status != ucall_status_success_k) ucall_py_raise_status(call->status, call->message);
+    else if (!record.response || call->response) response = Py_NewRef(call->response ? call->response : Py_None);
+    Py_DECREF(call);
     return response;
 }
 
@@ -1078,7 +1073,7 @@ static char const doc_Client_request[] =                                        
     "\n"                                                                                                           //
     "Sends one exchange and waits for its response on this thread.\n"                                              //
     "\n"                                                                                                           //
-    "It polls in slices of 100 ms, checking for signals between them, and keeps every other\n"                     //
+    "It polls in slices of 100 ms, checking for signals between them, and leaves every other\n"                    //
     "call it finishes meanwhile for the next `take_completed`.\n"                                                  //
     "\n"                                                                                                           //
     "Args:\n"                                                                                                      //
@@ -1102,7 +1097,7 @@ static char const doc_Client_request[] =                                        
     "  max_retries (int, optional): Connection attempts before sending; 0 takes 3.\n"                              //
     "  max_redirects (int, optional): Redirect hops followed before failing; 0 takes 5.\n"                         //
     "  body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` returns once the head\n"                    //
-    "    arrived, the body pulled through `Response.body_chunks`. Defaults to buffered.\n"                         //
+    "    arrived, the body pulled through `response_body_chunks`. Defaults to buffered.\n"                         //
     "\n"                                                                                                           //
     "Returns:\n"                                                                                                   //
     "  Response: The response, whatever its HTTP status.\n"                                                        //
@@ -1349,6 +1344,7 @@ static PyMethodDef Client_methods[] = {
     {"submit", (PyCFunction)(void (*)(void))Client_submit, ucall_py_method_flags_k, doc_Client_submit},
     {"take_completed", (PyCFunction)(void (*)(void))Client_take_completed, ucall_py_method_flags_k,
      doc_Client_take_completed},
+    {"response_body_chunks", (PyCFunction)Client_response_body_chunks, METH_O, doc_Client_response_body_chunks},
     {NULL, NULL, 0, NULL},
 };
 

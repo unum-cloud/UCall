@@ -51,17 +51,18 @@
  *  reply is refused while any is alive, as a @c bytearray refuses to resize, because the reply
  *  frees the bytes under it. The one view a reply accepts is the request's own body passed as the
  *  reply body, which the reply releases before answering. A @c Deferred keeps its outcome on the
- *  heap with the @c Memory and @c File parts the loop reads; @c reply_begin answers one, into whose
- *  parts list every later @c reply_append adds its own, so the loop never reads freed memory, as
- *  the library makes that outcome final on a cut, the reply deadline or a stop.
+ *  heap with the @c Memory and @c File parts the loop reads; @c reply_begin moves the request into
+ *  a @c ReplyStream, a @c Deferred holding that request, into whose parts list every later
+ *  @c reply_append adds its own, so the loop never reads freed memory, as the library makes that
+ *  outcome final on a cut, the reply deadline or a stop.
  *
  *  @section python_clients Client Calls
  *
  *  Every accepted call is a @c Completed object whose address is the C cookie. It holds the URL,
  *  headers, body and key the client reads until retrieval, and links into its client's in-flight
  *  list so a client freed with calls outstanding can release them after @c ucall_client_free
- *  returns. A blocking call polls until its own @c Completed is retrieved and keeps every other one
- *  for the next @c take_completed.
+ *  returns. A blocking call takes its own @c Completed by that cookie, leaving every other one
+ *  queued in the library for the next @c take_completed.
  *
  *  @section python_calling_convention Arguments Parsing
  *
@@ -364,6 +365,10 @@ extern PyType_Spec MemorySpec;
 /** @c ucall.Deferred, the outcome of a reply that may still send memory, file or path parts. */
 extern PyTypeObject* DeferredType;
 extern PyType_Spec DeferredSpec;
+
+/** @c ucall.ReplyStream, an open streamed reply holding the request its begin moved in. */
+extern PyTypeObject* ReplyStreamType;
+extern PyType_Spec ReplyStreamSpec;
 
 /** @c ucall.Metrics, where a server sends StatsD datagrams. */
 extern PyTypeObject* MetricsType;

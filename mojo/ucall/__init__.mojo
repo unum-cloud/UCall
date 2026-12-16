@@ -12,7 +12,7 @@ from ucall import HTTPStatus, Interface, Library, Request, Server
 def echo(server: Server, var request: Request):
     try:
         var body = List[Byte](server.request_body(request))  # copied, as the reply takes the request
-        server.reply_content(request^, HTTPStatus.OK, body)
+        server.reply_content(request, HTTPStatus.OK, body)
     except error:
         print(error)
 
@@ -54,6 +54,7 @@ from ucall.server import (
     Polling,
     PooledBatchEndpoint,
     ReplyPart,
+    ReplyStream,
     Request,
     RequestBodyChunk,
     RequestPart,

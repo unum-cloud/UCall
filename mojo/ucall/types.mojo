@@ -403,7 +403,7 @@ struct BodyDelivery(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     comptime BUFFERED = Self(0)
     """Once the whole body is buffered."""
     comptime STREAMED = Self(1)
-    """At headers time, the body pulled through `Server.request_body_chunk` or `Response.body_chunk`."""
+    """At headers time, the body pulled through `Server.request_body_chunk` or `Client.response_body_chunk`."""
 
 
 @fieldwise_init
@@ -619,9 +619,7 @@ struct Log(Defaultable, ImplicitlyCopyable, TrivialRegisterPassable):
         Returns:
             The sink, for a client's or a server's options.
         """
-        return Self(
-            _address_of(_log_trampoline[State, handler]), Int(Pointer(to=state)), format, level
-        )
+        return Self(_address_of(_log_trampoline[State, handler]), Int(Pointer(to=state)), format, level)
 
 
 # endregion Logging

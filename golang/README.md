@@ -161,11 +161,11 @@ A request may be kept past its handler and answered later from any goroutine, an
 
 Handlers run on the polling goroutine, so a reply or a pull that finishes later runs on a worker goroutine: the handler hands its `*Request` over a channel the application owns, and the worker answers through the server's verbs below.
 
-| Verb                                             | Returns                 | Final when             |
-| :----------------------------------------------- | :---------------------- | :--------------------- |
-| `ReplyVectored(request, status, headers, parts)` | `*Deferred[struct{}]`   | every part is sent     |
-| `ReplyBegin`, `ReplyAppend`, then `ReplyEnd`     | `*Deferred[struct{}]` ¹ | every part is sent     |
-| `RequestBodyChunk(request)`                      | `*Deferred[BodyChunk]`  | the next bytes arrived |
+| Verb                                             | Returns                | Final when             |
+| :----------------------------------------------- | :--------------------- | :--------------------- |
+| `ReplyVectored(request, status, headers, parts)` | `*Deferred[struct{}]`  | every part is sent     |
+| `ReplyBegin`, `ReplyAppend`, then `ReplyEnd`     | `*ReplyStream` ¹       | every part is sent     |
+| `RequestBodyChunk(request)`                      | `*Deferred[BodyChunk]` | the next bytes arrived |
 
 > ¹ From `ReplyBegin`, the other two answering an `error`.
 
@@ -196,7 +196,7 @@ for request := range handed {
 ```
 
 `ReplyVectored` concatenates `BytesPart`, `MemoryPart`, `PathPart` and `FilePart` parts into one body, as the [C rules](../c/README.md#files--streams) describe.
-A memory part stays pinned and unchanged until the `Deferred` of `ReplyVectored`, or of `ReplyBegin` for an appended one, is final.
+A memory part stays pinned and unchanged until the `Deferred` of `ReplyVectored`, or the `ReplyStream` for an appended one, is final.
 `Deferred.Status` polls, `Deferred.Wait` parks the goroutine in the library until the call is final, and `Deferred.Close` waits and drops it.
 A `Deferred` dropped without either is released by the collector once final, and a refusal comes back as the error beside a nil `Deferred`.
 
@@ -206,24 +206,25 @@ Send a reply of unknown length row by row, as a chunked stream:
 
 ```go
 func sendRows(server *ucall.Server, request *ucall.Request, rows []string) error {
-	sent, err := server.ReplyBegin(request, ucall.HTTPStatusOK, []string{"content-type: text/csv"})
+	stream, err := server.ReplyBegin(request, ucall.HTTPStatusOK, []string{"content-type: text/csv"})
 	if err != nil {
 		return err
 	}
 	for _, row := range rows {
-		if err := server.ReplyAppend(request, []ucall.ReplyPart{ucall.BytesPart([]byte(row))}); err != nil {
+		if err := server.ReplyAppend(stream, []ucall.ReplyPart{ucall.BytesPart([]byte(row))}); err != nil {
 			return err
 		}
 	}
-	if err := server.ReplyEnd(request); err != nil {
+	if err := server.ReplyEnd(stream); err != nil {
 		return err
 	}
-	_, err = sent.Wait()
+	_, err = stream.Wait()
 	return err
 }
 ```
 
-`ReplyAppend` refuses with `StatusWouldBlock` while the peer lags behind, and the `Deferred` of `ReplyBegin` turns final once the last part is sent or the stream was cut.
+`ReplyBegin` moves the request into a `ReplyStream`, which `ReplyAppend` borrows and `ReplyEnd` consumes, and a refused begin leaves the request with the caller.
+`ReplyAppend` refuses with `StatusWouldBlock` while the peer lags behind, and the stream's `Status`, `Wait` and `Close` read it as a `Deferred`'s do, final once the last part is sent or the stream was cut.
 
 ### Streaming an Upload
 
@@ -265,8 +266,7 @@ if err != nil {
 }
 batching := ucall.Batching{MinSize: 16, MaxSize: 64, MaxLatency: 2 * time.Millisecond}
 infer, err := server.AddHTTPPooledBatchEndpoint("/infer", ucall.VerbPost, batching, func(server *ucall.Server, batch ucall.Batch) {
-	for index := range batch.Len() {
-		request := batch.Take(index)
+	for request := range batch.Requests() {
 		body, err := server.RequestBody(request)
 		if err != nil {
 			_ = server.ReplyError(request, ucall.HTTPStatusBadRequest, err.Error())
@@ -291,7 +291,7 @@ for _, poll := range []func() error{func() error { return server.TakeCalls(0) },
 
 `Batching` holds `MinSize`, `MaxSize` and `MaxLatency`, which dispatch as the [C rules](../c/README.md#batches) describe.
 The handler runs on the goroutine inside `Server.TakePooledBatch` or `Server.TakePooledBatches`, one more locked goroutine beside the loops', never on an event loop.
-A `Batch` holds its requests in arrival order, and `Take` hands one over, to be replied to then or later from any goroutine.
+A `Batch` holds its requests in arrival order, and one pass over `Requests` hands each over once, to be replied to then or later from any goroutine.
 `Server.AddHTTPLocalBatchEndpoint` takes the same handler and `Batching`, but each event loop fires its own batches inside `TakeCall` or `TakeCalls`, and its `BatchEndpoint` handle only counts.
 
 ## Calling
@@ -356,7 +356,7 @@ if err != nil {
 defer response.Close()
 receivedBytes := 0
 for {
-	chunk, err := response.BodyChunk()
+	chunk, err := client.ResponseBodyChunk(response)
 	if errors.Is(err, ucall.StatusWouldBlock) {
 		_, _ = client.TakeCompleted(nil, time.Millisecond)
 		continue
@@ -371,7 +371,7 @@ for {
 }
 ```
 
-A call whose `BodyDelivery` is `BodyStreamed` is pulled through `Response.BodyChunk`, while `Response.Body` reads empty.
+A call whose `BodyDelivery` is `BodyStreamed` is pulled through `Client.ResponseBodyChunk`, while `Response.Body` reads empty.
 A pull never waits: with nothing decoded yet it fails with `StatusWouldBlock`, and an empty `TakeCompleted` advances the client.
 Close the response early to close its connection, as the [C rules](../c/README.md#streamed-response-bodies) describe.
 

@@ -19,7 +19,6 @@ use core::ptr;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::borrow::Cow;
-use std::thread::{self, ThreadId};
 
 use crate::server::Server;
 use crate::types::{
@@ -224,7 +223,7 @@ pub struct ClientCallOptions {
     pub key_exchange: KeyExchange,
     /// When the call completes: once the whole response is buffered, or with
     /// [`BodyDelivery::Streamed`] once its head arrived, the body pulled through
-    /// [`Response::body_chunk`] past `max_response_bytes`. Redirects stay buffered.
+    /// [`Client::response_body_chunk`] past `max_response_bytes`. Redirects stay buffered.
     pub body_delivery: BodyDelivery,
 }
 
@@ -471,12 +470,7 @@ impl<'handlers> Client<'handlers> {
         call.request = None;
         self.free.push(index);
         let response = match check(raw.outcome) {
-            Ok(()) if !raw.response.is_null() => Ok(Response {
-                raw: raw.response,
-                client: self.core.raw,
-                owner: thread::current().id(),
-                bound: self.core.bound,
-            }),
+            Ok(()) if !raw.response.is_null() => Ok(Response { raw: raw.response }),
             Ok(()) => Err(fail(Status::Internal, "a successful call completed without a response")),
             Err(error) => {
                 unsafe { ucall_client_response_free(raw.response) };
@@ -556,6 +550,22 @@ impl<'handlers> Client<'handlers> {
     ) -> Result<Response> {
         self.call(ClientCall::patch(url, body))
     }
+
+    /// Pulls the body bytes of `response` decoded since its last pull, empty once the body ended.
+    ///
+    /// The pull is a future, whose every poll pulls once and, while nothing was decoded, advances a
+    /// client with its own queue and yields, or is waited for through [`ResponseBodyChunk::wait`],
+    /// which advances the client until the bytes arrive. Every response of a
+    /// [`BodyDelivery::Streamed`] call is pulled to its end or dropped, since its connection holds
+    /// no other call meanwhile; dropping it early closes that connection and fails the calls
+    /// pipelined behind it with [`Status::ConnectionClosed`]. A body cut short fails with
+    /// [`Status::ConnectionClosed`], a malformed one with [`Status::Malformed`], and a buffered
+    /// response with [`Status::InvalidArgument`]. A client bound to a server advances only as that
+    /// server's loop polls, so a wait finding nothing there fails with [`Status::WouldBlock`]
+    /// instead, to be pulled again after the next [`Server::take_call`].
+    pub fn response_body_chunk<'r>(&'r self, response: &'r mut Response) -> ResponseBodyChunk<'r> {
+        ResponseBodyChunk { client: &self.core, response: Some(response) }
+    }
 }
 
 /// One finished call: the context it was submitted with, and its response or failure.
@@ -577,7 +587,7 @@ impl Default for Completed {
 ///
 /// It owns its received bytes, so it stays readable after its [`Client`] is dropped and may move
 /// to another thread. A response of a [`BodyDelivery::Streamed`] call is pulled through
-/// [`Response::body_chunk`] on its client's thread instead.
+/// [`Client::response_body_chunk`] instead.
 ///
 /// ```
 /// use ucall::*;
@@ -613,12 +623,6 @@ impl Default for Completed {
 /// ```
 pub struct Response {
     raw: ucall_received_http_response_t,
-    // A pull never reads through the client, which only its owner advances, and only while a
-    // body still arrives, which a freed client has ended.
-    client: ucall_client_t,
-    owner: ThreadId,
-    // A server's event loop advances a bound client, so a pull finding nothing returns to it.
-    bound: bool,
 }
 
 // The library reads a response without its client, and one thread at a time uses it.
@@ -631,7 +635,7 @@ impl Response {
     }
 
     /// The response body, decoded from chunked framing if it arrived that way; a streamed call,
-    /// whose body [`Response::body_chunk`] pulls, fails with [`Status::InvalidArgument`].
+    /// whose body [`Client::response_body_chunk`] pulls, fails with [`Status::InvalidArgument`].
     pub fn body(&self) -> Result<&[u8]> {
         let mut body = view(&[]);
         let mut outcome = ucall_outcome_t::default();
@@ -672,83 +676,28 @@ impl Response {
             check(outcome).ok().map(|()| unsafe { (viewed(name), viewed(value)) })
         })
     }
-
-    /// Pulls the body bytes decoded since the last pull, advancing the client until they arrive;
-    /// empty once the body ended.
-    ///
-    /// Every response of a [`BodyDelivery::Streamed`] call is pulled to its end or dropped, since
-    /// its connection holds no other call meanwhile; dropping it early closes that connection and
-    /// fails the calls pipelined behind it with [`Status::ConnectionClosed`]. A body cut short
-    /// fails with [`Status::ConnectionClosed`], a malformed one with [`Status::Malformed`], a
-    /// buffered response or a thread other than the client's with [`Status::InvalidArgument`]. A
-    /// client bound to a server advances only as that server's loop polls, so a pull finding
-    /// nothing there fails with [`Status::WouldBlock`] instead, to be pulled again after the next
-    /// [`Server::take_call`].
-    pub fn body_chunk(&mut self) -> Result<&[u8]> {
-        if thread::current().id() != self.owner {
-            return Err(fail(Status::InvalidArgument, "a streamed response pulls on its client's thread"));
-        }
-        let mut data = view(&[]);
-        let mut outcome = ucall_outcome_t::default();
-        let mut arguments = ucall_client_response_body_chunk_t {
-            client: self.client,
-            outcome: ptr::addr_of_mut!(outcome),
-            response: self.raw,
-            data: ptr::addr_of_mut!(data),
-        };
-        let (mut count, mut advanced) = (0, ucall_outcome_t::default());
-        let mut advance = ucall_client_take_completed_t {
-            client: self.client,
-            outcome: ptr::addr_of_mut!(advanced),
-            calls: ptr::null_mut(),
-            capacity: 0,
-            count: &mut count,
-            timeout_microseconds: 0,
-        };
-        loop {
-            unsafe { ucall_client_response_body_chunk(&mut arguments) };
-            match check(outcome) {
-                Err(error) if error.status == Status::WouldBlock && !self.bound => {
-                    unsafe { ucall_client_take_completed(&mut advance) };
-                    check(advanced)?;
-                }
-                pulled => return pulled.map(|()| unsafe { viewed(data) }),
-            }
-        }
-    }
-
-    /// Pulls the body bytes decoded since the last pull as a future for async code, answering
-    /// what [`Response::body_chunk`] answers without spinning the thread that awaits it.
-    ///
-    /// Every poll pulls once and, while nothing was decoded, advances a client with its own queue
-    /// and yields to the executor.
-    pub fn next_body_chunk(&mut self) -> ResponseBodyChunk<'_> {
-        ResponseBodyChunk { response: Some(self) }
-    }
 }
 
-/// A pull of a response's next body bytes being awaited, from [`Response::next_body_chunk`].
-#[must_use = "a body pull does nothing unless polled"]
+/// A pull of a response's next body bytes, from [`Client::response_body_chunk`], awaited or waited
+/// for on the client's thread.
+#[must_use = "a body pull does nothing unless awaited or waited for"]
 pub struct ResponseBodyChunk<'r> {
+    // Borrowed, so the pull stays on the client's thread, the only one advancing its queue.
+    client: &'r ClientCore<'r>,
     // Let go once a pull finished, as another pull would free the bytes that one handed out.
     response: Option<&'r mut Response>,
 }
 
-impl<'r> Future for ResponseBodyChunk<'r> {
-    type Output = Result<&'r [u8]>;
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let pull = self.get_mut();
-        let Some(response) = pull.response.as_deref() else {
+impl<'r> ResponseBodyChunk<'r> {
+    /// Pulls once and, while nothing was decoded, advances a client with its own queue.
+    fn pull(&mut self) -> Poll<Result<&'r [u8]>> {
+        let Some(response) = self.response.as_deref() else {
             return Poll::Ready(Err(fail(Status::InvalidArgument, "the pull already finished")));
         };
-        if thread::current().id() != response.owner {
-            return Poll::Ready(Err(fail(Status::InvalidArgument, "a streamed response pulls on its client's thread")));
-        }
         let mut data = view(&[]);
         let mut outcome = ucall_outcome_t::default();
         let mut arguments = ucall_client_response_body_chunk_t {
-            client: response.client,
+            client: self.client.raw,
             outcome: &mut outcome,
             response: response.raw,
             data: &mut data,
@@ -756,17 +705,17 @@ impl<'r> Future for ResponseBodyChunk<'r> {
         unsafe { ucall_client_response_body_chunk(&mut arguments) };
         match check(outcome) {
             Err(error) if error.status == Status::WouldBlock => {}
-            // The bytes live in the response this future refers to for `'r`, until its next pull.
+            // The bytes live in the response this pull refers to for `'r`, until its next pull.
             pulled => {
-                pull.response = None;
+                self.response = None;
                 return Poll::Ready(pulled.map(|()| unsafe { viewed(data) }));
             }
         }
-        if !response.bound {
+        if !self.client.bound {
             let (mut count, mut advanced) = (0, ucall_outcome_t::default());
             let mut advance = ucall_client_take_completed_t {
-                client: response.client,
-                outcome: ptr::addr_of_mut!(advanced),
+                client: self.client.raw,
+                outcome: &mut advanced,
                 calls: ptr::null_mut(),
                 capacity: 0,
                 count: &mut count,
@@ -777,8 +726,33 @@ impl<'r> Future for ResponseBodyChunk<'r> {
                 return Poll::Ready(Err(error));
             }
         }
-        context.waker().wake_by_ref();
         Poll::Pending
+    }
+
+    /// Blocks this thread until the bytes arrived, answering what awaiting the pull answers; a
+    /// client bound to a server fails with [`Status::WouldBlock`] instead of waiting for its loop.
+    pub fn wait(mut self) -> Result<&'r [u8]> {
+        loop {
+            match self.pull() {
+                Poll::Ready(pulled) => return pulled,
+                Poll::Pending if self.client.bound => {
+                    return Err(fail(Status::WouldBlock, "a bound client receives as its server's loop polls"));
+                }
+                Poll::Pending => {}
+            }
+        }
+    }
+}
+
+impl<'r> Future for ResponseBodyChunk<'r> {
+    type Output = Result<&'r [u8]>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let pulled = self.get_mut().pull();
+        if pulled.is_pending() {
+            context.waker().wake_by_ref();
+        }
+        pulled
     }
 }
 
@@ -823,7 +797,7 @@ mod tests {
             assert_eq!(response.body().unwrap_err().status, Status::InvalidArgument);
             let mut pulled = Vec::new();
             loop {
-                let chunk = response.body_chunk().unwrap();
+                let chunk = client.response_body_chunk(&mut response).wait().unwrap();
                 if chunk.is_empty() {
                     break;
                 }
@@ -834,7 +808,7 @@ mod tests {
             let mut response = client.call(streamed.clone()).unwrap();
             pulled.clear();
             loop {
-                let chunk = block_on(response.next_body_chunk()).unwrap();
+                let chunk = block_on(client.response_body_chunk(&mut response)).unwrap();
                 if chunk.is_empty() {
                     break;
                 }
@@ -846,12 +820,13 @@ mod tests {
             streamed.url = format!("http://{address}/empty").into();
             let mut empty = client.call(streamed.clone()).unwrap();
             assert_eq!(empty.status_code(), HTTPStatus::NO_CONTENT);
-            assert_eq!(empty.body_chunk().unwrap(), b"");
+            assert_eq!(client.response_body_chunk(&mut empty).wait().unwrap(), b"");
             let mut buffered = client.get(format!("http://{address}/empty")).unwrap();
-            assert_eq!(buffered.body_chunk().unwrap_err().status, Status::InvalidArgument);
-            let mut moved = client.call(streamed).unwrap();
-            let elsewhere = std::thread::spawn(move || moved.body_chunk().map(<[u8]>::len).unwrap_err().status);
-            assert_eq!(elsewhere.join().unwrap(), Status::InvalidArgument);
+            assert_eq!(client.response_body_chunk(&mut buffered).wait().unwrap_err().status, Status::InvalidArgument);
+            // The pull goes through the client, so a response that crossed threads still pulls.
+            let moved = client.call(streamed).unwrap();
+            let mut returned = std::thread::spawn(move || moved).join().unwrap();
+            assert_eq!(client.response_body_chunk(&mut returned).wait().unwrap(), b"");
         });
     }
 

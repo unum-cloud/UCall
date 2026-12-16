@@ -37,7 +37,7 @@ def say_hello(server: Server, var request: Request):
         var greeting = List[Byte](capacity=64)
         greeting.extend("Hello, ".as_bytes())
         greeting.extend(server.request_path_parameter(request, "name"))  # copied, as the reply takes the request
-        server.reply_content(request^, HTTPStatus.OK, greeting)
+        server.reply_content(request, HTTPStatus.OK, greeting)
     except error:
         print(error)
 
@@ -79,14 +79,14 @@ def listing(server: Server, var request: Request):
     try:
         var user = String(unsafe_from_utf8=server.request_path_parameter(request, "user"))
         var path = String(unsafe_from_utf8=server.request_path_parameter(request, "path"))
-        server.reply_content(request^, HTTPStatus.OK, String(user, ":", path).as_bytes())
+        server.reply_content(request, HTTPStatus.OK, String(user, ":", path).as_bytes())
     except error:
         print(error)
 
 
 def anything(server: Server, var request: Request):
     try:
-        server.reply_error(request^, HTTPStatus.NOT_IMPLEMENTED, "not served")
+        server.reply_error(request, HTTPStatus.NOT_IMPLEMENTED, "not served")
     except error:
         print(error)
 
@@ -128,16 +128,16 @@ def greet(server: Server, var request: Request):
         var agent = server.request_header(request, "user-agent")   # case-insensitive
         var name = server.request_path_parameter(request, "name")  # case-sensitive
         if len(name) == 0:
-            server.reply_error(request^, HTTPStatus.BAD_REQUEST, "no name")
+            server.reply_error(request, HTTPStatus.BAD_REQUEST, "no name")
             return
-        server.reply_content(request^, HTTPStatus.OK, [BytesView.of("content-type: text/plain")], "Hello!".as_bytes())
+        server.reply_content(request, HTTPStatus.OK, [BytesView.of("content-type: text/plain")], "Hello!".as_bytes())
     except error:
         print(error)  # `NOT_FOUND` for a header or capture the request lacks
 ```
 
 Every read points into the received bytes with the request's origin.
 `request_fields_count` and `request_field` walk every header line in arrival order, `request_path_segments_count` and `request_path_segment` walk the path, `request_parts_count` and `request_part` walk a `multipart/form-data` body, and `request_peer` reports the interface, the authenticated Noise key and the socket address.
-A `Request` is a move-only handle with its server's identity, kept anywhere and dropped freely, and `reply_content`, `reply_error`, `reply_vectored` and `reply_end` take it.
+A `Request` is a move-only handle with its server's identity, kept anywhere and dropped freely, and `reply_content`, `reply_error` and `reply_vectored` take it, while a refused reply leaves it with the caller for another.
 One nobody answers is answered 504 at `ServerOptions.reply_timeout_microseconds`, and `release` answers 500 sooner, as the [C rules](../c/README.md#requests) describe.
 Handlers never raise, so each catches its own errors.
 
@@ -171,9 +171,9 @@ def store(server: Server, var upload: Request, event_loop: Int) raises Error:
         received_bytes += len(chunk)
     var total = String(received_bytes)
     var sent = Deferred(server)
-    server.reply_begin(upload, HTTPStatus.OK, [BytesView.of("content-type: text/plain")], sent)
-    server.reply_append(upload, [ReplyPart.bytes(total.as_bytes())])
-    server.reply_end(upload^)
+    var stream = server.reply_begin(upload, HTTPStatus.OK, [BytesView.of("content-type: text/plain")], sent)
+    server.reply_append(stream, [ReplyPart.bytes(total.as_bytes())])
+    server.reply_end(stream^)
     while sent.status() == Status.DEFERRED:
         _ = server.take_call(event_loop, 1_000)  # and sends the stream
     sent.wait()
@@ -202,7 +202,7 @@ Mojo copies a returned value, so no verb hands one out.
 Each yields to Mojo's runtime under `await`, and `wait` blocks; both raise the failure, and a pull hands out the bytes, valid until the next pull.
 The thread polling a loop finishes that loop's pulls and sends, so there it polls until `status` reads final, as `store` does, rather than waiting or dropping an unfinished slot, both of which wait.
 
-`reply_begin` opens a body that `reply_append` extends and `reply_end` ends, and its slot stays `DEFERRED` until every part was sent.
+`reply_begin` moves the request into a `ReplyStream`, whose body `reply_append` extends and `reply_end` ends, consuming the stream, and its slot stays `DEFERRED` until every part was sent.
 `reply_vectored` sends `ReplyPart.bytes`, `ReplyPart.memory`, `ReplyPart.file` and `ReplyPart.path` parts in one reply, and `ReplyPart.file` takes a `FileRange` of a regular file the caller keeps open until the reply is final.
 Streams, parts and pulls follow the [C rules](../c/README.md#files--streams).
 
@@ -215,7 +215,7 @@ def score(server: Server, var batch: Batch):
     for var request in batch^:
         try:
             var length = String(len(server.request_body(request)))
-            server.reply_content(request^, HTTPStatus.OK, length.as_bytes())
+            server.reply_content(request, HTTPStatus.OK, length.as_bytes())
         except error:
             print(error)
 
@@ -261,12 +261,12 @@ def main() raises:
 
     for index in range(8):
         client.submit(ClientCall.post("http://127.0.0.1:8545/echo", "ping".as_bytes()), UInt64(index))
-    var completed = List[Completed]()
+    var completed = [Completed() for _ in range(8)]  # sized once, refilled by every take
     var remaining = 8
     while remaining > 0:
-        client.take_completed(completed, timeout_microseconds=1_000_000)
-        for position in range(len(completed)):
-            ref done = completed[position]  # `Completed` is not `Copyable`, so it is read in place
+        var finished = client.take_completed(completed, timeout_microseconds=1_000_000)
+        for position in range(len(finished)):
+            ref done = finished[position]  # read in place, or kept with `done.response.take()`
             if done.error:
                 print(done.context, "failed:", done.error.value())
             else:
@@ -274,7 +274,7 @@ def main() raises:
             remaining -= 1
 ```
 
-`submit` admits a call without driving the network, `take_completed` drives every admitted call and hands back what finished, and `call`, with `get`, `post`, `put`, `delete` and `patch`, submits one and polls until its own response arrives.
+`submit` admits a call without driving the network, `take_completed` drives every admitted call and refills the caller's slots with what finished, freeing what they held, and `call`, with `get`, `post`, `put`, `delete` and `patch`, submits one and polls until its own response arrives, leaving the others for `take_completed`.
 A client owns every input until its call completes, in slots sized once by the resolved call budget, and a `Response` stays readable after its client is dropped.
 `Client(server, options, event_loop=0)` binds the client to a server's event loop instead, so that loop's `take_call` drives both on the thread polling it.
 
@@ -289,14 +289,14 @@ def download(mut client: Client) raises:
     var response = client.call(call^)
     var received_bytes = 0
     while True:
-        var chunk = response.body_chunk()
+        var chunk = client.response_body_chunk(response)
         if len(chunk) == 0:
             break
         received_bytes += len(chunk)
 ```
 
-A call whose `ClientCallOptions.body_delivery` is `BodyDelivery.STREAMED` is pulled through `Response.body_chunk`, while `Response.body` raises `INVALID_ARGUMENT`.
-`body_chunk` advances the client while nothing was decoded, and on a client bound to a server it raises `WOULD_BLOCK`, to be pulled again after the next `take_call`.
+A call whose `ClientCallOptions.body_delivery` is `BodyDelivery.STREAMED` is pulled through `Client.response_body_chunk`, while `Response.body` raises `INVALID_ARGUMENT`.
+`response_body_chunk` advances the client while nothing was decoded, and on a client bound to a server it raises `WOULD_BLOCK`, to be pulled again after the next `take_call`.
 Drop the response early to close its connection, as the [C rules](../c/README.md#streamed-response-bodies) describe.
 
 ## Noise Keys

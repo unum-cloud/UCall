@@ -171,11 +171,11 @@ async def serve(server: ucall.Server, event_loop: int):
 
 Each pool worker runs `asyncio.run(serve(server, loop))` for its loop in place of `server.take_calls(loop)`, and these verbs answer what the coroutines await.
 
-| Verb                                              | Returns              | Final when         |
-| :------------------------------------------------ | :------------------- | :----------------- |
-| `reply_vectored(request, parts, status, headers)` | a `ucall.Deferred`   | every part is sent |
-| `reply_begin`, `reply_append`, then `reply_end`   | a `ucall.Deferred` ¹ | every part is sent |
-| `request_body_chunks(request)`                    | `memoryview`s ²      | the body ended     |
+| Verb                                              | Returns                 | Final when         |
+| :------------------------------------------------ | :---------------------- | :----------------- |
+| `reply_vectored(request, parts, status, headers)` | a `ucall.Deferred`      | every part is sent |
+| `reply_begin`, `reply_append`, then `reply_end`   | a `ucall.ReplyStream` ¹ | every part is sent |
+| `request_body_chunks(request)`                    | `memoryview`s ²         | the body ended     |
 
 > ¹ From `reply_begin`, the other two answering None.
 > ² Through an async iterator, or an iterator on any other thread.
@@ -209,14 +209,16 @@ Send a reply of unknown length row by row, as a stream:
 
 ```python
 async def send_rows(server: ucall.Server, request: ucall.Request, rows):
-    sent = server.reply_begin(request, headers=("content-type: text/csv",))
+    stream = server.reply_begin(request, headers=("content-type: text/csv",))
     for row in rows:
-        server.reply_append(request, [row.encode()])
-    server.reply_end(request)
-    await sent
+        server.reply_append(stream, [row.encode()])
+    server.reply_end(stream)
+    await stream
 ```
 
-`reply_append` raises `ucall.Error` with `Status.WOULD_BLOCK` while the peer lags behind, and its `Memory` and `File` parts stay alive with the `Deferred` of `reply_begin`.
+`reply_begin` moves the request into a `ucall.ReplyStream`, which `reply_append` borrows and `reply_end` consumes, and a refused begin leaves the request for another reply.
+The stream is awaited, waited on and read like a `Deferred`.
+`reply_append` raises `ucall.Error` with `Status.WOULD_BLOCK` while the peer lags behind, and its `Memory` and `File` parts stay alive with the stream.
 
 ### Streaming an Upload
 
@@ -332,11 +334,11 @@ Download a body larger than the client buffers by writing it to a file chunk by 
 ```python
 response = client.get(f"{base}/dataset.bin", body_delivery=ucall.BodyDelivery.STREAMED)
 with open("dataset.bin", "wb") as file:
-    for chunk in response.body_chunks():  # or: async for chunk in response.body_chunks()
+    for chunk in client.response_body_chunks(response):  # or: async for chunk in ...
         file.write(chunk)
 ```
 
-A call with `body_delivery=ucall.BodyDelivery.STREAMED`, on `submit`, `request` and every verb, is pulled through `response.body_chunks()`, while `response.body` raises `Status.INVALID_ARGUMENT`.
+A call with `body_delivery=ucall.BodyDelivery.STREAMED`, on `submit`, `request` and every verb, is pulled through `client.response_body_chunks(response)`, while `response.body` raises `Status.INVALID_ARGUMENT`.
 Each chunk is a `memoryview` valid until the next pull: `for` advances the client while nothing was decoded, and `async for` advances it between the loop's other tasks.
 A client bound to a server raises `Status.WOULD_BLOCK` from `for` and its blocking verbs, so it calls through `submit` and `take_completed`, as the [C rules](../c/README.md#streamed-response-bodies) describe.
 
@@ -441,6 +443,6 @@ A blocking `wait()`, a `for` over body chunks, or dropping a pending `Deferred` 
 - __Verbs mirror the C layer.__
   Reads and replies are `Server` verbs named after their C verbs, taking a `Request` handle that carries no release logic: a reply consumes it, its loop answers a forgotten one 504 at the deadline, views over its bytes pin it until released, and a `Response` frees itself.
 - __Deferred replies are awaited.__
-  Only `reply_vectored` and `reply_begin` answer a `Deferred`, which a coroutine awaits between polling rounds, re-polling once per turn of the running loop, while `wait()` blocks another thread and releasing an unfinished one waits.
+  Only `reply_vectored` and `reply_begin` answer an awaitable, a `Deferred` or a `ReplyStream`, which a coroutine awaits between polling rounds, re-polling once per turn of the running loop, while `wait()` blocks another thread and releasing an unfinished one waits.
 - __Exceptions never stop a loop.__
   An exception inside a handler or an authorizer reaches `sys.unraisablehook`, and the binding keeps no global state beyond imported helpers.

@@ -1,10 +1,10 @@
 """The HTTP client: calls submitted without driving the network, polled to completion on one thread.
 
 A `Client` owns every input the library reads until a call completes, in slots sized once by the
-resolved call budget, so polling allocates nothing past the first growth of the caller's list.
-`submit` admits a call, `take_completed` drives the network and hands back what finished, and
-`call` does both until its own response arrives, keeping other calls' completions for the next
-`take_completed`. A `Response` owns its received bytes and stays readable after its client is gone.
+resolved call budget, so polling allocates nothing. `submit` admits a call, `take_completed` drives
+the network and refills the caller's storage with what finished, and `call` does both until its own
+response arrives, while the library keeps other calls' completions for the next `take_completed`.
+A `Response` owns its received bytes and stays readable after its client is gone.
 
 File: mojo/ucall/client.mojo
 Author: Ash Vardanian
@@ -48,6 +48,8 @@ comptime ClientCallEntry = Entry[ClientCallArguments]
 """`ucall_client_call`, named apart from the `ClientCall` it submits."""
 comptime ClientTakeCompleted = Entry[ClientTakeCompletedArguments]
 """`ucall_client_take_completed`."""
+comptime ClientTakeCompletedCall = Entry[ClientTakeCompletedCallArguments]
+"""`ucall_client_take_completed_call`."""
 comptime ClientResponseHeader = Entry[ClientResponseHeaderArguments]
 """`ucall_client_response_header`."""
 comptime ClientResponseFieldsCount = def(Address) thin abi("C") -> c_size_t
@@ -142,6 +144,17 @@ struct ClientTakeCompletedArguments(ImplicitlyCopyable):
     var calls: Pointer[CompletedCallArguments, MutUntrackedOrigin]
     var capacity: c_size_t
     var count: Pointer[c_size_t, MutUntrackedOrigin]
+    var timeout_microseconds: c_size_t
+
+
+@fieldwise_init
+struct ClientTakeCompletedCallArguments(ImplicitlyCopyable):
+    """`ucall_client_take_completed_call_t`, laid out as the ABI declares it."""
+
+    var client: Address
+    var outcome: Pointer[Outcome, MutUntrackedOrigin]
+    var context: Address
+    var call: Pointer[CompletedCallArguments, MutUntrackedOrigin]
     var timeout_microseconds: c_size_t
 
 
@@ -254,8 +267,8 @@ struct ClientCallOptions(Copyable, Defaultable, Movable):
     """The key exchange of the handshake, which the server must match."""
     var body_delivery: BodyDelivery
     """When the call completes: once the whole response is buffered, or with `STREAMED` once its head
-    arrived, the body pulled through `Response.body_chunk` past `max_response_bytes`. Redirects stay
-    buffered."""
+    arrived, the body pulled through `Client.response_body_chunk` past `max_response_bytes`. Redirects
+    stay buffered."""
 
     def __init__(out self):
         """Every default."""
@@ -320,8 +333,11 @@ struct _CallSlot(Copyable, Movable):
     var headers: List[BytesView[ImmUntrackedOrigin]]
 
 
-struct Completed(Movable):
-    """One finished call: the context it was submitted with, and its response or failure."""
+struct Completed(Defaultable, Movable):
+    """One finished call: the context it was submitted with, and its response or failure.
+
+    The default is an empty slot of the caller's storage, which `Client.take_completed` refills.
+    """
 
     var context: UInt64
     """The context passed to `Client.submit`."""
@@ -329,6 +345,10 @@ struct Completed(Movable):
     """The received response whatever its HTTP status, or `None` when none arrived."""
     var error: Optional[Error]
     """Why no response arrived, or `None` when one did."""
+
+    def __init__(out self):
+        """An empty slot, holding no response."""
+        self = Self(0, None, None)
 
     def __init__(out self, context: UInt64, var response: Optional[Response], error: Optional[Error]):
         self.context = context
@@ -363,10 +383,6 @@ struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
     """Slots holding no call."""
     var retrieved: List[CompletedCallArguments]
     """The library's completion records, one per slot."""
-    var kept: List[Completed]
-    """Completions `call` retrieved for other calls, handed out by the next `take_completed` first."""
-    var call_timeout_microseconds: Int
-    """The resolved time budget of one exchange, which `call` waits in."""
 
     def __init__(out self, library: Library, options: ClientOptions) raises Error:
         """Starts a client with a queue of its own; it holds no connection until a call is polled.
@@ -455,8 +471,6 @@ struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
             self.slots.append(_CallSlot(0, None, List[BytesView[ImmUntrackedOrigin]]()))
             self.free.append(capacity - 1 - index)
             self.retrieved.append(CompletedCallArguments(NULL_ADDRESS, Outcome(), NULL_ADDRESS))
-        self.kept = List[Completed](capacity=capacity)
-        self.call_timeout_microseconds = Int(resolved.call_timeout_microseconds)
 
     def __deinit__(deinit self):
         """Cancels the calls in flight and frees the client before the inputs they read.
@@ -525,8 +539,41 @@ struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
         """
         _ = self._admit(request^, context)
 
-    def _retrieve(mut self, capacity: Int, timeout_microseconds: Int) raises Error -> Int:
-        """Drives the library and retrieves up to `capacity` raw completions."""
+    def _complete(mut self, retrieved: CompletedCallArguments, symbol: StaticString) -> Completed:
+        """Frees the slot of a retrieved completion and lifts it into its safe form."""
+        var index = retrieved.context
+        self.slots[index].request = None
+        self.free.append(index)
+        var context = self.slots[index].context
+        if retrieved.outcome.status != c_int(0):
+            self.library.symbols().client_response_free(retrieved.response)
+            return Completed(context, None, self.library._error(retrieved.outcome, symbol))
+        return Completed(context, Response(self.library, retrieved.response), None)
+
+    def take_completed[
+        slots_origin: MutOrigin
+    ](mut self, completed: Span[Completed, slots_origin], timeout_microseconds: Int = 0) raises Error -> Span[
+        Completed, slots_origin
+    ]:
+        """Drives every admitted call on this thread and refills the caller's `completed` slots with
+        finished ones, waiting up to `timeout_microseconds` for the first. Calls `ucall_client_take_completed`.
+
+        Every slot is emptied first, which frees the responses left in it, so storage sized once is
+        refilled without allocating.
+
+        Args:
+            completed: The caller's slots, as many as one take hands back.
+            timeout_microseconds: The longest wait; zero performs one nonblocking round.
+
+        Returns:
+            The leading slots, now holding what finished, empty when nothing did in time. Read them in
+            place, or keep a response by moving it out with `.response.take()`.
+
+        Raises:
+            `Error` if the polling itself fails; a call's own failure arrives in its `Completed`.
+        """
+        for position in range(len(completed)):
+            completed[position] = Completed()
         var count = stack_allocation[1, c_size_t]().unsafe_origin_cast[MutAnyOrigin]()
         count[unsafe_offset=0] = c_size_t(0)
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
@@ -535,52 +582,22 @@ struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
                 self.handle,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 self.retrieved.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
-                c_size_t(min(capacity, len(self.retrieved))),
+                c_size_t(min(len(completed), len(self.retrieved))),
                 count.unsafe_origin_cast[MutUntrackedOrigin](),
                 c_size_t(timeout_microseconds),
             ),
             self.library.symbols().client_take_completed,
         )
         self.library._check(outcome[unsafe_offset=0], "ucall_client_take_completed")
-        return Int(count[unsafe_offset=0])
-
-    def _complete(mut self, position: Int) -> Completed:
-        """Frees the slot of a retrieved completion and lifts it into its safe form."""
-        var retrieved = Pointer(to=self.retrieved[position]).unsafe_origin_cast[MutAnyOrigin]()[]
-        var index = retrieved.context
-        self.slots[index].request = None
-        self.free.append(index)
-        var context = self.slots[index].context
-        if retrieved.outcome.status != c_int(0):
-            self.library.symbols().client_response_free(retrieved.response)
-            return Completed(context, None, self.library._error(retrieved.outcome, "ucall_client_take_completed"))
-        return Completed(context, Response(self.library, retrieved.response, self.handle, Bool(self.server)), None)
-
-    def take_completed(mut self, mut completed: List[Completed], timeout_microseconds: Int = 0) raises Error:
-        """Drives every admitted call on this thread and refills `completed` with finished ones,
-        waiting up to `timeout_microseconds` for the first. Calls `ucall_client_take_completed`.
-
-        Completions kept by `call` come first, without waiting.
-
-        Args:
-            completed: Cleared, then filled with what finished, empty when nothing did in time.
-            timeout_microseconds: The longest wait; zero performs one nonblocking round.
-
-        Raises:
-            `Error` if the polling itself fails; a call's own failure arrives in its `Completed`.
-        """
-        completed.clear()
-        if len(self.kept) != 0:
-            while len(self.kept) != 0:
-                completed.append(self.kept.pop(0))
-            return
-        var count = self._retrieve(len(self.retrieved), timeout_microseconds)
-        for position in range(count):
-            completed.append(self._complete(position))
+        var taken = Int(count[unsafe_offset=0])
+        for position in range(taken):
+            var retrieved = Pointer(to=self.retrieved[position]).unsafe_origin_cast[MutAnyOrigin]()[]
+            completed[position] = self._complete(retrieved, "ucall_client_take_completed")
+        return completed[0:taken]
 
     def call(mut self, var request: ClientCall) raises Error -> Response:
-        """Submits `request` and polls until it finishes, keeping other calls' completions for the
-        next `take_completed`. Calls `ucall_client_call` and `ucall_client_take_completed`.
+        """Submits `request` and polls until it finishes, leaving other calls' completions queued for
+        the next `take_completed`. Calls `ucall_client_call` and `ucall_client_take_completed_call`.
 
         Returns:
             The response, whatever its HTTP status.
@@ -595,21 +612,23 @@ struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
                 "a client bound to a server advances only as its loop polls; use submit and take_completed",
             )
         var index = self._admit(request^, 0)
-        while True:
-            var count = self._retrieve(len(self.retrieved), self.call_timeout_microseconds)
-            var answer = Optional[Completed](None)
-            for position in range(count):
-                var mine = self.retrieved[position].context == index
-                var done = self._complete(position)
-                if mine:
-                    answer = done^
-                else:
-                    self.kept.append(done^)
-            if answer:
-                var done = answer.take()
-                if done.response:
-                    return done.response.take()
-                raise done.error.value()
+        var completion = stack_allocation[1, CompletedCallArguments]().unsafe_origin_cast[MutAnyOrigin]()
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        _cross(
+            ClientTakeCompletedCallArguments(
+                self.handle,
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                index,
+                completion.unsafe_origin_cast[MutUntrackedOrigin](),
+                c_size_t(0),
+            ),
+            self.library.symbols().client_take_completed_call,
+        )
+        self.library._check(outcome[unsafe_offset=0], "ucall_client_take_completed_call")
+        var done = self._complete(completion[unsafe_offset=0], "ucall_client_take_completed_call")
+        if done.response:
+            return done.response.take()
+        raise done.error.value()
 
     def get(mut self, url: String) raises Error -> Response:
         """Fetches `url` and polls until the response arrives."""
@@ -631,6 +650,59 @@ struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
         """Patches `url` with `body` and polls until the response arrives."""
         return self.call(ClientCall.patch(url, body))
 
+    def response_body_chunk(
+        mut self, mut response: Response
+    ) raises Error -> Span[Byte, ImmOrigin(origin_of(response))]:
+        """Pulls the body bytes of `response`, which this client received, decoded since the last pull,
+        advancing the client until they arrive; empty once the body ended.
+        Calls `ucall_client_response_body_chunk` and `ucall_client_take_completed`.
+
+        A client bound to a server advances only as that server's loop polls, so a pull finding
+        nothing there raises `WOULD_BLOCK`, to be pulled again after the next `take_call`. Every
+        response of a streamed call is pulled to its end or dropped, since its connection holds no
+        other call meanwhile; dropping it early closes that connection and fails the calls pipelined
+        behind it with `CONNECTION_CLOSED`.
+
+        Returns:
+            The bytes, valid until the next pull.
+
+        Raises:
+            `Error` with `CONNECTION_CLOSED` for a body cut short, `MALFORMED` for a malformed one, or
+            `INVALID_ARGUMENT` for a buffered response.
+        """
+        var data = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
+        var count = stack_allocation[1, c_size_t]().unsafe_origin_cast[MutAnyOrigin]()
+        var advanced = _outcome_in(stack_allocation[1, Outcome]())
+        var none = stack_allocation[1, CompletedCallArguments]().unsafe_origin_cast[MutUntrackedOrigin]()
+        while True:
+            _cross(
+                ClientResponseBodyChunkArguments(
+                    self.handle,
+                    outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                    response.handle,
+                    data.unsafe_origin_cast[MutUntrackedOrigin](),
+                ),
+                self.library.symbols().client_response_body_chunk,
+            )
+            if Status.of(outcome[unsafe_offset=0].status) != Status.WOULD_BLOCK or Bool(self.server):
+                break
+            # Nothing was decoded yet, so the client moves its bytes, retrieving no completion.
+            _cross(
+                ClientTakeCompletedArguments(
+                    self.handle,
+                    advanced.unsafe_origin_cast[MutUntrackedOrigin](),
+                    none,
+                    c_size_t(0),
+                    count.unsafe_origin_cast[MutUntrackedOrigin](),
+                    c_size_t(0),
+                ),
+                self.library.symbols().client_take_completed,
+            )
+            self.library._check(advanced[unsafe_offset=0], "ucall_client_take_completed")
+        self.library._check(outcome[unsafe_offset=0], "ucall_client_response_body_chunk")
+        return data[unsafe_offset=0].span[ImmOrigin(origin_of(response))]()
+
 
 # endregion Client
 
@@ -640,25 +712,18 @@ struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
 struct Response(Movable):
     """A received HTTP response, freed once dropped.
 
-    It owns its received bytes, so it stays readable after its client is dropped. A response of a
-    `BodyDelivery.STREAMED` call is pulled through `body_chunk` on its client's thread instead.
+    It owns its received bytes, so it stays readable after its client is dropped. The body of a
+    `BodyDelivery.STREAMED` call is pulled through `Client.response_body_chunk` instead.
     """
 
     var library: Library
     """The loaded library, held so the release can still reach `ucall_client_response_free`."""
     var handle: Address
     """The `ucall_received_http_response_t`."""
-    var client: Address
-    """The `ucall_client_t` it came from, which a pull never reads through and only advances while a
-    body still arrives, which a freed client has ended."""
-    var bound: Bool
-    """Whether a server's event loop advances that client, so a pull finding nothing returns to it."""
 
-    def __init__(out self, library: Library, handle: Address, client: Address, bound: Bool):
+    def __init__(out self, library: Library, handle: Address):
         self.library = library
         self.handle = handle
-        self.client = client
-        self.bound = bound
 
     def __deinit__(deinit self):
         """Frees the response. Calls `ucall_client_response_free`."""
@@ -735,57 +800,6 @@ struct Response(Movable):
             name[unsafe_offset=0].span[ImmOrigin(origin_of(self))](),
             value[unsafe_offset=0].span[ImmOrigin(origin_of(self))](),
         )
-
-    def body_chunk(ref self) raises Error -> Span[Byte, ImmOrigin(origin_of(self))]:
-        """Pulls the body bytes decoded since the last pull, advancing the client until they arrive;
-        empty once the body ended. Calls `ucall_client_response_body_chunk` and
-        `ucall_client_take_completed`.
-
-        Pull on the client's thread. A client bound to a server advances only as that server's loop
-        polls, so a pull finding nothing there raises `WOULD_BLOCK`, to be pulled again after the next
-        `take_call`. Every response of a streamed call is pulled to its end or dropped,
-        since its connection holds no other call meanwhile; dropping it early closes that connection
-        and fails the calls pipelined behind it with `CONNECTION_CLOSED`.
-
-        Returns:
-            The bytes, valid until the next pull.
-
-        Raises:
-            `Error` with `CONNECTION_CLOSED` for a body cut short, `MALFORMED` for a malformed one, or
-            `INVALID_ARGUMENT` for a buffered response.
-        """
-        var data = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
-        var outcome = _outcome_in(stack_allocation[1, Outcome]())
-        var count = stack_allocation[1, c_size_t]().unsafe_origin_cast[MutAnyOrigin]()
-        var advanced = _outcome_in(stack_allocation[1, Outcome]())
-        var none = stack_allocation[1, CompletedCallArguments]().unsafe_origin_cast[MutUntrackedOrigin]()
-        while True:
-            _cross(
-                ClientResponseBodyChunkArguments(
-                    self.client,
-                    outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                    self.handle,
-                    data.unsafe_origin_cast[MutUntrackedOrigin](),
-                ),
-                self.library.symbols().client_response_body_chunk,
-            )
-            if Status.of(outcome[unsafe_offset=0].status) != Status.WOULD_BLOCK or self.bound:
-                break
-            # Nothing was decoded yet, so the client moves its bytes, retrieving no completion.
-            _cross(
-                ClientTakeCompletedArguments(
-                    self.client,
-                    advanced.unsafe_origin_cast[MutUntrackedOrigin](),
-                    none,
-                    c_size_t(0),
-                    count.unsafe_origin_cast[MutUntrackedOrigin](),
-                    c_size_t(0),
-                ),
-                self.library.symbols().client_take_completed,
-            )
-            self.library._check(advanced[unsafe_offset=0], "ucall_client_take_completed")
-        self.library._check(outcome[unsafe_offset=0], "ucall_client_response_body_chunk")
-        return data[unsafe_offset=0].span[ImmOrigin(origin_of(self))]()
 
 
 # endregion Responses

@@ -206,7 +206,8 @@ class Verb(enum.IntEnum):
 
 class BodyDelivery(enum.IntEnum):
     """When a body is handed over: once it is buffered, or at headers time with the body pulled
-    through `Server.request_body_chunks` on a server and `Response.body_chunks` on a client.
+    through `Server.request_body_chunks` on a server and `Client.response_body_chunks` on a
+    client.
 
     Example:
       >>> @server.post("/upload", body_delivery=ucall.BodyDelivery.STREAMED)
@@ -615,6 +616,35 @@ class Deferred(Awaitable[None]):
 
         Example:
           >>> deferred.wait()
+        """
+    def __await__(self) -> Generator[Any]: ...
+
+class ReplyStream(Awaitable[None]):
+    r"""An open streamed reply, from `Server.reply_begin`, holding the request the begin moved in.
+
+    `Server.reply_append` borrows it and `Server.reply_end` consumes it. Its `status`, `wait()`
+    and `await` read the stream's outcome as a `Deferred`'s do, final once the last part is sent
+    after `reply_end`, or once a cut, the reply deadline or a stop ended it; it keeps the appended
+    `Memory` and `File` parts alive until then.
+
+    Example:
+      >>> stream = server.reply_begin(request, headers=("content-type: text/event-stream",))
+      >>> server.reply_append(stream, [b"data: 1\n\n"])
+      >>> server.reply_end(stream)
+      >>> await stream  # or, off the polling thread: stream.wait()
+    """
+    @property
+    def status(self) -> Status:
+        """The reply's outcome, read without waiting.
+
+        `Status.DEFERRED` while parts still send, then the final one.
+        """
+    def wait(self) -> None:
+        """Blocks until every part is sent, without the interpreter lock.
+
+        Raises:
+          Error: The reply failed, such as `Status.NOT_FOUND` for a missing file, which answered
+            404, or `Status.CONNECTION_CLOSED` for a peer that left.
         """
     def __await__(self) -> Generator[Any]: ...
 
@@ -1187,61 +1217,60 @@ class Server:
           >>> sent = server.reply_vectored(request, [b"--frame\r\n", ucall.Path(0, "intro.mp4")])
           >>> await sent  # or, off the polling thread: sent.wait()
         """
-    def reply_begin(self, request: Request, status: int = 200, headers: Sequence[str | bytes] = ()) -> Deferred:
+    def reply_begin(self, request: Request, status: int = 200, headers: Sequence[str | bytes] = ()) -> ReplyStream:
         r"""Answers the request with a body sent in parts, emitting the status line and headers now.
 
         The body is chunked for HTTP/1.1 peers, unless `headers` declare Content-Length, which the
-        parts must then sum to. `reply_append` queues the parts, and `reply_end` completes it.
+        parts must then sum to. The request moves into the returned stream, on which `reply_append`
+        queues the parts and `reply_end` completes it.
 
         Returns:
-          Deferred: The reply's outcome, final once its last part is sent after `reply_end`, or once
-            a cut, the reply deadline or a stop ended it; it keeps the appended `Memory` and `File`
-            parts alive until then.
+          ReplyStream: The open stream, final once its last part is sent after `reply_end`, or once
+            a cut, the reply deadline or a stop ended it.
 
         Raises:
           BufferError: A view over the request's bytes is still alive.
-          Error: A malformed header, a peer that left, which consumes the request, or a request
-            already answered, with `Status.ALREADY_EXISTS`.
+          Error: A malformed header, which leaves the request for another reply, a peer that left,
+            which consumes it, or a request already answered, with `Status.ALREADY_EXISTS`.
 
         Example:
-          >>> sent = server.reply_begin(request, headers=("content-type: text/event-stream",))
-          >>> server.reply_append(request, [b"data: 1\n\n"])
-          >>> server.reply_end(request)
-          >>> await sent
+          >>> stream = server.reply_begin(request, headers=("content-type: text/event-stream",))
+          >>> server.reply_append(stream, [b"data: 1\n\n"])
+          >>> server.reply_end(stream)
+          >>> await stream
         """
-    def reply_append(self, request: Request, parts: Sequence[Buffer | Memory | File | Path], /) -> None:
-        r"""Queues `parts` on a reply `reply_begin` opened, after the ones before, all of them or none.
+    def reply_append(self, stream: ReplyStream, parts: Sequence[Buffer | Memory | File | Path], /) -> None:
+        r"""Queues `parts` on a stream `reply_begin` opened, after the ones before, all of them or none.
 
         Bytes-like parts are copied before the call returns; `Memory` and `File` parts stay alive
-        with the `Deferred` of `reply_begin` until it is final.
+        with the stream until it is final.
 
         Raises:
           Error: `Status.WOULD_BLOCK` while the peer lags, to retry once it caught up, or
             `Status.CONNECTION_CLOSED` once it left; nothing was queued either way.
 
         Example:
-          >>> server.reply_append(request, [b"data: ", payload, b"\n\n"])
+          >>> server.reply_append(stream, [b"data: ", payload, b"\n\n"])
         """
-    def reply_end(self, request: Request, /) -> None:
-        """Completes a reply `reply_begin` opened, consuming the request whatever happens.
+    def reply_end(self, stream: ReplyStream, /) -> None:
+        """Completes a stream `reply_begin` opened, consuming it whatever happens.
 
-        The `Deferred` of `reply_begin` turns final once the last part is sent.
+        The stream turns final once the last part is sent.
 
         Raises:
           Error: The parts fell short of a declared Content-Length, with `Status.MALFORMED`,
-            or the request was already answered, with `Status.ALREADY_EXISTS`.
+            or the stream already ended, with `Status.UNINITIALIZED`.
 
         Example:
-          >>> server.reply_end(request)
+          >>> server.reply_end(stream)
         """
     def release(self, request: Request, /) -> None:
         """Answers 500 at once for a request never replied to, rather than at its reply deadline.
 
-        A reply `reply_begin` opened stays open, and `reply_end` still ends it.
-
         Raises:
           BufferError: A view over the request's bytes is still alive.
-          Error: The request was already answered, with `Status.ALREADY_EXISTS`.
+          Error: The request was already answered or moved into a `ReplyStream`, with
+            `Status.UNINITIALIZED`.
         """
     def run(self) -> None:
         """Serves a server of one event loop and no pooled batch endpoints on the calling thread.
@@ -1340,7 +1369,7 @@ class Response(Buffer):
     """One received HTTP response, which owns its bytes and outlives its client.
 
     `body` and the buffer protocol view the received bytes without a copy, and a streamed
-    call's body is pulled through `body_chunks` instead.
+    call's body is pulled through `Client.response_body_chunks` instead.
 
     Example:
       >>> response = client.post("http://127.0.0.1:8545/sum", json={"a": 1, "b": 2})
@@ -1377,43 +1406,17 @@ class Response(Buffer):
           >>> dict(client.get(url).fields())[b'content-type']
           b'text/plain'
         """
-    def body_chunks(self) -> ResponseBodyChunks:
-        """Iterates the body of a `BodyDelivery.STREAMED` call as it arrives, each chunk the bytes
-        decoded since the last pull.
-
-        Each chunk is a read-only memoryview valid until the next pull, which releases it. Pulls
-        run on the client's thread and advance the client while nothing was decoded; a client
-        bound to a server advances only as its loop polls, so there a pull finding nothing
-        raises `Status.WOULD_BLOCK`, and `async for` yields until it polled. Every streamed
-        response is pulled to its end or released, bodiless ones too, as its connection holds
-        no other call meanwhile; releasing it early closes that connection, failing the calls
-        pipelined behind it with `Status.CONNECTION_CLOSED`.
-
-        Returns:
-          ResponseBodyChunks: The iterator, ending once the body did.
-
-        Raises:
-          BufferError: From a pull, while a view derived from the last chunk is still alive.
-          Error: From a pull, `Status.CONNECTION_CLOSED` or `Status.MALFORMED` for a body cut short
-            or badly framed, or `Status.INVALID_ARGUMENT` for a buffered response or another
-            thread.
-
-        Example:
-          >>> response = client.get(url, body_delivery=ucall.BodyDelivery.STREAMED)
-          >>> for chunk in response.body_chunks():  # or: async for chunk in ...
-          ...     file.write(chunk)
-        """
     def __buffer__(self, flags: int, /) -> memoryview: ...
 
 class ResponseBodyChunks(Iterator[memoryview], AsyncIterator[memoryview]):
-    """The iterator `Response.body_chunks` returns, yielding memoryviews of a streamed body.
+    """The iterator `Client.response_body_chunks` returns, yielding memoryviews of a streamed body.
 
     `for` advances the client on this thread until bytes arrive, and `async for` returns a
     chunk already decoded at once and advances the client between the running loop's other
     tasks otherwise.
 
     Example:
-      >>> async for chunk in response.body_chunks():  # or: for chunk in response.body_chunks()
+      >>> async for chunk in client.response_body_chunks(response):  # or: for chunk in ...
       ...     digest.update(chunk)
     """
     def __iter__(self) -> ResponseBodyChunks: ...
@@ -1552,7 +1555,7 @@ class Client:
     ) -> Response:
         """Sends one exchange and waits for its response on this thread.
 
-        It polls in slices of 100 ms, checking for signals between them, and keeps every other
+        It polls in slices of 100 ms, checking for signals between them, and leaves every other
         call it finishes meanwhile for the next `take_completed`.
 
         Args:
@@ -1576,7 +1579,7 @@ class Client:
           max_retries (int, optional): Connection attempts before sending; 0 takes 3.
           max_redirects (int, optional): Redirect hops followed before failing; 0 takes 5.
           body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` completes once the head
-            arrived, the body pulled through `Response.body_chunks` past `max_response_bytes`.
+            arrived, the body pulled through `response_body_chunks` past `max_response_bytes`.
             Defaults to buffered.
 
         Returns:
@@ -1809,7 +1812,7 @@ class Client:
           max_retries (int, optional): Connection attempts before sending; 0 takes 3.
           max_redirects (int, optional): Redirect hops followed before failing; 0 takes 5.
           body_delivery (BodyDelivery, optional): `BodyDelivery.STREAMED` completes once the head
-            arrived, the body pulled through `Response.body_chunks` past `max_response_bytes`.
+            arrived, the body pulled through `response_body_chunks` past `max_response_bytes`.
             Defaults to buffered.
           context (object, optional): Anything, handed back as `Completed.context`.
 
@@ -1823,8 +1826,6 @@ class Client:
         """
     def take_completed(self, timeout_microseconds: int = 0, capacity: int = 64) -> list[Completed]:
         """Drives the client's I/O on this thread and returns the calls that finished.
-
-        Completions a blocking call retrieved for other calls come first, without driving any I/O.
 
         Args:
           timeout_microseconds (int, optional): The longest wait for the first, in microseconds;
@@ -1841,4 +1842,33 @@ class Client:
           >>> finished = []
           >>> while len(finished) != 4:
           ...     finished += client.take_completed(timeout_microseconds=1_000_000)
+        """
+    def response_body_chunks(self, response: Response, /) -> ResponseBodyChunks:
+        """Iterates the body of a `BodyDelivery.STREAMED` call as it arrives, each chunk the bytes
+        decoded since the last pull.
+
+        Each chunk is a read-only memoryview valid until the next pull, which releases it. Pulls
+        run on the client's thread and advance the client while nothing was decoded; a client
+        bound to a server advances only as its loop polls, so there a pull finding nothing
+        raises `Status.WOULD_BLOCK`, and `async for` yields until it polled. Every streamed
+        response is pulled to its end or released, bodiless ones too, as its connection holds
+        no other call meanwhile; releasing it early closes that connection, failing the calls
+        pipelined behind it with `Status.CONNECTION_CLOSED`.
+
+        Args:
+          response (Response): A response this client received.
+
+        Returns:
+          ResponseBodyChunks: The iterator, ending once the body did.
+
+        Raises:
+          BufferError: From a pull, while a view derived from the last chunk is still alive.
+          Error: From a pull, `Status.CONNECTION_CLOSED` or `Status.MALFORMED` for a body cut short
+            or badly framed, or `Status.INVALID_ARGUMENT` for a buffered response or another
+            thread.
+
+        Example:
+          >>> response = client.get(url, body_delivery=ucall.BodyDelivery.STREAMED)
+          >>> for chunk in client.response_body_chunks(response):  # or: async for chunk in ...
+          ...     file.write(chunk)
         """

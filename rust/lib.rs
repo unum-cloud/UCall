@@ -54,8 +54,8 @@ mod testing;
 pub use client::{Client, ClientCall, ClientCallOptions, ClientOptions, Completed, Response, ResponseBodyChunk};
 pub use server::{
     Batch, BatchEndpoint, BatchEndpointStatistics, Batching, EventLoopStatistics, FileRange, Interface,
-    LocalBatchEndpoint, Metrics, PathRange, Peer, PeerAddress, Polling, PooledBatchEndpoint, Reply, ReplyPart, Request,
-    RequestBodyChunk, RequestPart, SendPolicy, Server, ServerOptions,
+    LocalBatchEndpoint, Metrics, PathRange, Peer, PeerAddress, Polling, PooledBatchEndpoint, Refused, ReplyPart,
+    ReplyStream, Request, RequestBodyChunk, RequestPart, SendPolicy, Server, ServerOptions,
 };
 #[cfg(windows)]
 pub use types::CrtDescriptor;

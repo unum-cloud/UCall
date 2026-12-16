@@ -116,6 +116,7 @@ server.post("/orders/{order}", &order)?;
 ```
 
 `reply_content` and `reply_error` consume the request, so a request is answered at most once, and a body made of the request's bytes is assembled first, as `receipt` is above.
+A reply refused before it took the request answers `Err(Refused { error, request })`, handing the request back for another reply, and `?` passes the refusal on as its `Error`.
 A `Request` is a plain handle, `Send` and dropped freely, so a handler may hand it to another thread or task and return, and that one answers it through the server.
 A request nobody answers is answered 504 at `ServerOptions::reply_timeout`, `release` answers 500 at once, and a handler that panics aborts the process; the [C rules](../c/README.md#requests) cover the rest.
 
@@ -123,11 +124,11 @@ A request nobody answers is answered 504 at `ServerOptions::reply_timeout`, `rel
 
 A reply or a pull that finishes later takes the request like any other verb, and is awaited between polling rounds or waited for off the polling thread.
 
-| Verb                                                    | Returns                        | Final when                         |
-| :------------------------------------------------------ | :----------------------------- | :--------------------------------- |
-| `reply_vectored(request, status, headers, parts, into)` | `Ok(())` once queued ¹         | every part is sent                 |
-| `reply_begin(request, status, headers, into)`           | a `Reply` once the head left ² | the last part is sent              |
-| `request_body_chunk(&mut request)`                      | a `RequestBodyChunk` future ³  | an empty chunk once the body ended |
+| Verb                                                    | Returns                              | Final when                         |
+| :------------------------------------------------------ | :----------------------------------- | :--------------------------------- |
+| `reply_vectored(request, status, headers, parts, into)` | `Ok(())` once queued ¹               | every part is sent                 |
+| `reply_begin(request, status, headers, into)`           | a `ReplyStream` once the head left ² | the last part is sent              |
+| `request_body_chunk(&mut request)`                      | a `RequestBodyChunk` future ³        | an empty chunk once the body ended |
 
 > ¹ The reply lands in the `Deferred`.
 > ² Then `reply_append(&mut reply, parts)` and `reply_end(reply)`.
@@ -199,8 +200,8 @@ fn send_rows(
 }
 ```
 
-`reply_begin` arms its `Deferred` for the stream's whole life and turns the request into a `Reply<'f>`, whose appended memory and file parts stay borrowed for `'f`, the lifetime of that slot, so they cannot be freed or closed while the loop still sends them.
-A `Reply` dropped unended is cut with `Status::Timeout` once no part was appended within `ServerOptions::reply_timeout`, so the slot's drop never waits forever.
+`reply_begin` arms its `Deferred` for the stream's whole life and turns the request into a `ReplyStream<'f>`, whose appended memory and file parts stay borrowed for `'f`, the lifetime of that slot, so they cannot be freed or closed while the loop still sends them.
+A `ReplyStream` dropped unended is cut with `Status::Timeout` once no part was appended within `ServerOptions::reply_timeout`, so the slot's drop never waits forever.
 
 ### Streaming an Upload
 
@@ -276,7 +277,7 @@ pool.for_threads(
 
 `Batching` holds `min_size`, `max_size` and `max_latency`, which dispatch as the [C rules](../c/README.md#batches) describe.
 The handler runs on the thread polling the endpoint through `take_pooled_batch` or `take_pooled_batches`, never on an event loop, so a slow batch never stalls the network.
-A `Batch` views the library's array of the batch's requests in arrival order, and iterating it by value takes them, forwards or reversed.
+A `Batch` views the library's array of the batch's requests in arrival order, and iterating it by value takes them once, in that order.
 `Server::add_http_local_batch_endpoint` takes the same arguments, but each event loop runs the handler inside `take_call` or `take_calls`, and the `LocalBatchEndpoint` it returns only counts.
 
 ## Calling
@@ -325,7 +326,7 @@ call.options.body_delivery = BodyDelivery::Streamed;
 let mut response = client.call(call)?;
 let mut received_bytes = 0usize;
 loop {
-    let chunk = response.body_chunk()?; // or: response.next_body_chunk().await?
+    let chunk = client.response_body_chunk(&mut response).wait()?; // or: .await?
     if chunk.is_empty() {
         break;
     }
@@ -333,9 +334,9 @@ loop {
 }
 ```
 
-A call whose `ClientCallOptions::body_delivery` is `BodyDelivery::Streamed` is pulled through `Response::body_chunk`, while `Response::body` fails with `Status::InvalidArgument`.
-Pulls run on the client's thread: `body_chunk` advances the client while nothing was decoded, and each poll of `next_body_chunk` advances it once and yields.
-A client bound to a server gets `Status::WouldBlock` from `body_chunk` until its loop polled, as the [C rules](../c/README.md#streamed-response-bodies) describe.
+A call whose `ClientCallOptions::body_delivery` is `BodyDelivery::Streamed` is pulled through `Client::response_body_chunk`, while `Response::body` fails with `Status::InvalidArgument`.
+The pull borrows the client, so it runs on the client's thread: `wait` advances the client while nothing was decoded, and each poll of the future advances it once and yields.
+A client bound to a server gets `Status::WouldBlock` from `wait` until its loop polled, as the [C rules](../c/README.md#streamed-response-bodies) describe.
 
 ## Noise Keys
 
@@ -404,7 +405,7 @@ The crate is a thin layer over UCall's native library, and every rule below foll
 - __Blocking stays simple, deferring stays symmetric.__
   A reply that is final on return takes no slot, a deferred one fills a `Deferred` the caller pins, which `wait`s, `.await`s or waits as it drops, and a body pull is a future that `wait`s too.
 - __Ownership is a type, not a flag.__
-  A reply consumes its `Request`, a `Response` frees itself, and a `Client` is neither `Send` nor `Sync`, so misuse does not compile.
+  A reply consumes its `Request` or hands it back in `Refused`, a `Response` frees itself, and a `Client` is neither `Send` nor `Sync`, so misuse does not compile.
   A request answered nowhere is its event loop's to answer at the deadline, so dropping one needs nothing from the binding.
 - __Single owners are claimed, never assumed.__
   Event loops and batch endpoints take `&self`, and the library's own claim answers `Status::Contended` to a second poller instead of racing it.

@@ -124,7 +124,7 @@ def test_streamed_bodies_download_past_the_response_cap(backend, loopback, servi
         with pytest.raises(ucall.Error) as buffered:
             _ = response.body
         assert buffered.value.status == ucall.Status.INVALID_ARGUMENT
-        chunks = response.body_chunks()
+        chunks = client.response_body_chunks(response)
         first = next(chunks)
         head, kept = bytes(first), first[:1]
         with pytest.raises(BufferError):
@@ -133,18 +133,18 @@ def test_streamed_bodies_download_past_the_response_cap(backend, loopback, servi
         assert head + b"".join(bytes(chunk) for chunk in chunks) == payload
 
         async def drain(response):
-            return b"".join([bytes(chunk) async for chunk in response.body_chunks()])
+            return b"".join([bytes(chunk) async for chunk in client.response_body_chunks(response)])
 
         response = client.get(f"{base}/large", body_delivery=ucall.BodyDelivery.STREAMED)
         assert asyncio.run(drain(response)) == payload
 
         # A bodiless response is pulled too, before its connection takes the next call.
         response = client.get(f"{base}/empty", body_delivery=ucall.BodyDelivery.STREAMED)
-        assert list(response.body_chunks()) == []
+        assert list(client.response_body_chunks(response)) == []
         response = client.get(f"{base}/empty")
         assert bytes(response.body) == b""
         with pytest.raises(ucall.Error) as refused:
-            next(response.body_chunks())
+            next(client.response_body_chunks(response))
         assert refused.value.status == ucall.Status.INVALID_ARGUMENT
 
         response = client.get(f"{base}/empty", body_delivery=ucall.BodyDelivery.STREAMED)
@@ -152,7 +152,7 @@ def test_streamed_bodies_download_past_the_response_cap(backend, loopback, servi
 
         def intrude():
             try:
-                next(response.body_chunks())
+                next(client.response_body_chunks(response))
             except ucall.Error as error:
                 failures.append(error.status)
 
@@ -160,7 +160,7 @@ def test_streamed_bodies_download_past_the_response_cap(backend, loopback, servi
         intruder.start()
         intruder.join()
         assert failures == [ucall.Status.INVALID_ARGUMENT]
-        assert list(response.body_chunks()) == []
+        assert list(client.response_body_chunks(response)) == []
 
 
 def test_a_client_freed_mid_pull_cuts_its_awaited_body(backend, loopback, serving):
@@ -169,11 +169,11 @@ def test_a_client_freed_mid_pull_cuts_its_awaited_body(backend, loopback, servin
     ended = threading.Event()
 
     def stream(request: ucall.Request):
-        sent = server.reply_begin(request)
-        server.reply_append(request, [b"first"])
+        opened = server.reply_begin(request)
+        server.reply_append(opened, [b"first"])
         ended.wait(10)
-        server.reply_end(request)
-        del sent
+        server.reply_end(opened)
+        del opened
 
     @server.get("/held")
     def held(server: ucall.Server, request: ucall.Request):
@@ -181,7 +181,8 @@ def test_a_client_freed_mid_pull_cuts_its_awaited_body(backend, loopback, servin
 
     with concurrent.futures.ThreadPoolExecutor(1) as workers, serving(server) as base:
         owner = [ucall.Client(max_concurrent_connections=1, backend=backend)]
-        chunks = owner[0].get(f"{base}/held", body_delivery=ucall.BodyDelivery.STREAMED).body_chunks()
+        response = owner[0].get(f"{base}/held", body_delivery=ucall.BodyDelivery.STREAMED)
+        chunks = owner[0].response_body_chunks(response)
         assert bytes(next(chunks)) == b"first"
 
         async def await_freed():

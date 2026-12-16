@@ -396,6 +396,7 @@ static struct {
     {"Path", &PathType, &PathSpec, NULL},
     {"Memory", &MemoryType, &MemorySpec, NULL},
     {"Deferred", &DeferredType, &DeferredSpec, NULL},
+    {"ReplyStream", &ReplyStreamType, &ReplyStreamSpec, NULL},
     {"PooledBatchEndpoint", &PooledBatchEndpointType, &PooledBatchEndpointSpec, NULL},
     {"LocalBatchEndpoint", &LocalBatchEndpointType, &LocalBatchEndpointSpec, NULL},
     {"Client", &ClientType, &ClientSpec, NULL},

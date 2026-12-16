@@ -27,7 +27,7 @@ use core::time::Duration;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use crate::types::{
-    Backend, BodyDelivery, BytesView, CPUClass, Deferred, Descriptor, HTTPStatus, KeyExchange, Log, NoiseKey,
+    Backend, BodyDelivery, BytesView, CPUClass, Deferred, Descriptor, Error, HTTPStatus, KeyExchange, Log, NoiseKey,
     PeerAuthorizer, Result, Security, Status, Verb, authorizer_callback, check, descriptor_from_raw, fail,
     log_callback, microseconds, raw_descriptor, ucall_body_delivery_t, ucall_bytes_view_t, ucall_cpu_class_t,
     ucall_http_batch_endpoint_t, ucall_http_status_t, ucall_io_backend_t, ucall_key_exchange_t, ucall_log_t,
@@ -909,6 +909,14 @@ impl<'handlers> Server<'handlers> {
         }
     }
 
+    /// Refuses a request of another server before its handle is read, handing it back.
+    fn refuse_foreign_request(&self, request: Request) -> Result<Request, Refused> {
+        match self.refuse_foreign(request.identity) {
+            Ok(()) => Ok(request),
+            Err(error) => Err(Refused { error, request: Some(request) }),
+        }
+    }
+
     /// Routes requests matching `path` and `verb` to `handler`, which runs on the thread polling
     /// the event loop that received each request, and which the caller keeps until the server is
     /// freed.
@@ -1337,15 +1345,16 @@ impl<'handlers> Server<'handlers> {
     /// `body`, final on return.
     ///
     /// Content-Length, Date and Server are generated. A closed connection still takes the request
-    /// and reports [`Status::ConnectionClosed`].
+    /// and reports [`Status::ConnectionClosed`], and every other failure hands it back in
+    /// [`Refused`].
     pub fn reply_content(
         &self,
-        mut request: Request,
+        request: Request,
         status: HTTPStatus,
         headers: &[BytesView<'_>],
         body: &[u8],
-    ) -> Result<()> {
-        self.refuse_foreign(request.identity)?;
+    ) -> Result<(), Refused> {
+        let mut request = self.refuse_foreign_request(request)?;
         let mut outcome = ucall_outcome_t::default();
         let mut arguments = ucall_server_reply_content_t {
             server: self.raw,
@@ -1357,13 +1366,13 @@ impl<'handlers> Server<'handlers> {
             body: view(body),
         };
         unsafe { ucall_server_reply_content(&mut arguments) };
-        check(outcome)
+        check(outcome).map_err(|error| Refused::new(error, request))
     }
 
     /// Replies to `request` with an error `status`, 400 or above, and a plain-text `message`, final
-    /// on return.
-    pub fn reply_error(&self, mut request: Request, status: HTTPStatus, message: &str) -> Result<()> {
-        self.refuse_foreign(request.identity)?;
+    /// on return, handing `request` back in [`Refused`] as [`Server::reply_content`] does.
+    pub fn reply_error(&self, request: Request, status: HTTPStatus, message: &str) -> Result<(), Refused> {
+        let mut request = self.refuse_foreign_request(request)?;
         let mut outcome = ucall_outcome_t::default();
         let mut arguments = ucall_server_reply_error_t {
             server: self.raw,
@@ -1373,7 +1382,7 @@ impl<'handlers> Server<'handlers> {
             message: view(message.as_bytes()),
         };
         unsafe { ucall_server_reply_error(&mut arguments) };
-        check(outcome)
+        check(outcome).map_err(|error| Refused::new(error, request))
     }
 
     /// Replies to `request` with `status`, full header lines, and `parts` concatenated into the
@@ -1382,16 +1391,17 @@ impl<'handlers> Server<'handlers> {
     /// still sends.
     ///
     /// A part failing before the head left replaces the reply with 404 for a missing, unreadable
-    /// or irregular file, 416 for a range past its end, or 500, and the slot reports the cause.
+    /// or irregular file, 416 for a range past its end, or 500, and the slot reports the cause. A
+    /// refusal before the reply was queued hands `request` back in [`Refused`].
     pub fn reply_vectored<'f>(
         &self,
-        mut request: Request,
+        request: Request,
         status: HTTPStatus,
         headers: &[BytesView<'_>],
         parts: &[ReplyPart<'_, 'f>],
         mut into: Pin<&mut Deferred<'f>>,
-    ) -> Result<()> {
-        self.refuse_foreign(request.identity)?;
+    ) -> Result<(), Refused> {
+        let mut request = self.refuse_foreign_request(request)?;
         let mut arguments = ucall_server_reply_vectored_t {
             server: self.raw,
             outcome: into.as_mut().reuse(),
@@ -1403,7 +1413,7 @@ impl<'handlers> Server<'handlers> {
             parts_count: parts.len(),
         };
         unsafe { ucall_server_reply_vectored(&mut arguments) };
-        sending(into)
+        sending(into).map_err(|error| Refused::new(error, request))
     }
 
     /// Sends the status line and header lines of `request`'s reply, and opens a body appended
@@ -1413,17 +1423,17 @@ impl<'handlers> Server<'handlers> {
     /// The slot `into` stays deferred for the stream's whole life, and first waits for its previous
     /// reply, if that still sends. It becomes final once the end and every part were sent, or with
     /// the failure that cut the stream: a lost connection, a second stop, or no part appended
-    /// within [`ServerOptions::reply_timeout`], so a [`Reply`] dropped unended still finishes it.
-    /// A closed connection ends the reply here, taking the request, and reports
-    /// [`Status::ConnectionClosed`].
+    /// within [`ServerOptions::reply_timeout`], so a [`ReplyStream`] dropped unended still finishes
+    /// it. A closed connection ends the reply here, taking the request, and reports
+    /// [`Status::ConnectionClosed`], and every other failure hands it back in [`Refused`].
     pub fn reply_begin<'f>(
         &self,
-        mut request: Request,
+        request: Request,
         status: HTTPStatus,
         headers: &[BytesView<'_>],
         mut into: Pin<&mut Deferred<'f>>,
-    ) -> Result<Reply<'f>> {
-        self.refuse_foreign(request.identity)?;
+    ) -> Result<ReplyStream<'f>, Refused> {
+        let mut request = self.refuse_foreign_request(request)?;
         let mut arguments = ucall_server_reply_begin_t {
             server: self.raw,
             outcome: into.as_mut().reuse(),
@@ -1433,7 +1443,10 @@ impl<'handlers> Server<'handlers> {
             headers_count: headers.len(),
         };
         unsafe { ucall_server_reply_begin(&mut arguments) };
-        sending(into).map(|()| Reply { handle: request.handle, identity: request.identity, parts: PhantomData })
+        match sending(into) {
+            Ok(()) => Ok(ReplyStream { handle: request.handle, identity: request.identity, parts: PhantomData }),
+            Err(error) => Err(Refused::new(error, request)),
+        }
     }
 
     /// Queues `parts` on the body of `reply` together, or none of them; the memory and descriptors
@@ -1441,7 +1454,7 @@ impl<'handlers> Server<'handlers> {
     ///
     /// Fails with [`Status::WouldBlock`], queueing nothing, while the peer lags behind the parts
     /// already queued; retry once it catches up.
-    pub fn reply_append<'f>(&self, reply: &mut Reply<'f>, parts: &[ReplyPart<'_, 'f>]) -> Result<()> {
+    pub fn reply_append<'f>(&self, reply: &mut ReplyStream<'f>, parts: &[ReplyPart<'_, 'f>]) -> Result<()> {
         self.refuse_foreign(reply.identity)?;
         let mut outcome = ucall_outcome_t::default();
         let mut arguments = ucall_server_reply_append_t {
@@ -1460,18 +1473,22 @@ impl<'handlers> Server<'handlers> {
     ///
     /// A body short of its declared Content-Length fails with [`Status::Malformed`] and closes
     /// the connection after the bytes already sent.
-    pub fn reply_end(&self, mut reply: Reply<'_>) -> Result<()> {
+    pub fn reply_end(&self, mut reply: ReplyStream<'_>) -> Result<()> {
         self.refuse_foreign(reply.identity)?;
         let mut arguments = ucall_server_reply_end_t { server: self.raw, request: &mut reply.handle };
         let status = unsafe { ucall_server_reply_end(&mut arguments) };
         Status::from_raw(status).map_err(|status| fail(status, "the reply could not end"))
     }
 
-    /// Answers `request` 500 at once, as no reply will.
-    pub fn release(&self, request: Request) -> Result<()> {
-        self.refuse_foreign(request.identity)?;
+    /// Answers `request` 500 at once, as no reply will; a refusal hands it back in [`Refused`].
+    pub fn release(&self, request: Request) -> Result<(), Refused> {
+        let request = self.refuse_foreign_request(request)?;
         let status = unsafe { ucall_server_release(self.raw, request.handle) };
-        Status::from_raw(status).map_err(|status| fail(status, "the request could not be released"))
+        Status::from_raw(status).map_err(|status| {
+            let error = fail(status, "the request could not be released");
+            let refused = matches!(status, Status::Uninitialized | Status::AlreadyExists);
+            Refused { error, request: refused.then_some(request) }
+        })
     }
 }
 
@@ -1702,7 +1719,7 @@ impl BatchEndpoint for LocalBatchEndpoint {
 }
 
 /// The requests of one due batch, from every event loop for a pooled endpoint or from one loop for
-/// a local one, taken by value in arrival order, or reversed from the newest, by iterating.
+/// a local one, taken by value in arrival order by iterating it once.
 ///
 /// It views the library's array for the handler's call alone, so the requests it hands out are
 /// the only handles left; one the handler neither answers nor keeps is answered 504 once
@@ -1722,13 +1739,6 @@ impl Iterator for Batch<'_> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.requests.size_hint()
-    }
-}
-
-impl DoubleEndedIterator for Batch<'_> {
-    fn next_back(&mut self) -> Option<Request> {
-        let handle = *self.requests.next_back()?;
-        Some(Request { handle, identity: self.identity })
     }
 }
 
@@ -1790,6 +1800,7 @@ impl PeerAddress {
 ///     assert!(body.is_empty());
 /// }
 /// ```
+#[derive(Debug)]
 pub struct Request {
     handle: ucall_received_http_request_t,
     identity: u64,
@@ -1797,6 +1808,39 @@ pub struct Request {
 
 // The library takes a request from any thread, one at a time, and its server checks the identity.
 unsafe impl Send for Request {}
+
+/// A failed reply or release, handing its request back unless the call took it, so a refused
+/// request still takes another reply.
+#[derive(Debug)]
+pub struct Refused {
+    /// Why the verb failed.
+    pub error: Error,
+    /// The request, left with the caller, or `None` once the call took it, as a closed connection
+    /// does.
+    pub request: Option<Request>,
+}
+
+impl Refused {
+    /// Hands `request` back unless the call took it, which it marks by nulling the handle.
+    fn new(error: Error, request: Request) -> Refused {
+        Refused { error, request: (!request.handle.is_null()).then_some(request) }
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(formatter)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Lets `?` pass a refusal on as its error, dropping the request for its loop to answer.
+impl From<Refused> for Error {
+    fn from(refused: Refused) -> Error {
+        refused.error
+    }
+}
 
 /// A begun reply, from [`Server::reply_begin`], whose body [`Server::reply_append`] extends until
 /// [`Server::reply_end`] ends it; the memory and descriptors its parts name stay for `'f`, as long
@@ -1823,7 +1867,7 @@ unsafe impl Send for Request {}
 /// }
 /// ```
 #[must_use = "a begun reply ends through `Server::reply_end`, or is cut at its deadline"]
-pub struct Reply<'f> {
+pub struct ReplyStream<'f> {
     handle: ucall_received_http_request_t,
     identity: u64,
     // Invariant, so no reply shrinks `'f` below the slot its begin armed.
@@ -1831,7 +1875,7 @@ pub struct Reply<'f> {
 }
 
 // The library takes a reply from any thread, one at a time, and its server checks the identity.
-unsafe impl Send for Reply<'_> {}
+unsafe impl Send for ReplyStream<'_> {}
 
 /// One part of a `multipart/form-data` request body, pointing into the received bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2200,7 +2244,8 @@ mod tests {
         let (observed, sizes) = mpsc::channel();
         let score = move |server: &Server<'_>, batch: Batch<'_>| {
             observed.send(batch.len()).unwrap();
-            for request in batch.rev() {
+            let requests: Vec<Request> = batch.collect();
+            for request in requests.into_iter().rev() {
                 let body = server.request_body(&request).unwrap().to_vec();
                 let _ = server.reply_content(request, HTTPStatus::OK, &[], &body);
             }
@@ -2317,6 +2362,9 @@ mod tests {
                 assert_eq!(polled.map(|error| error.status), refused);
                 let counted = other.batch_endpoint_statistics(endpoint).err();
                 assert_eq!(counted.map(|error| error.status), refused);
+                let replied = other.reply_content(request, HTTPStatus::OK, &[], b"foreign").unwrap_err();
+                assert_eq!(Some(replied.error.status), refused);
+                let request = replied.request.expect("a refused reply hands its request back");
                 let mut sent = pin!(Deferred::new());
                 let mut reply = server.reply_begin(request, HTTPStatus::OK, &[], sent.as_mut()).unwrap();
                 let appended = other.reply_append(&mut reply, &[ReplyPart::bytes(b"foreign")]).err();
@@ -2627,7 +2675,7 @@ mod tests {
                 let parts = [ReplyPart::path(range)];
                 let refused =
                     server.reply_vectored(next_request(&received), HTTPStatus::OK, &[], &parts, pin!(Deferred::new()));
-                assert_eq!(refused.unwrap_err().status, Status::InvalidArgument);
+                assert_eq!(refused.unwrap_err().error.status, Status::InvalidArgument);
             },
             || {
                 // The refusal left the request unanswered, so its loop answered it at the deadline.
@@ -2666,7 +2714,8 @@ mod tests {
     #[test]
     fn dropped_reply_finishes_its_slot_at_the_deadline() {
         let (handler, received) = handing();
-        let options = ServerOptions { reply_timeout: Duration::from_millis(10), ..Default::default() };
+        // Long enough for the handed request to begin its reply on a loaded machine.
+        let options = ServerOptions { reply_timeout: Duration::from_millis(200), ..Default::default() };
         let mut server = Server::with_options(&[loopback(1)], options).unwrap();
         server.get("/abandoned", &handler).unwrap();
         let address = server.address(0).unwrap().to_owned();

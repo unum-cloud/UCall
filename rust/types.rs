@@ -260,8 +260,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The result of every fallible call in this crate.
-pub type Result<Value> = core::result::Result<Value, Error>;
+/// The result of every fallible call in this crate; a verb taking a request fails with
+/// [`Refused`](crate::Refused) instead, handing the request back.
+pub type Result<Value, Failure = Error> = core::result::Result<Value, Failure>;
 
 /// Turns a final outcome into a `Result`.
 pub(crate) fn check(outcome: ucall_outcome_t) -> Result<()> {
@@ -916,7 +917,7 @@ unsafe extern "C" fn authorize_trampoline<F: Fn(&NoiseKey) -> bool + Sync>(
 
 /// When a body is handed over: once it is buffered, or at headers time, with the body pulled
 /// through [`Server::request_body_chunk`](crate::Server::request_body_chunk) on a server and
-/// [`Response::body_chunk`](crate::Response::body_chunk) on a client.
+/// [`Client::response_body_chunk`](crate::Client::response_body_chunk) on a client.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
 pub enum BodyDelivery {
     /// Handed over once the whole body arrived, read through `body`.

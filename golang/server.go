@@ -589,9 +589,6 @@ type Request struct {
 	identity uint64
 	// owned keeps the server that received it from being freed while the request is reachable.
 	owned *serverOwned
-	// reply is the outcome ReplyBegin answered, whose pins hold every memory part ReplyAppend
-	// queued until the reply is final.
-	reply *Deferred[struct{}]
 }
 
 // Peer is who sent a request: the interface it arrived on, the client's authenticated static
@@ -926,15 +923,15 @@ func (server *Server) ReplyError(request *Request, status HTTPStatus, message st
 }
 
 // Release answers 500 at once for a request never replied to, rather than at its reply deadline,
-// and consumes it. A begun stream fails with StatusAlreadyExists and stays for ReplyEnd, and a
-// request of a closed server fails with StatusUninitialized.
+// and consumes it. A request a reply took, ReplyBegin included, and a request of a closed server
+// fail with StatusUninitialized.
 func (server *Server) Release(request *Request) error {
 	if err := server.received(request); err != nil {
 		return err
 	}
 	status := Status(C.ucall_server_release(server.handle, request.handle))
 	runtime.KeepAlive(server)
-	if status != StatusUninitialized && status != StatusAlreadyExists {
+	if status != StatusUninitialized {
 		request.handle = nil
 	}
 	if status == StatusSuccess || status == StatusConnectionClosed {
@@ -1046,15 +1043,32 @@ func (server *Server) ReplyVectored(request *Request, status HTTPStatus, headers
 	return submitted(deferred, nil)
 }
 
-// ReplyBegin sends the status line and header lines and opens a body ReplyAppend extends part by
-// part, chunked unless a Content-Length line declares its length, until ReplyEnd. Its Deferred is
-// final once the last part is sent, or once a cut, the reply deadline or a stop ended the reply.
-func (server *Server) ReplyBegin(request *Request, status HTTPStatus, headers []string) (*Deferred[struct{}], error) {
-	deferred := new(Deferred[struct{}])
-	if err := server.received(request); err != nil {
-		return submitted(deferred, err)
+// ReplyStream is an open streamed reply: the request ReplyBegin moved in, which ReplyAppend borrows
+// and ReplyEnd consumes, and the begin's call, deferred for the stream's whole life, so the memory
+// parts appended stay pinned until it is final. Status, Wait and Close read it as a Deferred's do:
+// final once the last part is sent, or once a cut, the reply deadline or a stop ended the stream.
+type ReplyStream struct {
+	Deferred[struct{}]
+	request Request
+}
+
+// streaming refuses a missing stream and one another server's request opened.
+func (server *Server) streaming(stream *ReplyStream) error {
+	if stream == nil {
+		return fail(StatusUninitialized, "the reply stream is nil")
 	}
-	call := &deferred.call
+	return server.received(&stream.request)
+}
+
+// ReplyBegin sends the status line and header lines and moves request into a stream, whose body
+// ReplyAppend extends part by part, chunked unless a Content-Length line declares its length, until
+// ReplyEnd. A refusal leaves the request with the caller, unless a closed connection took it.
+func (server *Server) ReplyBegin(request *Request, status HTTPStatus, headers []string) (*ReplyStream, error) {
+	if err := server.received(request); err != nil {
+		return nil, err
+	}
+	stream := &ReplyStream{request: Request{identity: request.identity, owned: request.owned}}
+	call := &stream.call
 	lines, linesCount := call.texts(headers)
 	arguments := open[C.ucall_server_reply_begin_t](call)
 	*arguments = C.ucall_server_reply_begin_t{
@@ -1063,28 +1077,34 @@ func (server *Server) ReplyBegin(request *Request, status HTTPStatus, headers []
 	C.ucall_server_reply_begin(arguments)
 	call.kept(server, request)
 	if status := call.status(); status != StatusSuccess && status != StatusDeferred {
+		// A stream its loop cut before this read still holds the request, so it ends here.
+		if request.handle != nil && (status == StatusConnectionClosed || status == StatusTimeout) {
+			stream.request.handle, request.handle = request.handle, nil
+			_ = server.ReplyEnd(stream)
+		}
 		return nil, call.settle()
 	}
-	request.reply = deferred
-	return submitted(deferred, nil)
+	stream.request.handle, request.handle = request.handle, nil
+	stream.cleanup = runtime.AddCleanup(&stream.Deferred, release, stream.call.call)
+	return stream, nil
 }
 
-// ReplyAppend queues parts on the body ReplyBegin opened, all of them or none, failing with
-// StatusWouldBlock while the peer lags behind the parts already queued. Memory parts stay pinned
-// by ReplyBegin's Deferred until it is final.
-func (server *Server) ReplyAppend(request *Request, parts []ReplyPart) error {
-	if err := server.received(request); err != nil {
+// ReplyAppend queues parts on stream, all of them or none, failing with StatusWouldBlock while the
+// peer lags behind the parts already queued. Memory parts stay pinned by the stream until it is
+// final.
+func (server *Server) ReplyAppend(stream *ReplyStream, parts []ReplyPart) error {
+	if err := server.streaming(stream); err != nil {
 		return err
 	}
 	var call callWithResult[struct{}]
 	lowered, loweredCount := call.parts(parts)
 	arguments := open[C.ucall_server_reply_append_t](&call)
 	*arguments = C.ucall_server_reply_append_t{
-		server: server.handle, outcome: call.outcome(), request: request.handle,
+		server: server.handle, outcome: call.outcome(), request: stream.request.handle,
 		parts: lowered, parts_count: loweredCount}
 	for _, part := range parts {
-		if part.kind == C.ucall_reply_part_memory_k && len(part.bytes) != 0 && request.reply != nil {
-			request.reply.call.pin(unsafe.Pointer(unsafe.SliceData(part.bytes)))
+		if part.kind == C.ucall_reply_part_memory_k && len(part.bytes) != 0 && !stream.call.settled {
+			stream.call.pin(unsafe.Pointer(unsafe.SliceData(part.bytes)))
 		}
 	}
 	C.ucall_server_reply_append(arguments)
@@ -1093,20 +1113,17 @@ func (server *Server) ReplyAppend(request *Request, parts []ReplyPart) error {
 	return err
 }
 
-// ReplyEnd ends the body ReplyBegin opened and consumes the request; ReplyBegin's Deferred turns
-// final once the last part is sent.
-func (server *Server) ReplyEnd(request *Request) error {
-	if err := server.received(request); err != nil {
+// ReplyEnd ends stream and consumes it, answering at once; the stream turns final once the last
+// part is sent.
+func (server *Server) ReplyEnd(stream *ReplyStream) error {
+	if err := server.streaming(stream); err != nil {
 		return err
 	}
 	var call callWithResult[struct{}]
 	arguments := open[C.ucall_server_reply_end_t](&call)
-	*arguments = C.ucall_server_reply_end_t{server: server.handle, request: call.taken(request)}
+	*arguments = C.ucall_server_reply_end_t{server: server.handle, request: call.taken(&stream.request)}
 	status := Status(C.ucall_server_reply_end(arguments))
-	call.kept(server, request)
-	if request.handle == nil {
-		request.reply = nil
-	}
+	call.kept(server, &stream.request)
 	if err := call.settle(); err != nil {
 		return err
 	}
@@ -1130,8 +1147,8 @@ type Batching struct {
 	MaxLatency time.Duration
 }
 
-// Batch views the requests one batch callback received, in arrival order, each taken once. A
-// request never taken is answered 504 at the reply deadline.
+// Batch views the requests one batch callback received, valid during the callback, which Requests
+// drains once. A request never taken is answered 504 at the reply deadline.
 type Batch struct {
 	requests []C.ucall_received_http_request_t
 	identity uint64
@@ -1141,9 +1158,16 @@ type Batch struct {
 // Len is how many requests the batch holds.
 func (batch Batch) Len() int { return len(batch.requests) }
 
-// Take hands over request index, which its taker answers through the server.
-func (batch Batch) Take(index int) *Request {
-	return &Request{handle: batch.requests[index], identity: batch.identity, owned: batch.owned}
+// Requests hands over each request once, in arrival order, for its taker to answer through the
+// server; one pass drains the batch, which is never indexed.
+func (batch Batch) Requests() iter.Seq[*Request] {
+	return func(yield func(*Request) bool) {
+		for _, handle := range batch.requests {
+			if !yield(&Request{handle: handle, identity: batch.identity, owned: batch.owned}) {
+				return
+			}
+		}
+	}
 }
 
 //export ucallBatches

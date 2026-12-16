@@ -27,6 +27,7 @@ from ucall.client import (
     ClientResponseFieldsCount,
     ClientResponseHeader,
     ClientTakeCompleted,
+    ClientTakeCompletedCall,
     ResponseStatus,
 )
 from ucall.server import (
@@ -81,9 +82,7 @@ from ucall.types import (
     text_at,
 )
 
-comptime LIBRARY_FILE = StaticString(
-    "libucall_shared.dylib" if CompilationTarget.is_macos() else "libucall_shared.so"
-)
+comptime LIBRARY_FILE = StaticString("libucall_shared.dylib" if CompilationTarget.is_macos() else "libucall_shared.so")
 """The loader already searches the environment's library directory, because `mojo build` bakes it
 into the binary's runpath, so an unqualified name is enough for a library installed there."""
 
@@ -247,6 +246,8 @@ struct Symbols:
     """`ucall_client_call`."""
     var client_take_completed: ClientTakeCompleted
     """`ucall_client_take_completed`."""
+    var client_take_completed_call: ClientTakeCompletedCall
+    """`ucall_client_take_completed_call`."""
     var client_response_status: ResponseStatus
     """`ucall_client_response_status`."""
     var client_response_header: ClientResponseHeader
@@ -319,9 +320,7 @@ struct Symbols:
         self.server_request_path_segment = _resolve[ServerRequestPathSegment](
             handle, "ucall_server_request_path_segment"
         )
-        self.server_request_path_parameter = _resolve[ServerRequestNamed](
-            handle, "ucall_server_request_path_parameter"
-        )
+        self.server_request_path_parameter = _resolve[ServerRequestNamed](handle, "ucall_server_request_path_parameter")
         self.server_request_query_parameter = _resolve[ServerRequestNamed](
             handle, "ucall_server_request_query_parameter"
         )
@@ -346,6 +345,7 @@ struct Symbols:
         self.client_free = _resolve[Release](handle, "ucall_client_free")
         self.client_call = _resolve[ClientCallEntry](handle, "ucall_client_call")
         self.client_take_completed = _resolve[ClientTakeCompleted](handle, "ucall_client_take_completed")
+        self.client_take_completed_call = _resolve[ClientTakeCompletedCall](handle, "ucall_client_take_completed_call")
         self.client_response_status = _resolve[ResponseStatus](handle, "ucall_client_response_status")
         self.client_response_header = _resolve[ClientResponseHeader](handle, "ucall_client_response_header")
         self.client_response_fields_count = _resolve[ClientResponseFieldsCount](

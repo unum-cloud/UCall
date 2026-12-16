@@ -747,9 +747,12 @@ def _stateful_trampoline[
 
 def _batch_trampoline[
     handler: def(Server, var Batch) thin -> None
-](server: Address, requests: Pointer[Address, ImmUntrackedOrigin], count: c_size_t, context: Pointer[Server, MutAnyOrigin]) abi(
-    "C"
-):
+](
+    server: Address,
+    requests: Pointer[Address, ImmUntrackedOrigin],
+    count: c_size_t,
+    context: Pointer[Server, MutAnyOrigin],
+) abi("C"):
     """The `ucall_received_http_batch_callback_t` of one batch endpoint, pooled or local, instantiated per handler."""
     ref owner = context[]
     handler(owner, Batch(requests, Int(count), owner._identity()))
@@ -964,9 +967,7 @@ struct Server:
             `Error` with `ALREADY_EXISTS` for a template and verb registered before,
             `INVALID_ARGUMENT` for a malformed template, or `CONTENDED` once a loop was polled.
         """
-        self._add_http_endpoint(
-            path, verb, delivery, _address_of(_endpoint_trampoline[handler]), Int(Pointer(to=self))
-        )
+        self._add_http_endpoint(path, verb, delivery, _address_of(_endpoint_trampoline[handler]), Int(Pointer(to=self)))
 
     def add_http_endpoint[
         State: AnyType, //, path: StaticString, handler: def(var Request, mut State) thin -> None
@@ -1014,7 +1015,14 @@ struct Server:
 
     def _add_batch_endpoint[
         handler: def(Server, var Batch) thin -> None
-    ](mut self, register: ServerAddHttpBatchEndpoint, symbol: StaticString, path: StaticString, verb: Verb, batching: Batching) raises Error -> Address:
+    ](
+        mut self,
+        register: ServerAddHttpBatchEndpoint,
+        symbol: StaticString,
+        path: StaticString,
+        verb: Verb,
+        batching: Batching,
+    ) raises Error -> Address:
         """Registers a batch endpoint of the kind `register` adds, answering its handle."""
         var created = stack_allocation[1, Address]().unsafe_origin_cast[MutAnyOrigin]()
         created[unsafe_offset=0] = NULL_ADDRESS
@@ -1255,9 +1263,9 @@ struct Server:
 
     # region Request Reads
 
-    def _view(self, entry: ServerRequestView, symbol: StaticString, request: Request) raises Error -> BytesView[
-        ImmUntrackedOrigin
-    ]:
+    def _view(
+        self, entry: ServerRequestView, symbol: StaticString, request: Request
+    ) raises Error -> BytesView[ImmUntrackedOrigin]:
         """One of the reads sharing `ServerRequestViewArguments`."""
         self._refuse_foreign(request._identity)
         var view = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())
@@ -1335,7 +1343,10 @@ struct Server:
             `Error` with `NOT_FOUND` when the template has no such capture.
         """
         return self._named(
-            self.core.library.symbols().server_request_path_parameter, "ucall_server_request_path_parameter", request, name
+            self.core.library.symbols().server_request_path_parameter,
+            "ucall_server_request_path_parameter",
+            request,
+            name,
         ).span[ImmOrigin(origin_of(request))]()
 
     def request_query_parameter(
@@ -1348,7 +1359,10 @@ struct Server:
             `Error` with `NOT_FOUND` when the query has no such parameter.
         """
         return self._named(
-            self.core.library.symbols().server_request_query_parameter, "ucall_server_request_query_parameter", request, name
+            self.core.library.symbols().server_request_query_parameter,
+            "ucall_server_request_query_parameter",
+            request,
+            name,
         ).span[ImmOrigin(origin_of(request))]()
 
     def request_header(
@@ -1429,9 +1443,9 @@ struct Server:
         self._refuse_foreign(request._identity)
         return Int(self.core.library.symbols().server_request_path_segments_count(self.core.handle, request._handle))
 
-    def request_path_segment(self, ref request: Request, index: Int) raises Error -> Span[
-        Byte, ImmOrigin(origin_of(request))
-    ]:
+    def request_path_segment(
+        self, ref request: Request, index: Int
+    ) raises Error -> Span[Byte, ImmOrigin(origin_of(request))]:
         """Path component `index`, still percent-encoded. Calls `ucall_server_request_path_segment`.
 
         Raises:
@@ -1521,15 +1535,17 @@ struct Server:
 
     def reply_content[
         origin: ImmOrigin
-    ](self, var request: Request, status: HTTPStatus, headers: Span[BytesView[origin], _], body: Span[Byte, _]) raises Error:
+    ](
+        self, mut request: Request, status: HTTPStatus, headers: Span[BytesView[origin], _], body: Span[Byte, _]
+    ) raises Error:
         """Replies to `request` with `status`, full header lines like "content-type: text/plain", and
-        `body`, final on return. Calls `ucall_server_reply_content`.
+        `body`, final on return, taking `request`. Calls `ucall_server_reply_content`.
 
-        Content-Length, Date and Server are generated. A request whose reply is refused is answered
-        by its loop at the deadline, as one dropped is.
+        Content-Length, Date and Server are generated.
 
         Raises:
-            `Error` if the reply is refused, or `CONNECTION_CLOSED` once the peer left.
+            `Error` if the reply is refused, leaving `request` with the caller for another reply, or
+            `CONNECTION_CLOSED` once the peer left, taking it.
         """
         self._refuse_foreign(request._identity)
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
@@ -1546,16 +1562,17 @@ struct Server:
             ),
             self.core.library.symbols().server_reply_content,
         )
+        request._handle = handle[unsafe_offset=0]
         self.core.library._check(outcome[unsafe_offset=0], "ucall_server_reply_content")
 
-    def reply_content(self, var request: Request, status: HTTPStatus, body: Span[Byte, _]) raises Error:
+    def reply_content(self, mut request: Request, status: HTTPStatus, body: Span[Byte, _]) raises Error:
         """Replies to `request` with `status` and `body` and no header lines of its own.
         Calls `ucall_server_reply_content`."""
-        self.reply_content(request^, status, Span[BytesView[ImmUntrackedOrigin], ImmUntrackedOrigin](), body)
+        self.reply_content(request, status, Span[BytesView[ImmUntrackedOrigin], ImmUntrackedOrigin](), body)
 
-    def reply_error(self, var request: Request, status: HTTPStatus, message: StringSlice) raises Error:
+    def reply_error(self, mut request: Request, status: HTTPStatus, message: StringSlice) raises Error:
         """Replies to `request` with an error `status`, 400 or above, and a plain-text `message`,
-        final on return. Calls `ucall_server_reply_error`.
+        final on return, taking `request`. Calls `ucall_server_reply_error`.
 
         Raises:
             `Error` as `reply_content` does.
@@ -1573,13 +1590,14 @@ struct Server:
             ),
             self.core.library.symbols().server_reply_error,
         )
+        request._handle = handle[unsafe_offset=0]
         self.core.library._check(outcome[unsafe_offset=0], "ucall_server_reply_error")
 
     def reply_vectored[
         headers_origin: ImmOrigin, parts_origin: ImmOrigin
     ](
         self,
-        var request: Request,
+        mut request: Request,
         status: HTTPStatus,
         headers: Span[BytesView[headers_origin], _],
         parts: Span[ReplyPart[parts_origin], _],
@@ -1587,13 +1605,13 @@ struct Server:
     ) raises Error:
         """Replies to `request` with `status`, full header lines, and `parts` concatenated into the
         body, its Content-Length measured, into the slot `into`, which stays `DEFERRED` while a
-        memory, file or path part still sends. Calls `ucall_server_reply_vectored`.
+        memory, file or path part still sends, taking `request`. Calls `ucall_server_reply_vectored`.
 
         A part failing before the head left replaces the reply with 404 for a missing, unreadable or
         irregular file, 416 for a range past its end, or 500, and the slot reports the cause.
 
         Raises:
-            `Error` if the reply is refused or fails at once.
+            `Error` if the reply is refused, leaving `request` with the caller, or fails at once.
         """
         self._refuse_foreign(request._identity)
         var outcome = into._arm("ucall_server_reply_vectored")
@@ -1611,12 +1629,15 @@ struct Server:
             ),
             self.core.library.symbols().server_reply_vectored,
         )
+        request._handle = handle[unsafe_offset=0]
         if into.status() != Status.DEFERRED:
             into.wait()
 
     def reply_begin[
         origin: ImmOrigin
-    ](self, mut request: Request, status: HTTPStatus, headers: Span[BytesView[origin], _], mut into: Deferred) raises Error:
+    ](
+        self, mut request: Request, status: HTTPStatus, headers: Span[BytesView[origin], _], mut into: Deferred
+    ) raises Error -> ReplyStream:
         """Sends the status line and header lines of `request`'s reply, and opens a body appended
         through `reply_append` until `reply_end`: chunked, or of the length a Content-Length header
         declares. Calls `ucall_server_reply_begin`.
@@ -1626,9 +1647,12 @@ struct Server:
         sent, or with the failure that cut the stream: a lost connection, a second stop, or no part
         appended within the reply deadline, so a stream its holder abandons still ends.
 
+        Returns:
+            The stream, which `request` moved into.
+
         Raises:
-            `Error` if the head is refused, or `CONNECTION_CLOSED` once the peer left, which ends
-            the reply and takes the request.
+            `Error` if the head is refused, leaving `request` with the caller, or `CONNECTION_CLOSED`
+            once the peer left, which ends the reply and takes the request.
         """
         self._refuse_foreign(request._identity)
         var outcome = into._arm("ucall_server_reply_begin")
@@ -1647,22 +1671,25 @@ struct Server:
         request._handle = handle[unsafe_offset=0]
         if into.status() != Status.DEFERRED:
             into.wait()
+        var stream = ReplyStream(request._handle, request._identity)
+        request._handle = NULL_ADDRESS
+        return stream^
 
-    def reply_append[origin: ImmOrigin](self, request: Request, parts: Span[ReplyPart[origin], _]) raises Error:
-        """Queues `parts` on the body of `request`'s begun reply together, or none of them.
+    def reply_append[origin: ImmOrigin](self, stream: ReplyStream, parts: Span[ReplyPart[origin], _]) raises Error:
+        """Queues `parts` on the body of `stream` together, or none of them.
         Calls `ucall_server_reply_append`.
 
         Raises:
             `Error` with `WOULD_BLOCK`, queueing nothing, while the peer lags behind the parts
             already queued; retry once it catches up.
         """
-        self._refuse_foreign(request._identity)
+        self._refuse_foreign(stream._identity)
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
         _cross(
             ServerReplyAppendArguments(
                 self.core.handle,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                request._handle,
+                stream._handle,
                 _parts(parts),
                 c_size_t(len(parts)),
             ),
@@ -1670,18 +1697,20 @@ struct Server:
         )
         self.core.library._check(outcome[unsafe_offset=0], "ucall_server_reply_append")
 
-    def reply_end(self, var request: Request) raises Error:
-        """Ends the body of `request`'s begun reply, answering at once; the slot `reply_begin`
-        armed becomes final once every part was sent. Calls `ucall_server_reply_end`.
+    def reply_end(self, var stream: ReplyStream) raises Error:
+        """Ends the body of `stream`, answering at once; the slot `reply_begin` armed becomes final
+        once every part was sent. Calls `ucall_server_reply_end`.
 
         Raises:
             `Error` with `MALFORMED` for a body short of its declared Content-Length, which closes
             the connection after the bytes already sent.
         """
-        self._refuse_foreign(request._identity)
+        self._refuse_foreign(stream._identity)
         var arguments = stack_allocation[1, ServerReplyEndArguments]().unsafe_origin_cast[MutAnyOrigin]()
-        var handle = _handle_in(stack_allocation[1, Address](), request._handle)
-        arguments[unsafe_offset=0] = ServerReplyEndArguments(self.core.handle, handle.unsafe_origin_cast[MutUntrackedOrigin]())
+        var handle = _handle_in(stack_allocation[1, Address](), stream._handle)
+        arguments[unsafe_offset=0] = ServerReplyEndArguments(
+            self.core.handle, handle.unsafe_origin_cast[MutUntrackedOrigin]()
+        )
         var status = self.core.library.symbols().server_reply_end(arguments)
         self.core.library._check(Outcome(status, None), "ucall_server_reply_end")
 
@@ -1689,12 +1718,12 @@ struct Server:
         """Answers `request` 500 at once, as no reply will, and takes it. Calls `ucall_server_release`.
 
         Raises:
-            `Error` with `ALREADY_EXISTS` for a begun streamed reply, keeping `request` for
-            `reply_end`, or `CONNECTION_CLOSED` once the peer left.
+            `Error` with `UNINITIALIZED` for a request a reply or a stream already took, or
+            `CONNECTION_CLOSED` once the peer left.
         """
         self._refuse_foreign(request._identity)
         var status = Status.of(self.core.library.symbols().server_release(self.core.handle, request._handle))
-        if status != Status.UNINITIALIZED and status != Status.ALREADY_EXISTS:
+        if status != Status.UNINITIALIZED:
             request._handle = NULL_ADDRESS
         self.core.library._check(Outcome(status.code, None), "ucall_server_release")
 
@@ -1809,15 +1838,33 @@ struct Request(Movable):
     """A received request: a handle kept anywhere, moved to any thread and dropped freely, which the
     verbs of its `Server` read and answer.
 
-    A reply or `Server.release` takes it; one nobody answers is answered 504 by its event loop once
-    the reply deadline passed, a stop's drain included. A dropped request then holds its slot until
-    the server is freed, and a loop holding too many answers new requests 503. Its reads point
-    into the received bytes with the request's origin, and every verb refuses a request of another
-    server with `INVALID_ARGUMENT` before reading it.
+    A reply or `Server.release` takes it, leaving it empty, and a refused reply leaves it with the
+    caller; `Server.reply_begin` moves it into a `ReplyStream`. One nobody answers is answered 504
+    by its event loop once the reply deadline passed, a stop's drain included. A dropped request
+    then holds its slot until the server is freed, and a loop holding too many answers new requests
+    503. Its reads point into the received bytes with the request's origin, and every verb refuses
+    a request of another server with `INVALID_ARGUMENT` before reading it.
     """
 
     var _handle: Address
     """The `ucall_received_http_request_t`."""
+    var _identity: UInt64
+    """The identity of the server that received it."""
+
+    def __init__(out self, handle: Address, identity: UInt64):
+        self._handle = handle
+        self._identity = identity
+
+
+struct ReplyStream(Movable):
+    """A begun streamed reply, holding the request `Server.reply_begin` moved into it:
+    `Server.reply_append` borrows it, and `Server.reply_end` consumes it.
+
+    One dropped unended is cut by its event loop once no part was appended within the reply deadline.
+    """
+
+    var _handle: Address
+    """The `ucall_received_http_request_t` whose body is open."""
     var _identity: UInt64
     """The identity of the server that received it."""
 
@@ -2041,9 +2088,7 @@ struct ReplyPart[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
         Returns:
             The part.
         """
-        return ReplyPart[part_origin](
-            c_int(1), UInt64(UInt32(range.file_descriptor)), range.offset, range.length, 0, 0
-        )
+        return ReplyPart[part_origin](c_int(1), UInt64(UInt32(range.file_descriptor)), range.offset, range.length, 0, 0)
 
     @staticmethod
     def path[

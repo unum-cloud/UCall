@@ -116,7 +116,8 @@ static char const doc_BodyDelivery[] =                                          
     "BodyDelivery(value)\n"                                                                      //
     "\n"                                                                                         //
     "When a body is handed over: once it is buffered, or at headers time with the body pulled\n" //
-    "through `Server.request_body_chunks` on a server and `Response.body_chunks` on a client.\n" //
+    "through `Server.request_body_chunks` on a server and `Client.response_body_chunks` on a\n"  //
+    "client.\n"                                                                                  //
     "\n"                                                                                         //
     "Example:\n"                                                                                 //
     "  >>> @server.post(\"/upload\", body_delivery=ucall.BodyDelivery.STREAMED)\n"               //

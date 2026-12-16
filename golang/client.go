@@ -341,7 +341,7 @@ func (client *Client) complete(raw C.ucall_completed_call_t) (int, Completed) {
 		C.ucall_client_response_free(raw.response)
 		return slot, completed
 	}
-	completed.Response = newResponse(client.owned, raw.response)
+	completed.Response = newResponse(raw.response)
 	return slot, completed
 }
 
@@ -405,6 +405,22 @@ func (client *Client) Patch(url string, body []byte) (*Response, error) {
 	return client.Call(ClientCall{Verb: VerbPatch, URL: url, Body: body})
 }
 
+// ResponseBodyChunk pulls the body bytes of response's streamed call decoded since the last pull,
+// valid until the next pull, empty once the body ended. Pulls never wait: with nothing decoded
+// yet it fails with StatusWouldBlock, and polling the client with TakeCompleted moves the next
+// bytes in.
+func (client *Client) ResponseBodyChunk(response *Response) ([]byte, error) {
+	var call callWithResult[C.ucall_bytes_view_t]
+	arguments := open[C.ucall_client_response_body_chunk_t](&call)
+	*arguments = C.ucall_client_response_body_chunk_t{
+		client: client.owned.handle, outcome: call.outcome(), response: response.handle, data: call.result}
+	C.ucall_client_response_body_chunk(arguments)
+	runtime.KeepAlive(client)
+	runtime.KeepAlive(response)
+	chunk, err := block(&call, nil)
+	return viewed(chunk), err
+}
+
 // endregion: Client
 
 // region: Responses
@@ -412,14 +428,12 @@ func (client *Client) Patch(url string, body []byte) (*Response, error) {
 // Response is a received HTTP response, whatever its status. It owns its received bytes, so it
 // stays readable after its client is closed; Close frees it, and the collector frees one dropped.
 type Response struct {
-	// client keeps the client a streamed body is pulled through from being freed.
-	client  *clientOwned
 	handle  C.ucall_received_http_response_t
 	cleanup runtime.Cleanup
 }
 
-func newResponse(client *clientOwned, handle C.ucall_received_http_response_t) *Response {
-	response := &Response{client: client, handle: handle}
+func newResponse(handle C.ucall_received_http_response_t) *Response {
+	response := &Response{handle: handle}
 	response.cleanup = runtime.AddCleanup(response, freeResponse, handle)
 	return response
 }
@@ -445,7 +459,7 @@ func (response *Response) StatusCode() HTTPStatus {
 }
 
 // Body is the body, decoded from chunked framing if it arrived that way, valid until Close; a
-// streamed call refuses it, as BodyChunk pulls its body.
+// streamed call refuses it, as Client.ResponseBodyChunk pulls its body.
 func (response *Response) Body() ([]byte, error) {
 	var call callWithResult[C.ucall_bytes_view_t]
 	arguments := open[C.ucall_client_response_body_t](&call)
@@ -488,20 +502,6 @@ func (response *Response) Fields() iter.Seq2[[]byte, []byte] {
 			}
 		}
 	}
-}
-
-// BodyChunk pulls the body bytes of a streamed call decoded since the last pull, valid until the
-// next pull, empty once the body ended. Pulls never wait: with nothing decoded yet it fails with
-// StatusWouldBlock, and polling the client with TakeCompleted moves the next bytes in.
-func (response *Response) BodyChunk() ([]byte, error) {
-	var call callWithResult[C.ucall_bytes_view_t]
-	arguments := open[C.ucall_client_response_body_chunk_t](&call)
-	*arguments = C.ucall_client_response_body_chunk_t{
-		client: response.client.handle, outcome: call.outcome(), response: response.handle, data: call.result}
-	C.ucall_client_response_body_chunk(arguments)
-	runtime.KeepAlive(response)
-	chunk, err := block(&call, nil)
-	return viewed(chunk), err
 }
 
 // endregion: Responses

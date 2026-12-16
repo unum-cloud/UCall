@@ -514,7 +514,7 @@ def test_reply_vectored_concatenates_bytes_paths_and_files(backend, loopback, se
 
 def test_memory_parts_send_in_place_and_keep_their_buffers(backend, loopback, serving):
     """Memory parts send their buffers in place, whole and streamed, and the Deferred keeps each buffer until final;
-    a release leaves the begun stream to its end."""
+    a begun stream holds its request, which a release then finds answered."""
     tensor = bytearray(bytes(range(256)) * 16384)
     server = ucall.Server(loopback(), backend=backend)
     outcomes = []
@@ -531,12 +531,13 @@ def test_memory_parts_send_in_place_and_keep_their_buffers(backend, loopback, se
         deferred.wait()
 
     def stream(request: ucall.Request):
-        deferred = server.reply_begin(request)
-        server.release(request)
-        server.reply_append(request, [ucall.Memory(memoryview(tensor)[:1000]), b"|"])
-        server.reply_end(request)
-        outcomes.append(type(deferred))
-        deferred.wait()
+        opened = server.reply_begin(request)
+        with pytest.raises(ucall.UninitializedError):
+            server.release(request)
+        server.reply_append(opened, [ucall.Memory(memoryview(tensor)[:1000]), b"|"])
+        server.reply_end(opened)
+        outcomes.append(type(opened))
+        opened.wait()
 
     @server.get("/whole")
     def whole(server: ucall.Server, request: ucall.Request):
@@ -552,7 +553,7 @@ def test_memory_parts_send_in_place_and_keep_their_buffers(backend, loopback, se
         streamed_body = bytes(client.get(f"{base}/streamed").body)
     assert sent == b"<" + bytes(tensor) + b">"
     assert streamed_body == bytes(tensor[:1000]) + b"|"
-    assert outcomes == [ucall.Deferred, ucall.Deferred]
+    assert outcomes == [ucall.Deferred, ucall.ReplyStream]
 
 
 def test_interface_send_policy_picks_how_replies_leave(backend, loopback, serving):
@@ -981,7 +982,7 @@ def test_closed_handles_refuse_verbs(loopback, serving):
         client.close()
         assert response.status_code == 200
         with pytest.raises(ucall.UninitializedError):
-            next(response.body_chunks())
+            next(client.response_body_chunks(response))
         with pytest.raises(ucall.UninitializedError):
             client.submit(ucall.Verb.GET, f"{base}/hello")
         with pytest.raises(ucall.ContendedError):
