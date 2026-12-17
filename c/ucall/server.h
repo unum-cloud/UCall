@@ -453,10 +453,12 @@ typedef struct ucall_event_loop_statistics_t {
      *  anyway, and every send of a socket refusing zero-copy. */
     uint64_t copying_sends;
 
-    /** File reads the kernel finishes later: io_uring, Linux or FreeBSD AIO, or overlapped I/O. */
+    /** File reads the kernel finishes later: io_uring, Linux, FreeBSD or macOS AIO, or overlapped
+     *  I/O. */
     uint64_t file_reads_asynchronous;
 
-    /** File reads the loop issued itself and blocked on, as the posix backend and macOS do. */
+    /** File reads the loop issued itself and blocked on, as the posix backend and a full AIO queue
+     *  do. */
     uint64_t file_reads_blocking;
 
     /** Bytes the kernel reported read from files into the loop's file windows. */

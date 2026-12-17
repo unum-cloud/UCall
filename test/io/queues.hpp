@@ -31,12 +31,40 @@ namespace unum::ucall::test::io {
 
 using namespace unum::ucall::io;
 
+/** Why a queue's cells skip on a host that refuses it. */
+inline constexpr char const* queue_refused_k = "the queue is refused on this machine";
+
 /** Why a ring case skips on a kernel older than the generation its queue drives. */
 inline constexpr char const* generation_refused_k = "this io_uring generation is refused on this machine";
 
 #if UCALL_OS_POSIX_
 
 #pragma region Every Queue
+
+/** A queue driving an io_uring, which registers its sockets, files and memory with the kernel. */
+template <typename queue_type_>
+concept a_ring_queue = requires(queue_type_& queue) { queue.state.ring.ring_fd; };
+
+/** @p queue_type_ counting its allocations into an @c allocation_ledger_t. */
+template <typename queue_type_>
+using counted_queue_t = typename queue_type_::template rebind<counting_allocator<util::byte_t>, fu::standard_atomic_ref,
+                                                              st::serial_row_kit_t>;
+
+/** Sends all of @p bytes through @p descriptor, blocking. */
+[[nodiscard]] inline bool send_all(int descriptor, span<util::byte_t const> bytes) noexcept {
+    while (!bytes.empty()) {
+        ssize_t const count = ::send(descriptor, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+        if (count <= 0) return false;
+        bytes = bytes.subspan(static_cast<std::size_t>(count));
+    }
+    return true;
+}
+
+/** Polls @p queue until it answers a completion or @p deadline passes, answering whether it did. */
+template <typename queue_type_>
+bool poll_one(queue_type_& queue, io_completion_t& completed, std::uint64_t deadline) {
+    return queue.poll(span<io_completion_t> {&completed, 1}, io_wait_t::blocking_k, deadline) == 1;
+}
 
 /** The queue keeps a mebibyte send and a receive pending on one socket
  *  at once, and each completes as its own request. */
@@ -243,7 +271,8 @@ struct direct_files_t {
 
 /** Opens beneath a directory for unbuffered reads, refusing escapes, FIFOs and directories without
  *  waiting on a writer; switches a buffered descriptor, twice; then reads aligned extents, a short
- *  tail and vectors, counting each read as asynchronous or blocking as the queue performed it. */
+ *  tail, a window only a ring pins, and vectors into it, counting each read as asynchronous or
+ *  blocking as the queue performed it. */
 template <typename queue_type_>
 case_result_t test_direct_files() {
     direct_files_t files;
@@ -270,8 +299,10 @@ case_result_t test_direct_files() {
         if (path == "data.bin") {
             util::file_geometry_t const geometry = opened >= 0 ? util::direct_alignment_of(opened)
                                                                : util::file_geometry_t {};
-            expect_true(opened >= 0 && !geometry.error && geometry.size == files.content.size(),
-                        "{} opened as {} measuring {}", path, opened, geometry.size);
+            std::size_t const measured = fu::max_of(geometry.memory_alignment, geometry.offset_alignment);
+            expect_true(
+                opened >= 0 && !geometry.error && geometry.size == files.content.size() && measured == alignment,
+                "{} opened as {} measuring {} bytes aligned to {}", path, opened, geometry.size, measured);
             file = static_cast<int>(opened);
         }
         else {
@@ -281,15 +312,16 @@ case_result_t test_direct_files() {
     }
     if (!expect_true(file >= 0)) return {};
 
-    util::native_file_t buffered = ::open(files.directory.name("data.bin").c_str(), O_RDONLY | O_CLOEXEC);
+    util::native_file_t buffered = ::open(files.directory.name("data.bin").c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    // Darwin's switch leaves the nonblocking flag, which its file reads ignore.
     expect_true(util::file_direct_switch(buffered) == ucall_status_success_k &&
                     util::file_direct_switch(buffered) == ucall_status_success_k &&
-                    (fcntl(buffered, F_GETFL) & direct_flag_k),
+                    (fcntl(buffered, F_GETFL) & direct_flag_k) &&
+                    (UCALL_OS_APPLE_ || !(fcntl(buffered, F_GETFL) & O_NONBLOCK)),
                 "the switch left flags {:#x}", fcntl(buffered, F_GETFL));
     ::close(buffered);
 
     aligned_bytes_t window {4 * alignment};
-    expect_true(queue.register_memory(window.bytes()).pinning() == range_pinning_t::unpinned_k);
     io_request_t reading {.operation = io_operation_t::file_read_k,
                           .descriptor = socket,
                           .data = window.data,
@@ -301,8 +333,19 @@ case_result_t test_direct_files() {
     reading.length = alignment;
     expect_true(await(queue, reading, deadline) == 123 &&
                 std::memcmp(window.data, files.content.data() + 64 * alignment, 123) == 0);
+
+    memory_registration_t const registration = queue.register_memory(window.bytes());
+    expect_true((registration.pinning() == range_pinning_t::pinned_k) == a_ring_queue<queue_type_>,
+                "registering {} bytes ended at index {}", window.size, static_cast<unsigned>(registration.index));
+    reading.registered_memory = registration.index;
+    reading.file.offset = 7 * alignment;
+    reading.length = 3 * alignment;
+    expect_true(await(queue, reading, deadline) == static_cast<util::descriptor_t>(3 * alignment) &&
+                std::memcmp(window.data, files.content.data() + 7 * alignment, 3 * alignment) == 0);
+    std::memset(window.data, 0, window.size);
     util::io_vector_t vectors[2] {{window.data, alignment}, {window.data + 2 * alignment, alignment}};
     io_request_t scattering {.operation = io_operation_t::file_read_vectors_k,
+                             .registered_memory = registration.index,
                              .descriptor = socket,
                              .data = reinterpret_cast<util::byte_t*>(vectors),
                              .length = 2,
@@ -310,7 +353,9 @@ case_result_t test_direct_files() {
     expect_true(await(queue, scattering, deadline) == static_cast<util::descriptor_t>(2 * alignment) &&
                 std::memcmp(window.data, files.content.data() + 5 * alignment, alignment) == 0 &&
                 std::memcmp(window.data + 2 * alignment, files.content.data() + 6 * alignment, alignment) == 0);
-    expect_true(queue.statistics.file_reads_asynchronous + queue.statistics.file_reads_blocking == 3);
+    expect_true(queue.statistics.file_reads_asynchronous + queue.statistics.file_reads_blocking == 4);
+    expect_true(!a_ring_queue<queue_type_> || !queue.statistics.file_reads_blocking, "a ring blocked on {} reads",
+                queue.statistics.file_reads_blocking);
     ::close(file);
     expect_true(queue.close_socket(socket) == 0);
     return {};
@@ -333,7 +378,7 @@ void test_wait_follows_rounds() {
     std::array<io_request_t, sockets_k> receiving {};
     for (std::size_t i = 0; i != sockets_k; ++i) {
         pairs.push_back(loopback_pair());
-        if (!expect_true(pairs[i].connected())) return;
+        if (!expect_true(pairs[i].connected() && util::nonblocking(pairs[i].client) == ucall_status_success_k)) return;
         owned[i] = queue.import_socket(std::exchange(pairs[i].client, -1));
         if (!expect_true(owned[i] >= 0, "importing ended with {}", owned[i])) return;
         rooms[i] = {buffers[i].data(), buffers[i].size()};
@@ -479,20 +524,349 @@ void test_sends_count_once() {
     expect_true(queue.close_socket(owned) == 0);
 }
 
+/** Whichever allocation of setup fails, opening @p queue_type_ answers out-of-memory and returns
+ *  every byte taken before it, up to the first count that opens or finds the kernel refusing. */
+template <typename queue_type_>
+void test_setup_allocation_failure() {
+    ucall_status_t status = ucall_status_out_of_memory_k;
+    for (std::size_t refuse_from = 0; status == ucall_status_out_of_memory_k; ++refuse_from) {
+        allocation_ledger_t ledger;
+        ledger.refuse_from = refuse_from;
+        {
+            counted_queue_t<queue_type_> queue {counting_allocator<util::byte_t> {ledger}};
+            status = queue.open(4, 4);
+        }
+        bool const refused = status == ucall_status_out_of_memory_k;
+        expect_true(
+            refused || (refuse_from && (status == ucall_status_success_k || status == ucall_status_unsupported_k)),
+            "failing allocation {} answered {}", refuse_from, ucall_status_name(status));
+        expect_true(!ledger.live_bytes && ledger.allocations == ledger.deallocations,
+                    "failing allocation {} kept {} bytes", refuse_from, ledger.live_bytes.load());
+    }
+}
+
+/** A queue of one operation sends 64 KB in parts, each under a deadline, as its peer reads. */
+template <typename queue_type_>
+case_result_t test_streamed_transmit() {
+    queue_type_ queue;
+    auto status = queue.open(1, 1);
+    if (status == ucall_status_unsupported_k) return case_result_t::skipped(queue_refused_k);
+    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
+    loopback_pair_t sockets = loopback_pair();
+    if (!expect_true(sockets.connected() && util::nonblocking(sockets.client) == ucall_status_success_k &&
+                     util::nonblocking(sockets.peer) == ucall_status_success_k))
+        return {};
+    auto const owned = queue.import_socket(std::exchange(sockets.client, -1));
+    if (!expect_true(owned >= 0)) return {};
+    std::vector<util::byte_t> payload(65536, util::byte_t {85}), received(payload.size());
+    std::size_t sent {}, read {};
+    bool pending {};
+    io_request_t sending {.operation = io_operation_t::send_k, .descriptor = owned};
+    auto deadline = util::deadline_after(1000000);
+    while (sent != payload.size() || read != payload.size()) {
+        if (!pending && sent != payload.size()) {
+            sending.data = payload.data() + sent;
+            sending.length = payload.size() - sent;
+            sending.deadline = deadline;
+            queue.submit(sending);
+            pending = true;
+        }
+        io_completion_t completed {};
+        if (queue.poll(span<io_completion_t> {&completed, &completed + 1}, io_wait_t::nonblocking_k)) {
+            if (!expect_true(completed.request == &sending && completed.result > 0, "sending ended with {}",
+                             completed.result))
+                return {};
+            sent += static_cast<std::size_t>(completed.result);
+            pending = false;
+        }
+        if (read != received.size()) {
+            auto count = recv(sockets.peer, received.data() + read, received.size() - read, 0);
+            if (count > 0) read += static_cast<std::size_t>(count);
+            else if (!expect_true(count < 0 && io_pending(-errno), "receiving ended with {}", count)) return {};
+        }
+        if (!expect_true(util::monotonic_ns() < deadline, "{} sent and {} read of {}", sent, read, payload.size()))
+            return {};
+    }
+    expect_true(received == payload);
+    expect_true(queue.close_socket(owned) == 0);
+    return {};
+}
+
+/** A receive on @p socket into the queue's own memory, or into @p room where it has none. */
+template <typename queue_type_>
+io_request_t receive_request(util::descriptor_t socket, util::io_vector_t& room) {
+    io_request_t receiving {.operation = io_operation_t::receive_k, .descriptor = socket};
+    if constexpr (queue_type_::receive_memory_k == io_receive_memory_t::submitter_k)
+        receiving.data = reinterpret_cast<util::byte_t*>(&room), receiving.length = 1;
+    return receiving;
+}
+
+/** Where the bytes @p completed reports landed: queue memory it names, or the receive's room. */
+inline util::byte_t const* received_at(io_completion_t const& completed) noexcept {
+    return completed.data ? completed.data
+                          : static_cast<util::byte_t const*>(io_vectors(*completed.request).front().iov_base);
+}
+
+/** Submits @p receiving, which must answer @p expected, leaving its slice unreleased;
+ *  @p completed names it. */
+template <typename queue_type_>
+void expect_slice(queue_type_& queue, io_request_t& receiving, io_completion_t& completed,
+                  span<util::byte_t const> expected) {
+    queue.submit(receiving);
+    if (!expect_true(poll_one(queue, completed, util::deadline_after(1000000)))) return;
+    bool const pooled = queue_type_::receive_memory_k != io_receive_memory_t::submitter_k;
+    if (!expect_true(
+            completed.request == &receiving && completed.result > 0 && (completed.release_token != 0) == pooled,
+            "receiving ended with {}", completed.result))
+        return;
+    expect_equal_bytes({received_at(completed), static_cast<std::size_t>(completed.result)}, expected);
+}
+
+/** An end of stream answers zero and names no memory; a pool consumes none of the buffer it names,
+ *  so the next socket's bytes land right behind the last ones. */
+template <typename queue_type_>
+case_result_t test_end_of_stream() {
+    queue_type_ queue;
+    auto status = queue.open(8, 8);
+    if (status == ucall_status_unsupported_k) return case_result_t::skipped(queue_refused_k);
+    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
+    loopback_pair_t leaving = loopback_pair(), staying = loopback_pair();
+    if (!expect_true(leaving.connected() && staying.connected() &&
+                     util::nonblocking(leaving.client) == ucall_status_success_k &&
+                     util::nonblocking(staying.client) == ucall_status_success_k))
+        return {};
+    auto const first = queue.import_socket(std::exchange(leaving.client, -1));
+    auto const second = queue.import_socket(std::exchange(staying.client, -1));
+    if (!expect_true(first >= 0 && second >= 0)) return {};
+    util::byte_t const bytes[4] {util::byte_t {1}, util::byte_t {2}, util::byte_t {3}, util::byte_t {4}};
+    util::byte_t buffer[sizeof(bytes)] {};
+    util::io_vector_t room {buffer, sizeof(buffer)};
+    io_request_t receiving = receive_request<queue_type_>(first, room);
+    io_request_t other = receive_request<queue_type_>(second, room);
+    io_completion_t completed {};
+    if (!expect_true(send_all(leaving.peer, bytes))) return {};
+    expect_slice(queue, receiving, completed, bytes);
+    [[maybe_unused]] util::byte_t const* const landed = completed.data;
+    queue.release(completed);
+    [[maybe_unused]] unsigned before = 0;
+    if constexpr (a_receive_pool_queue<queue_type_>) before = queue.state.provided.available_buffers;
+
+    if (!expect_true(::shutdown(leaving.peer, SHUT_WR) == 0)) return {};
+    queue.submit(receiving);
+    if (!expect_true(poll_one(queue, completed, util::deadline_after(1000000)))) return {};
+    expect_true(completed.request == &receiving && completed.result == 0 && !completed.release_token && !completed.data,
+                "the end answered {}", completed.result);
+    queue.release(completed);
+    if constexpr (a_receive_pool_queue<queue_type_>) {
+        auto const& provided = queue.state.provided;
+        expect_true(provided.available_buffers == before && provided.newest_buffer != absent_k &&
+                        provided.records[provided.newest_buffer].consumed_bytes == sizeof(bytes),
+                    "{} buffers left of {}", provided.available_buffers, before);
+    }
+
+    if (!expect_true(send_all(staying.peer, bytes))) return {};
+    expect_slice(queue, other, completed, bytes);
+    if constexpr (a_receive_pool_queue<queue_type_>) expect_true(completed.data == landed + sizeof(bytes));
+    queue.release(completed);
+    expect_true(queue.close_socket(first) == 0 && queue.close_socket(second) == 0);
+    return {};
+}
+
+/** Two sockets take turns, and no bytes move while others are unreleased; a pool lands all of them
+ *  back to back in one buffer. */
+template <typename queue_type_>
+case_result_t test_sockets_interleave() {
+    constexpr std::size_t receives_k = 4;
+    queue_type_ queue;
+    auto status = queue.open(8, 8);
+    if (status == ucall_status_unsupported_k) return case_result_t::skipped(queue_refused_k);
+    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
+    std::array<loopback_pair_t, 2> pairs {loopback_pair(), loopback_pair()};
+    std::array<util::descriptor_t, 2> owned {-1, -1};
+    for (std::size_t i = 0; i != pairs.size(); ++i) {
+        if (!expect_true(pairs[i].connected() && util::nonblocking(pairs[i].client) == ucall_status_success_k))
+            return {};
+        owned[i] = queue.import_socket(std::exchange(pairs[i].client, -1));
+        if (!expect_true(owned[i] >= 0, "importing ended with {}", owned[i])) return {};
+    }
+    std::array<span<util::byte_t const>, 2> const messages {util::byte_span("one"), util::byte_span("other")};
+    std::array<std::array<util::byte_t, 8>, receives_k> buffers {};
+    std::array<util::io_vector_t, receives_k> rooms {};
+    std::array<io_request_t, receives_k> receiving {};
+    std::array<io_completion_t, receives_k> unreleased {};
+    for (std::size_t i = 0; i != receives_k; ++i) {
+        rooms[i] = {buffers[i].data(), buffers[i].size()};
+        receiving[i] = receive_request<queue_type_>(owned[i % 2], rooms[i]);
+        if (!expect_true(send_all(pairs[i % 2].peer, messages[i % 2]))) return {};
+        expect_slice(queue, receiving[i], unreleased[i], messages[i % 2]);
+        if (!expect_true(unreleased[i].request == &receiving[i])) return {};
+    }
+    for (std::size_t i = 0; i != receives_k; ++i)
+        expect_equal_bytes({received_at(unreleased[i]), messages[i % 2].size()}, messages[i % 2]);
+    if constexpr (a_receive_pool_queue<queue_type_>) {
+        for (std::size_t i = 1; i != receives_k; ++i)
+            expect_true(unreleased[i].data == unreleased[i - 1].data + unreleased[i - 1].result);
+        auto const& provided = queue.state.provided;
+        auto const& record = provided.records[provided.newest_buffer];
+        expect_true(record.slices_awaiting_release == receives_k &&
+                    record.consumed_bytes == 2 * (messages[0].size() + messages[1].size()));
+        for (auto const& completed : unreleased) queue.release(completed);
+        expect_true(!record.slices_awaiting_release && provided.available_buffers == provided.provided_buffers);
+    }
+    for (auto const socket : owned) expect_true(queue.close_socket(socket) == 0);
+    return {};
+}
+
+/** A receive waiting in its room ends with @c -ETIMEDOUT past its deadline and @c -ECANCELED once
+ *  cancelled, and neither takes the bytes the next one answers. */
+template <typename queue_type_>
+case_result_t test_receive_unanswered() {
+    queue_type_ queue;
+    auto status = queue.open(8, 4);
+    if (status == ucall_status_unsupported_k) return case_result_t::skipped(queue_refused_k);
+    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
+    loopback_pair_t sockets = loopback_pair();
+    if (!expect_true(sockets.connected() && util::nonblocking(sockets.client) == ucall_status_success_k)) return {};
+    auto const socket = queue.import_socket(std::exchange(sockets.client, -1));
+    if (!expect_true(socket >= 0)) return {};
+    auto const deadline = util::deadline_after(1000000);
+    util::byte_t buffer[16] {};
+    util::io_vector_t room {buffer, sizeof(buffer)};
+    io_request_t receiving {.operation = io_operation_t::receive_k,
+                            .descriptor = socket,
+                            .data = reinterpret_cast<util::byte_t*>(&room),
+                            .length = 1,
+                            .deadline = util::deadline_after(1000)};
+    util::descriptor_t const expired = await(queue, receiving, deadline);
+    expect_true(expired == -ETIMEDOUT, "a receive past its deadline ended with {}", expired);
+    receiving.deadline = 0;
+    queue.submit(receiving);
+    io_completion_t completed {};
+    expect_true(queue.poll({&completed, 1}, io_wait_t::nonblocking_k) == 0, "a receive with no bytes ended with {}",
+                completed.result);
+    expect_true(queue.cancel(receiving) == ucall_status_success_k);
+    util::descriptor_t const cancelled = finish(queue, receiving, deadline);
+    expect_true(cancelled == -ECANCELED, "a cancelled receive ended with {}", cancelled);
+    util::byte_t const marker[1] {util::byte_t {7}};
+    if (!expect_true(send_all(sockets.peer, marker))) return {};
+    expect_true(await(queue, receiving, deadline) == 1 && buffer[0] == marker[0]);
+    expect_true(queue.close_socket(socket) == 0);
+    return {};
+}
+
+/** A zero-copy send completes once the socket took its bytes, and its release only once the
+ *  kernel's notification arrived. Loopback copies, as a NIC copies what its stack coalesced, and
+ *  that notification counts a fallback without demoting the socket, whose next send pins again. A
+ *  send pinning past the locked-memory limit copies its retry alone, and the send after it pins.
+ *  A socket that @c copy_sends marks, and any socket of a queue that never pins, copies every send,
+ *  its release completing at once; each send counts as pinned or copied, never both. */
+template <typename queue_type_>
+case_result_t test_zero_copy_sends() {
+    queue_type_ queue;
+    auto status = queue.open(8, 8);
+    if (status == ucall_status_unsupported_k) return case_result_t::skipped(queue_refused_k);
+    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
+    loopback_pair_t sockets = loopback_pair();
+    if (!expect_true(sockets.connected() && util::nonblocking(sockets.client) == ucall_status_success_k &&
+                     util::nonblocking(sockets.peer) == ucall_status_success_k))
+        return {};
+    auto const socket = queue.import_socket(std::exchange(sockets.client, -1));
+    if (!expect_true(socket >= 0)) return {};
+    aligned_bytes_t window {16384};
+    for (std::size_t i = 0; i != window.size; ++i) window.data[i] = file_byte(i);
+    memory_registration_t const registration = queue.register_memory(window.bytes());
+    auto const deadline = util::deadline_after(5000000);
+    io_request_t release {.operation = io_operation_t::zero_copy_release_k, .descriptor = socket};
+    io_request_t sending {.operation = io_operation_t::send_zero_copy_k,
+                          .registered_memory = registration.index,
+                          .descriptor = socket,
+                          .data = window.data,
+                          .length = window.size,
+                          .release_request = &release};
+    io_statistics_t const& statistics = queue.statistics;
+    // Sends the window, checks the peer reads what the socket took, and that the send counted once.
+    auto send = [&](io_request_t& request) {
+        std::uint64_t const pinned = statistics.zero_copy_sends, copied = statistics.copying_sends;
+        util::descriptor_t const sent = await(queue, request, deadline);
+        if (!expect_true(sent > 0, "sending ended with {}", sent)) return;
+        expect_true(statistics.zero_copy_sends - pinned + statistics.copying_sends - copied == 1,
+                    "one send counted as {} pinned and {} copied", statistics.zero_copy_sends - pinned,
+                    statistics.copying_sends - copied);
+        std::vector<util::byte_t> received(static_cast<std::size_t>(sent));
+        std::size_t read = 0;
+        while (read != received.size() && util::monotonic_ns() < deadline)
+            if (ssize_t const length = recv(sockets.peer, received.data() + read, received.size() - read, 0);
+                length > 0)
+                read += static_cast<std::size_t>(length);
+        expect_true(read == received.size() && std::memcmp(received.data(), window.data, read) == 0);
+    };
+
+    if constexpr (a_release_reserving_queue<queue_type_>) {
+        queue.reserve_releases(1);
+        auto send_and_release = [&](io_request_t& request) {
+            std::uint64_t const pinned = statistics.zero_copy_sends;
+            send(request);
+            queue.submit(release);
+            expect_true(queue.cancel(release) == ucall_status_success_k);
+            expect_true(finish(queue, release, deadline) == 0, "the release reported its socket copying for good");
+            return statistics.zero_copy_sends - pinned;
+        };
+        expect_true(send_and_release(sending) == 1 && statistics.zero_copy_fallbacks == 1,
+                    "the first send left {} fallbacks", statistics.zero_copy_fallbacks);
+        expect_true(send_and_release(sending) == 1, "a copied notification demoted the socket");
+        // Root pins past RLIMIT_MEMLOCK, and registered memory was pinned once at registration.
+        if (::geteuid() != 0) {
+            io_request_t unregistered = sending;
+            unregistered.registered_memory = io_unregistered_k;
+            rlimit original {};
+            expect_true(::getrlimit(RLIMIT_MEMLOCK, &original) == 0);
+            rlimit lowered = original;
+            lowered.rlim_cur = 0;
+            expect_true(::setrlimit(RLIMIT_MEMLOCK, &lowered) == 0, "the locked-memory limit stayed");
+            std::uint64_t const fallbacks = statistics.zero_copy_fallbacks;
+            expect_true(send_and_release(unregistered) == 0, "a send the kernel refused to pin counted as pinned");
+            expect_true(::setrlimit(RLIMIT_MEMLOCK, &original) == 0, "the locked-memory limit stayed lowered");
+            expect_true(statistics.zero_copy_fallbacks == fallbacks + 1, "a refused pinning counted {} fallbacks",
+                        statistics.zero_copy_fallbacks - fallbacks);
+            expect_true(send_and_release(unregistered) == 1, "the send after a refused one copied");
+        }
+    }
+
+    std::uint64_t const pinned = statistics.zero_copy_sends;
+    queue.copy_sends(socket);
+    send(sending);
+    expect_true(statistics.zero_copy_sends == pinned, "a copying socket pinned its send");
+    expect_true(await(queue, release, deadline) == 1, "the release of a copying socket reported pinning");
+    expect_true(queue.close_socket(socket) == 0);
+    return {};
+}
+
+/** The cases every queue runs, under the cell @p label names. */
+template <typename queue_type_>
+void run_shared_cases(std::string const& label) {
+    run_test_case(called("test_queue_cell", label).c_str(), [] {
+        return keeping_descriptors([] {
+            split_mix_generator_t generator {case_stream_key()};
+            test_queue_duplex<queue_type_>(generator);
+            test_gathered_send<queue_type_>(generator);
+            test_wait_follows_rounds<queue_type_>();
+            test_accept_batch<queue_type_>();
+            test_sends_count_once<queue_type_>();
+            test_setup_allocation_failure<queue_type_>();
+        });
+    });
+    run_cell_case(label, "test_streamed_transmit", test_streamed_transmit<queue_type_>);
+    run_cell_case(label, "test_end_of_stream", test_end_of_stream<queue_type_>);
+    run_cell_case(label, "test_sockets_interleave", test_sockets_interleave<queue_type_>);
+    run_cell_case(label, "test_receive_unanswered", test_receive_unanswered<queue_type_>);
+    run_cell_case(label, "test_direct_files", test_direct_files<queue_type_>);
+    run_cell_case(label, "test_zero_copy_sends", test_zero_copy_sends<queue_type_>);
+}
+
 #pragma endregion Every Queue
 
 #if UCALL_WITH_LINUX_URING
 #pragma region Rings
-
-/** Sends all of @p bytes through @p descriptor, blocking. */
-[[nodiscard]] inline bool send_all(int descriptor, span<util::byte_t const> bytes) noexcept {
-    while (!bytes.empty()) {
-        ssize_t const count = ::send(descriptor, bytes.data(), bytes.size(), MSG_NOSIGNAL);
-        if (count <= 0) return false;
-        bytes = bytes.subspan(static_cast<std::size_t>(count));
-    }
-    return true;
-}
 
 /** Checks the registered socket @p handle has @c TCP_NODELAY, through a descriptor it installs. */
 template <typename queue_type_>
@@ -575,14 +949,8 @@ case_result_t test_failed_submission() {
     return {};
 }
 
-/** Polls @p queue until it answers a completion or @p deadline passes, answering whether it did. */
-template <typename queue_type_>
-bool poll_one(queue_type_& queue, io_completion_t& completed, std::uint64_t deadline) {
-    return queue.poll(span<io_completion_t> {&completed, 1}, io_wait_t::blocking_k, deadline) == 1;
-}
-
-/** On either ring, a receive naming room lands there uncopied, a deadline ends one with
- *  @c -ETIMEDOUT, and a close ends one in flight with @c -ECANCELED. */
+/** On either ring, a receive naming room lands there uncopied once the pool answered one, and a
+ *  close ends one in flight with @c -ECANCELED. */
 template <typename queue_type_>
 case_result_t test_ring_receive_in_place() {
     queue_type_ queue;
@@ -612,14 +980,6 @@ case_result_t test_ring_receive_in_place() {
                            .descriptor = descriptor,
                            .data = reinterpret_cast<util::byte_t*>(&vector),
                            .length = 1};
-    // The shortest deadline passes before any byte could arrive.
-    in_place.deadline = util::deadline_after(1);
-    queue.submit(in_place);
-    if (!expect_true(poll_one(queue, completed, deadline))) return {};
-    expect_true(completed.request == &in_place && completed.result == -ETIMEDOUT && !completed.release_token,
-                "a receive in place past its deadline ended with {}", completed.result);
-    in_place.deadline = 0;
-
     auto const copied = queue.statistics.bytes_copied;
     std::size_t received = 0;
     queue.submit(in_place);
@@ -699,348 +1059,61 @@ case_result_t test_ring_retains_while_spare() {
     return {};
 }
 
-template <typename queue_type_>
-case_result_t test_streamed_transmit() {
-    queue_type_ queue;
-    auto status = queue.open(1, 1);
-    if (status == ucall_status_unsupported_k) return case_result_t::skipped(generation_refused_k);
-    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
-    loopback_pair_t sockets = loopback_pair();
-    if (!expect_true(sockets.connected())) return {};
-    auto owned = queue.import_socket(sockets.client);
-    if (!expect_true(owned >= 0)) return {};
-    sockets.client = -1;
-    if (!expect_true(util::nonblocking(sockets.peer) == ucall_status_success_k)) return {};
-    std::vector<util::byte_t> payload(65536, util::byte_t {85}), received(payload.size());
-    std::size_t sent {}, read {};
-    bool pending {};
-    io_request_t sending {.operation = io_operation_t::send_k, .descriptor = owned};
-    auto deadline = util::deadline_after(1000000);
-    while (sent != payload.size() || read != payload.size()) {
-        if (!pending && sent != payload.size()) {
-            sending.data = payload.data() + sent;
-            sending.length = payload.size() - sent;
-            sending.deadline = deadline;
-            queue.submit(sending);
-            pending = true;
-        }
-        io_completion_t completed {};
-        if (queue.poll(span<io_completion_t> {&completed, &completed + 1}, io_wait_t::nonblocking_k)) {
-            if (!expect_true(completed.request == &sending && completed.result > 0, "sending ended with {}",
-                             completed.result))
+/** Exhausting the buffers provided at open doubles them from memory already reserved. */
+template <a_ring_queue queue_type_>
+case_result_t test_provides_past_two_buffers() {
+    allocation_ledger_t ledger;
+    {
+        counted_queue_t<queue_type_> queue {counting_allocator<util::byte_t> {ledger}};
+        auto status = queue.open(8, 8192);
+        if (status == ucall_status_unsupported_k) return case_result_t::skipped(generation_refused_k);
+        if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
+        auto& provided = queue.state.provided;
+        if (provided.buffer_count() < 4) return case_result_t::skipped("needs a pool past two buffers");
+        expect_true(provided.provided_buffers == 2 && provided.available_buffers == 2);
+        loopback_pair_t sockets = loopback_pair();
+        if (!expect_true(sockets.connected())) return {};
+        auto const socket = queue.import_socket(std::exchange(sockets.client, -1));
+        if (!expect_true(socket >= 0)) return {};
+        std::size_t const allocations = ledger.allocations;
+        std::vector<util::byte_t> chunk(65536, util::byte_t {7});
+        std::vector<io_completion_t> unreleased;
+        io_request_t receiving {.operation = io_operation_t::receive_k, .descriptor = socket};
+        auto const deadline = util::deadline_after(10000000);
+        while (provided.provided_buffers == 2) {
+            if (!expect_true(send_all(sockets.peer, chunk))) return {};
+            for (std::size_t landed = 0; landed != chunk.size();) {
+                io_completion_t completed {};
+                queue.submit(receiving);
+                if (!expect_true(queue.poll({&completed, 1}, io_wait_t::blocking_k, deadline) == 1)) return {};
+                if (!expect_true(completed.result > 0, "receiving ended with {}", completed.result)) return {};
+                landed += static_cast<std::size_t>(completed.result);
+                // A slice past the pool is a 6.18 backlog, which its socket waits to have back.
+                if (completed.release_token <= provided.memory.size()) unreleased.push_back(completed);
+                else queue.release(completed);
+            }
+            if (!expect_true(util::monotonic_ns() < deadline, "{} slices kept two buffers", unreleased.size()))
                 return {};
-            sent += static_cast<std::size_t>(completed.result);
-            pending = false;
         }
-        if (read != received.size()) {
-            auto count = recv(sockets.peer, received.data() + read, received.size() - read, 0);
-            if (count > 0) read += static_cast<std::size_t>(count);
-            else if (!expect_true(count < 0 && io_pending(-errno), "receiving ended with {}", count)) return {};
-        }
-        if (!expect_true(util::monotonic_ns() < deadline, "{} sent and {} read of {}", sent, read, payload.size()))
-            return {};
+        expect_true(provided.provided_buffers == 4 && ledger.allocations == allocations,
+                    "{} buffers provided after {} allocations", provided.provided_buffers,
+                    ledger.allocations - allocations);
+        for (auto const& completed : unreleased) queue.release(completed);
+        expect_true(provided.available_buffers == provided.provided_buffers);
+        expect_true(queue.close_socket(socket) == 0);
     }
-    expect_true(received == payload);
-    expect_true(queue.close_socket(owned) == 0);
+    expect_true(!ledger.live_bytes && ledger.allocations == ledger.deallocations);
     return {};
 }
 
-/** A receive on @p handle answering @p expected, leaving its slice unreleased;
- *  @p completed names it. */
-template <typename queue_type_>
-void expect_slice(queue_type_& queue, io_request_t& receiving, io_completion_t& completed,
-                  span<util::byte_t const> expected) {
-    queue.submit(receiving);
-    if (!expect_true(queue.poll({&completed, 1}, io_wait_t::blocking_k, util::deadline_after(1000000)) == 1)) return;
-    expect_true(completed.request == &receiving && completed.result > 0 && completed.release_token,
-                "receiving ended with {}", completed.result);
-    expect_true(completed.result > 0 && static_cast<std::size_t>(completed.result) == expected.size() &&
-                std::memcmp(completed.data, expected.data(), expected.size()) == 0);
-}
-
-/** An end of stream names the buffer being filled and consumes none of it, so the next socket's
- *  bytes land right behind the last ones. */
-template <typename queue_type_>
-case_result_t test_end_of_stream() {
-    queue_type_ queue;
-    auto status = queue.open(8, 8);
-    if (status == ucall_status_unsupported_k) return case_result_t::skipped(generation_refused_k);
-    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
-    loopback_pair_t leaving = loopback_pair(), staying = loopback_pair();
-    if (!expect_true(leaving.connected() && staying.connected())) return {};
-    auto const first = queue.import_socket(std::exchange(leaving.client, -1));
-    auto const second = queue.import_socket(std::exchange(staying.client, -1));
-    if (!expect_true(first >= 0 && second >= 0)) return {};
-    auto& provided = queue.state.provided;
-    util::byte_t const bytes[4] {util::byte_t {1}, util::byte_t {2}, util::byte_t {3}, util::byte_t {4}};
-    io_request_t receiving {.operation = io_operation_t::receive_k, .descriptor = first};
-    io_request_t other {.operation = io_operation_t::receive_k, .descriptor = second};
-    io_completion_t completed {};
-    if (!expect_true(send_all(leaving.peer, bytes))) return {};
-    expect_slice(queue, receiving, completed, bytes);
-    util::byte_t const* const landed = completed.data;
-    queue.release(completed);
-    unsigned const before = provided.available_buffers;
-
-    if (!expect_true(::shutdown(leaving.peer, SHUT_WR) == 0)) return {};
-    queue.submit(receiving);
-    if (!expect_true(queue.poll({&completed, 1}, io_wait_t::blocking_k, util::deadline_after(1000000)) == 1)) return {};
-    expect_true(completed.result == 0 && !completed.release_token && !completed.data, "the end answered {}",
-                completed.result);
-    queue.release(completed);
-    expect_true(provided.available_buffers == before && provided.newest_buffer != absent_k &&
-                    provided.records[provided.newest_buffer].consumed_bytes == sizeof(bytes),
-                "{} buffers left of {}", provided.available_buffers, before);
-
-    if (!expect_true(send_all(staying.peer, bytes))) return {};
-    expect_slice(queue, other, completed, bytes);
-    expect_true(completed.data == landed + sizeof(bytes));
-    queue.release(completed);
-    expect_true(queue.close_socket(first) == 0 && queue.close_socket(second) == 0);
-    return {};
-}
-
-/** Two sockets take turns in one buffer, and neither slice moves while the other is unreleased. */
-template <typename queue_type_>
-case_result_t test_sockets_interleave() {
-    queue_type_ queue;
-    auto status = queue.open(8, 8);
-    if (status == ucall_status_unsupported_k) return case_result_t::skipped(generation_refused_k);
-    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
-    loopback_pair_t left = loopback_pair(), right = loopback_pair();
-    if (!expect_true(left.connected() && right.connected())) return {};
-    auto const first = queue.import_socket(std::exchange(left.client, -1));
-    auto const second = queue.import_socket(std::exchange(right.client, -1));
-    if (!expect_true(first >= 0 && second >= 0)) return {};
-    util::byte_t const left_bytes[3] {util::byte_t {11}, util::byte_t {12}, util::byte_t {13}};
-    util::byte_t const right_bytes[5] {util::byte_t {21}, util::byte_t {22}, util::byte_t {23}, util::byte_t {24},
-                                       util::byte_t {25}};
-    io_request_t left_receive {.operation = io_operation_t::receive_k, .descriptor = first};
-    io_request_t right_receive {.operation = io_operation_t::receive_k, .descriptor = second};
-    io_completion_t unreleased[4] {};
-    if (!expect_true(send_all(left.peer, left_bytes))) return {};
-    expect_slice(queue, left_receive, unreleased[0], left_bytes);
-    if (!expect_true(send_all(right.peer, right_bytes))) return {};
-    expect_slice(queue, right_receive, unreleased[1], right_bytes);
-    if (!expect_true(send_all(left.peer, left_bytes))) return {};
-    expect_slice(queue, left_receive, unreleased[2], left_bytes);
-    if (!expect_true(send_all(right.peer, right_bytes))) return {};
-    expect_slice(queue, right_receive, unreleased[3], right_bytes);
-    expect_true(unreleased[1].data == unreleased[0].data + sizeof(left_bytes) &&
-                unreleased[2].data == unreleased[1].data + sizeof(right_bytes) &&
-                unreleased[3].data == unreleased[2].data + sizeof(left_bytes));
-    expect_true(std::memcmp(unreleased[0].data, left_bytes, sizeof(left_bytes)) == 0 &&
-                std::memcmp(unreleased[1].data, right_bytes, sizeof(right_bytes)) == 0);
-    auto& provided = queue.state.provided;
-    auto const& record = provided.records[provided.newest_buffer];
-    expect_true(record.slices_awaiting_release == 4 &&
-                record.consumed_bytes == 2 * sizeof(left_bytes) + 2 * sizeof(right_bytes));
-    for (auto const& completed : unreleased) queue.release(completed);
-    expect_true(!record.slices_awaiting_release && provided.available_buffers == provided.provided_buffers);
-    expect_true(queue.close_socket(first) == 0 && queue.close_socket(second) == 0);
-    return {};
-}
-
-/** Opens beneath a directory with @c OPENAT2 for unbuffered reads, refusing escapes; switches a
- *  buffered descriptor, twice; then reads aligned extents, a short tail, a registered buffer
- *  through @c READ_FIXED, and vectors that @c READV or @c READV_FIXED scatter into. */
-template <typename queue_type_>
-case_result_t test_registered_direct_files() {
-    direct_directory_t directory;
-    if (char const* reason = directory.unusable()) return case_result_t::skipped(reason);
-    queue_type_ queue;
-    auto status = queue.open(8, 8);
-    if (status == ucall_status_unsupported_k) return case_result_t::skipped(generation_refused_k);
-    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
-    std::size_t const alignment = directory.alignment;
-    std::string content(64 * alignment + 123, '\0');
-    for (std::size_t i = 0; i != content.size(); ++i) content[i] = static_cast<char>(file_byte(i));
-    if (!expect_true(directory.write("data.bin", content) && mkfifo(directory.name("fifo").c_str(), 0600) == 0 &&
-                     symlink("/etc/hostname", directory.name("absolute").c_str()) == 0 &&
-                     mkdir(directory.name("subdir").c_str(), 0700) == 0))
-        return {};
-    loopback_pair_t sockets = loopback_pair();
-    if (!expect_true(sockets.connected())) return {};
-    auto const socket = queue.import_socket(std::exchange(sockets.client, -1));
-    if (!expect_true(socket >= 0)) return {};
-    auto const deadline = util::deadline_after(5000000);
-    io_completion_t completed[1] {};
-    auto await = [&](io_request_t& request) {
-        queue.submit(request);
-        while (util::monotonic_ns() < deadline)
-            if (queue.poll(completed, io_wait_t::blocking_k, deadline) == 1 && completed[0].request == &request)
-                return completed[0].result;
-        return util::descriptor_t {-ETIMEDOUT};
-    };
-
-    int file = -1;
-    for (std::string_view path : {"data.bin", "fifo", "subdir", "absolute", "../data.bin", "missing"}) {
-        std::string terminated {path};
-        io_request_t opening {.operation = io_operation_t::file_open_k,
-                              .descriptor = socket,
-                              .data = reinterpret_cast<util::byte_t*>(terminated.data()),
-                              .length = terminated.size() + 1,
-                              .file = {0, directory.descriptor}};
-        util::descriptor_t const opened = await(opening);
-        if (path == "data.bin") {
-            util::file_geometry_t const geometry = opened >= 0 ? util::direct_alignment_of(opened)
-                                                               : util::file_geometry_t {};
-            std::size_t const measured = fu::max_of(geometry.memory_alignment, geometry.offset_alignment);
-            expect_true(opened >= 0 && !geometry.error && geometry.size == content.size() && measured == alignment,
-                        "{} opened as {} measuring {} bytes aligned to {}", path, opened, geometry.size, measured);
-            file = static_cast<int>(opened);
-        }
-        else {
-            expect_true(opened < 0, "{} opened as {}", path, opened);
-            if (opened >= 0) ::close(opened);
-        }
-    }
-    if (!expect_true(file >= 0)) return {};
-
-    util::native_file_t buffered = ::open(directory.name("data.bin").c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    expect_true(util::file_direct_switch(buffered) == ucall_status_success_k &&
-                    util::file_direct_switch(buffered) == ucall_status_success_k &&
-                    (fcntl(buffered, F_GETFL) & (O_DIRECT | O_NONBLOCK)) == O_DIRECT,
-                "the switch left flags {:#x}", fcntl(buffered, F_GETFL));
-    ::close(buffered);
-
-    aligned_bytes_t window {4 * alignment};
-    io_request_t reading {.operation = io_operation_t::file_read_k,
-                          .descriptor = socket,
-                          .data = window.data,
-                          .length = 2 * alignment,
-                          .file = {3 * alignment, file}};
-    expect_true(await(reading) == static_cast<util::descriptor_t>(2 * alignment) &&
-                std::memcmp(window.data, content.data() + 3 * alignment, 2 * alignment) == 0);
-    reading.file.offset = 64 * alignment;
-    reading.length = alignment;
-    expect_true(await(reading) == 123 && std::memcmp(window.data, content.data() + 64 * alignment, 123) == 0);
-
-    memory_registration_t const registration = queue.register_memory(window.bytes());
-    expect_true(registration.pinning() == range_pinning_t::pinned_k && registration.index != io_unregistered_k,
-                "pinning {} bytes was refused", window.size);
-    reading.registered_memory = registration.index;
-    reading.file.offset = 7 * alignment;
-    reading.length = 3 * alignment;
-    expect_true(await(reading) == static_cast<util::descriptor_t>(3 * alignment) &&
-                std::memcmp(window.data, content.data() + 7 * alignment, 3 * alignment) == 0);
-
-    std::memset(window.data, 0, window.size);
-    util::io_vector_t vectors[2] {{window.data, alignment}, {window.data + 2 * alignment, alignment}};
-    io_request_t scattering {.operation = io_operation_t::file_read_vectors_k,
-                             .registered_memory = registration.index,
-                             .descriptor = socket,
-                             .data = reinterpret_cast<util::byte_t*>(vectors),
-                             .length = 2,
-                             .file = {5 * alignment, file}};
-    expect_true(await(scattering) == static_cast<util::descriptor_t>(2 * alignment) &&
-                std::memcmp(window.data, content.data() + 5 * alignment, alignment) == 0 &&
-                std::memcmp(window.data + 2 * alignment, content.data() + 6 * alignment, alignment) == 0);
-    expect_true(queue.statistics.file_reads_asynchronous == 4 && !queue.statistics.file_reads_blocking);
-    ::close(file);
-    expect_true(queue.close_socket(socket) == 0);
-    return {};
-}
-
-/** A zero-copy send completes once the socket took its bytes, and its release only once the
- *  kernel's notification arrived. Loopback copies, as a NIC copies what its stack coalesced, and
- *  that notification counts a fallback without demoting the socket, whose next send pins again. A
- *  send pinning past the locked-memory limit copies its retry alone, and the send after it pins,
- *  while a socket that @c copy_sends marks copies every send, its release completing at once. */
-template <typename queue_type_>
-case_result_t test_zero_copy_sends() {
-    queue_type_ queue;
-    auto status = queue.open(8, 8);
-    if (status == ucall_status_unsupported_k) return case_result_t::skipped(generation_refused_k);
-    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return {};
-    loopback_pair_t sockets = loopback_pair();
-    if (!expect_true(sockets.connected() && util::nonblocking(sockets.peer) == ucall_status_success_k)) return {};
-    auto const socket = queue.import_socket(std::exchange(sockets.client, -1));
-    if (!expect_true(socket >= 0)) return {};
-    aligned_bytes_t window {16384};
-    for (std::size_t i = 0; i != window.size; ++i) window.data[i] = file_byte(i);
-    memory_registration_t const registration = queue.register_memory(window.bytes());
-    auto const deadline = util::deadline_after(5000000);
-    io_completion_t completed[1] {};
-    auto finish = [&](io_request_t& request) {
-        while (util::monotonic_ns() < deadline)
-            if (queue.poll(completed, io_wait_t::blocking_k, deadline) == 1 && completed[0].request == &request)
-                return completed[0].result;
-        return util::descriptor_t {-ETIMEDOUT};
-    };
-    auto await = [&](io_request_t& request) {
-        queue.submit(request);
-        return finish(request);
-    };
-    std::vector<util::byte_t> received;
-    auto drain = [&](std::size_t expected) {
-        util::byte_t buffer[16384];
-        while (received.size() < expected && util::monotonic_ns() < deadline)
-            if (ssize_t const length = recv(sockets.peer, buffer, sizeof(buffer), 0); length > 0)
-                received.insert(received.end(), buffer, buffer + length);
-        return received.size() == expected;
-    };
-    auto send_and_release = [&](io_request_t& sending, io_request_t& release) {
-        received.clear();
-        util::descriptor_t const sent = await(sending);
-        queue.submit(release);
-        expect_true(queue.cancel(release) == ucall_status_success_k);
-        expect_true(finish(release) == 0, "the release reported its socket copying for good");
-        expect_true(drain(static_cast<std::size_t>(fu::max_of<util::descriptor_t>(sent, 0))) &&
-                    std::memcmp(received.data(), window.data, received.size()) == 0);
-        return sent;
-    };
-
-    queue.reserve_releases(1);
-    io_request_t release {.operation = io_operation_t::zero_copy_release_k, .descriptor = socket};
-    io_request_t sending {.operation = io_operation_t::send_zero_copy_k,
-                          .registered_memory = registration.index,
-                          .descriptor = socket,
-                          .data = window.data,
-                          .length = window.size,
-                          .release_request = &release};
-    util::descriptor_t const sent = send_and_release(sending, release);
-    expect_true(sent > 0 && queue.statistics.zero_copy_sends == 1 && queue.statistics.zero_copy_fallbacks == 1,
-                "sending ended with {} after {} sends and {} fallbacks", sent, queue.statistics.zero_copy_sends,
-                queue.statistics.zero_copy_fallbacks);
-    util::descriptor_t const pinned_again = send_and_release(sending, release);
-    expect_true(pinned_again > 0 && queue.statistics.zero_copy_sends == 2,
-                "a copied notification demoted the socket: {} after {} sends", pinned_again,
-                queue.statistics.zero_copy_sends);
-
-    // Root pins past RLIMIT_MEMLOCK, and registered memory was pinned once at registration.
-    if (::geteuid() != 0) {
-        io_request_t unregistered = sending;
-        unregistered.registered_memory = io_unregistered_k;
-        rlimit original {};
-        expect_true(::getrlimit(RLIMIT_MEMLOCK, &original) == 0);
-        rlimit lowered = original;
-        lowered.rlim_cur = 0;
-        expect_true(::setrlimit(RLIMIT_MEMLOCK, &lowered) == 0, "the locked-memory limit stayed");
-        std::uint64_t const fallbacks = queue.statistics.zero_copy_fallbacks;
-        util::descriptor_t const refused = send_and_release(unregistered, release);
-        expect_true(::setrlimit(RLIMIT_MEMLOCK, &original) == 0, "the locked-memory limit stayed lowered");
-        expect_true(refused > 0 && queue.statistics.zero_copy_fallbacks == fallbacks + 1 &&
-                        queue.statistics.zero_copy_sends == 2,
-                    "a refused pinning sent {} after {} sends", refused, queue.statistics.zero_copy_sends);
-        util::descriptor_t const pinned_after = send_and_release(unregistered, release);
-        expect_true(pinned_after > 0 && queue.statistics.zero_copy_sends == 3,
-                    "the send after a refused one copied: {} after {} sends", pinned_after,
-                    queue.statistics.zero_copy_sends);
-    }
-
-    // A socket marked to copy sends without pinning, and its release reports it copying at once.
-    std::uint64_t const pinned_sends = queue.statistics.zero_copy_sends;
-    queue.copy_sends(socket);
-    received.clear();
-    util::descriptor_t const copied = await(sending);
-    expect_true(copied > 0 && queue.statistics.zero_copy_sends == pinned_sends, "a copying socket pinned: {} sends",
-                queue.statistics.zero_copy_sends);
-    expect_true(await(release) == 1, "the release of a copying socket reported pinning");
-    expect_true(drain(static_cast<std::size_t>(copied)) &&
-                std::memcmp(received.data(), window.data, received.size()) == 0);
-    expect_true(queue.close_socket(socket) == 0);
-    return {};
+/** The cases both io_uring queues run beside the shared ones, under the cell @p label names. */
+template <a_ring_queue queue_type_>
+void run_ring_cases(std::string const& label) {
+    run_cell_case(label, "test_failed_submission", test_failed_submission<queue_type_>);
+    run_cell_case(label, "test_ring_receive_in_place", test_ring_receive_in_place<queue_type_>);
+    run_cell_case(label, "test_ring_retains_while_spare", test_ring_retains_while_spare<queue_type_>);
+    run_cell_case(label, "test_provides_past_two_buffers", test_provides_past_two_buffers<queue_type_>);
+    run_cell_case(label, "test_ring_past_file_table", test_ring_past_file_table<queue_type_>);
 }
 
 #pragma endregion Rings
@@ -1083,9 +1156,6 @@ void visit_rebound(ucall_cpu_class_t cpu_class, visit_type_&& visit) {
     default: return visit.template operator()<rebound_queue_t<cpu_class_t::serial_k, queue_type_>>();
     }
 }
-
-/** Why a queue's cells skip on a host that refuses it. */
-inline constexpr char const* queue_refused_k = "the queue is refused on this machine";
 
 /**
  *  @brief One cell per admitted CPU class, labelled like

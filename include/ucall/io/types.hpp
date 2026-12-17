@@ -348,13 +348,14 @@ struct alignas(fu::default_alignment_k) io_statistics_t {
     /** Zero-copy sends the kernel reported copied, refused to pin, or ran out of buffers for. */
     std::uint64_t zero_copy_fallbacks {};
 
-    /** Sends that copied on epoll, io_uring and Registered I/O, demoted zero-copy ones included. */
+    /** Sends that copied, demoted zero-copy ones included. */
     std::uint64_t copying_sends {};
 
-    /** File reads the kernel finishes later: io_uring, Linux or FreeBSD AIO, or overlapped I/O. */
+    /** File reads the kernel finishes later: io_uring, Linux, FreeBSD or macOS AIO, or overlapped
+     *  I/O. */
     std::uint64_t file_reads_asynchronous {};
 
-    /** File reads the queue issued itself and blocked on: posix, macOS, or a full AIO queue. */
+    /** File reads the queue issued itself and blocked on: posix, or a full AIO queue. */
     std::uint64_t file_reads_blocking {};
 };
 

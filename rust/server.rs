@@ -1549,7 +1549,7 @@ pub struct EventLoopStatistics {
     /// several gathered into one, every reply segment to a peer on this host, and every send of a
     /// socket refusing zero-copy, or with no room to track one.
     pub copying_sends: u64,
-    /// File reads handed to the kernel to finish later: io_uring, Linux or FreeBSD AIO, or
+    /// File reads handed to the kernel to finish later: io_uring, Linux, FreeBSD or macOS AIO, or
     /// overlapped reads.
     pub file_reads_asynchronous: u64,
     /// File reads the loop issued itself and blocked on, as the posix backend and macOS do.

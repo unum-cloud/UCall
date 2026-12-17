@@ -123,20 +123,19 @@ static void test_cpu_class_ceiling() {
     expect_true(status == ucall_status_invalid_argument_k, "a value no class takes is refused");
 }
 
-static case_result_t test_origin_reuse_and_fairness() {
-#if UCALL_WITH_POSIX
+static void test_origin_reuse_and_fairness(sweep_cell_t const& cell) {
     // The library builds a serial client over every queue, so the handle reads as that network's.
     using network_t = serial_network<uc::io_queues_t>;
     ucall_client_t handle {};
     ucall_outcome_t outcome {};
     ucall_client_options_t config {};
-    config.backend = ucall_io_backend_posix_k;
+    config.backend = cell.backend;
     config.cpu_class_ceiling = ucall_cpu_class_serial_k;
     config.max_concurrent_connections = 3;
     config.max_concurrent_calls = 4;
     ucall_client_init_t init {&handle, &outcome, &config, nullptr};
     ucall_client_init(&init);
-    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return {};
+    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return;
     auto& client = *static_cast<network_t::client_t*>(handle);
     for (auto url :
          {"http://127.0.0.1:18545/", "http://127.0.0.1:18545/", "http://127.0.0.1:18546/", "http://127.0.0.1:18545/"}) {
@@ -190,28 +189,23 @@ static case_result_t test_origin_reuse_and_fairness() {
                 origin.waiting_head == &client.exchanges[3]);
     expect_true(released.transport.stage == network_t::transport_stage_t::closing_k);
     ucall_client_free(handle);
-    return {};
-#else
-    return case_result_t::skipped("built without UCALL_WITH_POSIX");
-#endif
 }
 
 /** An open connection at a depth of sixteen takes every one of sixteen waiting calls into one
  *  output, in call order, so a single send takes them all. */
-static case_result_t test_client_batches_sends() {
-#if UCALL_WITH_POSIX
+static void test_client_batches_sends(sweep_cell_t const& cell) {
     // The library builds a serial client over every queue, so the handle reads as that network's.
     using network_t = serial_network<uc::io_queues_t>;
     ucall_client_t handle {};
     ucall_outcome_t outcome {};
     ucall_client_options_t config {};
-    config.backend = ucall_io_backend_posix_k;
+    config.backend = cell.backend;
     config.cpu_class_ceiling = ucall_cpu_class_serial_k;
     config.max_concurrent_connections = 1;
     config.max_pipelined_calls = 16;
     ucall_client_init_t init {&handle, &outcome, &config, nullptr};
     ucall_client_init(&init);
-    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return {};
+    if (!expect_true(outcome.status == ucall_status_success_k, "{}", ucall_status_name(outcome.status))) return;
     auto& client = *static_cast<network_t::client_t*>(handle);
     for (std::size_t i = 0; i != 16; ++i) {
         ucall_client_call_t call {};
@@ -246,10 +240,6 @@ static case_result_t test_client_batches_sends() {
     expect_true(requests == 16, "one output holds {} requests", requests);
     client.queue->stop();
     ucall_client_free(handle);
-    return {};
-#else
-    return case_result_t::skipped("built without UCALL_WITH_POSIX");
-#endif
 }
 #pragma endregion Queues
 
@@ -890,11 +880,13 @@ void run_loops_cases(sweep_cell_t const& cell, std::string const& cell_label) {
                       cell);
     }
 #endif
+    if (cell.security == ucall_security_none_k && cell.cpu_class_ceiling == ucall_cpu_class_unknown_k) {
+        run_cell_case(cell_label, "test_origin_reuse_and_fairness", test_origin_reuse_and_fairness, cell);
+        run_cell_case(cell_label, "test_client_batches_sends", test_client_batches_sends, cell);
+    }
     if (cell.security == ucall_security_none_k && cell.cpu_class_ceiling == ucall_cpu_class_unknown_k &&
         cell.backend == ucall_io_backend_posix_k) {
         run_cell_case(cell_label, "test_ring_refused_at_init_falls_back", test_ring_refused_at_init_falls_back);
-        run_cell_case(cell_label, "test_origin_reuse_and_fairness", test_origin_reuse_and_fairness);
-        run_cell_case(cell_label, "test_client_batches_sends", test_client_batches_sends);
         run_cell_case(cell_label, "test_queue_faults", test_queue_faults);
     }
 #if UCALL_OS_POSIX_

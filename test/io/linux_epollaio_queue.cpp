@@ -2,14 +2,14 @@
  *  @file test/io/linux_epollaio_queue.cpp
  *  @author Ash Vardanian
  *  @date October 19, 2026
- *  @brief The epoll and Linux AIO queue under every admitted CPU class: the shared queue cases,
- *      AIO reads and zero-copy sends.
+ *  @brief The epoll and Linux AIO queue under every admitted CPU class: the shared queue cases
+ *      and AIO reads.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
 #include "ucall/io/linux_epollaio_queue.hpp" // `linux_epollaio_queue_t`
 
-#include "io/queues.hpp" // `run_queue_cases`, `test_queue_duplex`, `direct_files_t`
+#include "io/queues.hpp" // `run_queue_cases`, `run_shared_cases`, `direct_files_t`
 
 namespace unum::ucall::test::io {
 
@@ -101,82 +101,11 @@ static case_result_t test_epollaio_reads() {
     return {};
 }
 
-/** A @c MSG_ZEROCOPY send completes once the socket took its bytes, and its release only once the
- *  error queue reported it. Loopback copies, and that report counts a fallback without demoting
- *  the socket, whose next send pins again; once @c copy_sends marks the socket, its sends copy and
- *  each release completes at once, reporting the socket copying. */
-template <typename queue_type_>
-static case_result_t test_epollaio_zero_copy_sends() {
-    queue_type_ queue;
-    ucall_status_t const opened = queue.open(8, 8);
-    if (opened == ucall_status_unsupported_k) return case_result_t::skipped(aio_refused_k);
-    if (!expect_true(opened == ucall_status_success_k)) return {};
-    loopback_pair_t sockets = loopback_pair();
-    if (!expect_true(sockets.connected() && util::nonblocking(sockets.client) == ucall_status_success_k &&
-                     util::nonblocking(sockets.peer) == ucall_status_success_k))
-        return {};
-    aligned_bytes_t window {16384};
-    for (std::size_t i = 0; i != window.size; ++i) window.data[i] = file_byte(i);
-    auto const deadline = util::deadline_after(5000000);
-    std::string received;
-    auto drain = [&](std::size_t expected) {
-        char buffer[16384];
-        while (received.size() < expected && util::monotonic_ns() < deadline)
-            if (ssize_t const length = recv(sockets.peer, buffer, sizeof(buffer), 0); length > 0)
-                received.append(buffer, static_cast<std::size_t>(length));
-        return received.size() == expected && std::memcmp(received.data(), window.data, received.size()) == 0;
-    };
-
-    queue.reserve_releases(1);
-    io_request_t release {.operation = io_operation_t::zero_copy_release_k, .descriptor = sockets.client};
-    io_request_t sending {.operation = io_operation_t::send_zero_copy_k,
-                          .descriptor = sockets.client,
-                          .data = window.data,
-                          .length = window.size,
-                          .release_request = &release};
-    descriptor_t const sent = await(queue, sending, deadline);
-    expect_true(sent > 0 && queue.statistics.zero_copy_sends == 1, "sending ended with {} after {} sends", sent,
-                queue.statistics.zero_copy_sends);
-    queue.submit(release);
-    expect_true(queue.cancel(release) == ucall_status_success_k);
-    expect_true(finish(queue, release, deadline) == 0 && queue.statistics.zero_copy_fallbacks == 1,
-                "the release completed with {} fallbacks counted", queue.statistics.zero_copy_fallbacks);
-    expect_true(drain(static_cast<std::size_t>(sent)));
-
-    received.clear();
-    descriptor_t const pinned = await(queue, sending, deadline);
-    expect_true(pinned > 0 && queue.statistics.zero_copy_sends == 2, "a copied report demoted the socket: {} sends",
-                queue.statistics.zero_copy_sends);
-    queue.submit(release);
-    expect_true(finish(queue, release, deadline) == 0);
-    expect_true(drain(static_cast<std::size_t>(pinned)));
-
-    received.clear();
-    queue.copy_sends(sockets.client);
-    descriptor_t const copied = await(queue, sending, deadline);
-    expect_true(copied > 0 && queue.statistics.zero_copy_sends == 2, "a copying socket pinned: {} sends",
-                queue.statistics.zero_copy_sends);
-    expect_true(await(queue, release, deadline) == 1);
-    expect_true(drain(static_cast<std::size_t>(copied)));
-    expect_true(queue.close_socket(std::exchange(sockets.client, -1)) == 0);
-    return {};
-}
-
 void run_linux_epollaio_queue_cases() {
     run_queue_cases<linux_epollaio_queue_t>(
         ucall_io_backend_linux_epollaio_k, []<typename queue_type_>(std::string const& label) {
-            run_test_case(called("test_queue_cell", label).c_str(), [] {
-                return keeping_descriptors([] {
-                    split_mix_generator_t generator {case_stream_key()};
-                    test_queue_duplex<queue_type_>(generator);
-                    test_gathered_send<queue_type_>(generator);
-                    test_accept_batch<queue_type_>();
-                    test_sends_count_once<queue_type_>();
-                });
-            });
-            run_cell_case(label, "test_direct_files", test_direct_files<queue_type_>);
+            run_shared_cases<queue_type_>(label);
             run_cell_case(label, "test_epollaio_reads", test_epollaio_reads<queue_type_>);
-            run_cell_case(label, "test_epollaio_zero_copy_sends", test_epollaio_zero_copy_sends<queue_type_>);
         });
 }
 

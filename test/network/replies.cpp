@@ -1129,13 +1129,10 @@ static case_result_t test_linger_then_reset(sweep_cell_t const& cell) {
 #endif
 }
 
-/** A ring's zero-copy send that would pin past the locked-memory limit falls back to copying, so
+/** A zero-copy send that would pin past the locked-memory limit falls back to copying, so
  *  a four-mebibyte reply still arrives whole rather than cutting the connection. */
 static case_result_t test_zero_copy_pins_past_memlock(sweep_cell_t const& cell) {
     split_mix_generator_t generator {case_stream_key()};
-    bool const ring = cell.backend == ucall_io_backend_linux_uring612_k ||
-                      cell.backend == ucall_io_backend_linux_uring618_k;
-    if (!ring) return case_result_t::skipped("needs an io_uring backend, the one pinning sends against RLIMIT_MEMLOCK");
     if (::geteuid() == 0)
         return case_result_t::skipped("needs an unprivileged user, as root pins without RLIMIT_MEMLOCK");
     std::size_t const body_length = std::size_t {4} << 20;
@@ -1146,7 +1143,7 @@ static case_result_t test_zero_copy_pins_past_memlock(sweep_cell_t const& cell) 
         return {};
     fixture.serve_in_background();
     {
-        // An echo on another connection proves the loop registered rings under the lowered limit.
+        // An echo on another connection proves the loop set its queue up before the limit drops.
         raw_client_t warm;
         if (!expect_true(warm.connect(fixture.address))) return {};
         std::string_view const echo = "POST /echo/1 HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nok";
@@ -1740,7 +1737,8 @@ void run_replies_cases(sweep_cell_t const& cell, std::string const& cell_label) 
         run_cell_case(cell_label, "test_file_fairness", test_file_fairness, cell);
     }
     if (cell.security == ucall_security_none_k &&
-        (cell.backend == ucall_io_backend_linux_uring612_k || cell.backend == ucall_io_backend_linux_uring618_k)) {
+        (cell.backend == ucall_io_backend_linux_epollaio_k || cell.backend == ucall_io_backend_linux_uring612_k ||
+         cell.backend == ucall_io_backend_linux_uring618_k)) {
         run_cell_case(cell_label, "test_zero_copy_pins_past_memlock", test_zero_copy_pins_past_memlock, cell);
     }
     if (cell.security == ucall_security_none_k && cell.cpu_class_ceiling == ucall_cpu_class_unknown_k)
