@@ -436,6 +436,49 @@ void test_gathered_send(split_mix_generator_t& generator) {
     expect_true(queue.close_socket(owned) == 0);
 }
 
+/** Each send that leaves counts once, copied where no release is reserved to pin it, and one the
+ *  kernel refuses counts nowhere. */
+template <typename queue_type_>
+void test_sends_count_once() {
+    queue_type_ queue;
+    auto const status = queue.open(4, 4);
+    if (!expect_true(status == ucall_status_success_k, "{}", ucall_status_name(status))) return;
+    loopback_pair_t sockets = loopback_pair();
+    if (!expect_true(sockets.connected() && util::nonblocking(sockets.client) == ucall_status_success_k)) return;
+    auto const owned = queue.import_socket(std::exchange(sockets.client, -1));
+    if (!expect_true(owned >= 0, "importing ended with {}", owned)) return;
+    auto const deadline = util::deadline_after(5000000);
+    util::byte_t content[1] {util::byte_t {42}};
+    util::io_vector_t vector {content, sizeof(content)};
+    io_request_t release {.operation = io_operation_t::zero_copy_release_k, .descriptor = owned};
+    io_request_t sends[] {
+        {.operation = io_operation_t::send_k, .descriptor = owned, .data = content, .length = sizeof(content)},
+        {.operation = io_operation_t::send_vectors_k,
+         .descriptor = owned,
+         .data = reinterpret_cast<util::byte_t*>(&vector),
+         .length = 1},
+        {.operation = io_operation_t::send_zero_copy_k,
+         .descriptor = owned,
+         .data = content,
+         .length = sizeof(content),
+         .release_request = &release}};
+    std::uint64_t left = 0;
+    for (auto& sending : sends) {
+        expect_true(await(queue, sending, deadline) == 1);
+        expect_true(queue.statistics.copying_sends == ++left && !queue.statistics.zero_copy_sends,
+                    "{} sends counted as {} copied and {} pinned", left, queue.statistics.copying_sends,
+                    queue.statistics.zero_copy_sends);
+    }
+    io_request_t shutting {.operation = io_operation_t::shutdown_k, .descriptor = owned};
+    expect_true(await(queue, shutting, deadline) == 0);
+    for (auto& sending : sends) {
+        util::descriptor_t const refused = await(queue, sending, deadline);
+        expect_true(refused == -EPIPE && queue.statistics.copying_sends == left,
+                    "a send past the shutdown ended with {} after {} counted", refused, queue.statistics.copying_sends);
+    }
+    expect_true(queue.close_socket(owned) == 0);
+}
+
 #pragma endregion Every Queue
 
 #if UCALL_WITH_LINUX_URING
@@ -977,11 +1020,11 @@ case_result_t test_zero_copy_sends() {
         std::uint64_t const fallbacks = queue.statistics.zero_copy_fallbacks;
         util::descriptor_t const refused = send_and_release(unregistered, release);
         expect_true(::setrlimit(RLIMIT_MEMLOCK, &original) == 0, "the locked-memory limit stayed lowered");
-        expect_true(
-            refused > 0 && queue.statistics.zero_copy_fallbacks > fallbacks && queue.statistics.zero_copy_sends == 3,
-            "a refused pinning sent {} after {} sends", refused, queue.statistics.zero_copy_sends);
+        expect_true(refused > 0 && queue.statistics.zero_copy_fallbacks == fallbacks + 1 &&
+                        queue.statistics.zero_copy_sends == 2,
+                    "a refused pinning sent {} after {} sends", refused, queue.statistics.zero_copy_sends);
         util::descriptor_t const pinned_after = send_and_release(unregistered, release);
-        expect_true(pinned_after > 0 && queue.statistics.zero_copy_sends == 4,
+        expect_true(pinned_after > 0 && queue.statistics.zero_copy_sends == 3,
                     "the send after a refused one copied: {} after {} sends", pinned_after,
                     queue.statistics.zero_copy_sends);
     }

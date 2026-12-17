@@ -724,7 +724,6 @@ struct windows_rio_queue {
             if (slice != absent_k) slices.release(slice);
             return overlapped.complete(request, -socket_last_error(), statistics);
         }
-        tally<atomic_ref_template_>(slice == absent_k ? statistics.zero_copy_sends : statistics.copying_sends);
         socket.slices[transmit_direction_k] = slice;
         begin(index, transmit_direction_k, request);
         return ucall_status_success_k;
@@ -823,6 +822,8 @@ struct windows_rio_queue {
             else if (answer < 0 && operation.stage == operation_stage_t::cancelling_k) answer = -ECANCELED;
             io_completion_t completion {&request, answer};
             unsigned const slice = std::exchange(socket.slices[direction], absent_k);
+            if (direction == transmit_direction_k && answer >= 0)
+                tally<atomic_ref_template_>(slice == absent_k ? statistics.zero_copy_sends : statistics.copying_sends);
             if (direction == receive_direction_k && answer > 0) fill_received_slice(completion, slice);
             else if (slice != absent_k) slices.release(slice);
             if (operation.timed != absent_k) untime(index, direction);

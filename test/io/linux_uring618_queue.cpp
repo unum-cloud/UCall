@@ -269,6 +269,7 @@ void run_linux_uring618_queue_cases() {
                     test_gathered_send<queue_type_>(generator);
                     test_wait_follows_rounds<queue_type_>();
                     test_accept_batch<queue_type_>();
+                    test_sends_count_once<queue_type_>();
                 });
             });
             run_cell_case(label, "test_failed_submission", test_failed_submission<queue_type_>);

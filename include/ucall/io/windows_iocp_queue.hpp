@@ -710,7 +710,8 @@ struct windows_overlapped {
         release(index);
         --taken_operations;
         tally<atomic_ref_template_>(statistics.completions);
-        if (request.operation == io_operation_t::send_k && result >= 0)
+        if ((request.operation == io_operation_t::send_k || request.operation == io_operation_t::send_zero_copy_k) &&
+            result >= 0)
             tally<atomic_ref_template_>(statistics.copying_sends);
         return {&request, result};
     }

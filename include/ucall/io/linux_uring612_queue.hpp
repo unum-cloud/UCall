@@ -1051,6 +1051,10 @@ struct uring_operations {
         if (operation.request->operation == io_operation_t::file_open_k && completion.res >= 0)
             operation.result = open_native_file_finish(completion.res);
         expire(operation, completion.res);
+        io_operation_t const kind = operation.request->operation;
+        if (completion.res >= 0 && (kind == io_operation_t::send_k || kind == io_operation_t::send_zero_copy_k ||
+                                    kind == io_operation_t::send_vectors_k))
+            tally<state_type_::template atomic_ref>(state.statistics.copying_sends);
         if (completion.res != -ENOBUFS || operation.stage == uring_operation_stage_t::cancelling_k ||
             state.stage != uring_queue_stage_t::running_k)
             complete(operation);
@@ -1271,7 +1275,6 @@ struct uring_zero_copy {
         ++outstanding_notifications;
         release.paired_operation = operations.index_of(operation);
         operation.paired_operation = operations.index_of(release);
-        tally<atomic_ref_template_>(statistics.zero_copy_sends);
     }
 
     /** Completes a submitted release once no notification it counts is due; one no zero-copy send
@@ -1313,6 +1316,7 @@ struct uring_zero_copy {
             auto& send = operations[std::exchange(release.paired_operation, absent_k)];
             send.paired_operation = absent_k;
             send.result = completion.res;
+            if (completion.res >= 0) tally<atomic_ref_template_>(statistics.zero_copy_sends);
             if (!(completion.flags & IORING_CQE_F_MORE)) {
                 --release.outstanding_notifications;
                 --outstanding_notifications;
@@ -1324,7 +1328,9 @@ struct uring_zero_copy {
                 send.stage != uring_operation_stage_t::cancelling_k) {
                 send.socket_slot->zero_copy = completion.res == -ENOMEM ? zero_copy_stage_t::refused_k
                                                                         : zero_copy_stage_t::copying_k;
-                tally<atomic_ref_template_>(statistics.zero_copy_fallbacks);
+                // A refusal with a notification still due counts once that reports no pinning.
+                if (!(completion.flags & IORING_CQE_F_MORE))
+                    tally<atomic_ref_template_>(statistics.zero_copy_fallbacks);
                 // The retry counts itself in flight again once submitted.
                 --operations.outstanding_operations;
                 send.stage = uring_operation_stage_t::waiting_k;
@@ -1359,10 +1365,7 @@ void uring_prepare(io_uring_sqe* submission, typename operations_type_::operatio
         io_uring_prep_connect(submission, socket, reinterpret_cast<sockaddr*>(request.data),
                               static_cast<socklen_t>(request.length));
         break;
-    case io_operation_t::send_k:
-        io_uring_prep_send(submission, socket, request.data, sent, MSG_NOSIGNAL);
-        tally<state_type_::template atomic_ref>(state.statistics.copying_sends);
-        break;
+    case io_operation_t::send_k: io_uring_prep_send(submission, socket, request.data, sent, MSG_NOSIGNAL); break;
     case io_operation_t::send_zero_copy_k:
         if (unsigned const release = zero_copy.pair_release(operation, operations);
             release != operation_list_t::absent_k) {
@@ -1370,7 +1373,6 @@ void uring_prepare(io_uring_sqe* submission, typename operations_type_::operatio
             break;
         }
         io_uring_prep_send(submission, socket, request.data, sent, MSG_NOSIGNAL);
-        tally<state_type_::template atomic_ref>(state.statistics.copying_sends);
         // A send the kernel refused to pin copies once, and the socket's next send pins again.
         if (operation.socket_slot->zero_copy == zero_copy_stage_t::refused_k)
             operation.socket_slot->zero_copy = zero_copy_stage_t::untried_k;
@@ -1383,7 +1385,6 @@ void uring_prepare(io_uring_sqe* submission, typename operations_type_::operatio
         message.msg_iovlen = static_cast<decltype(message.msg_iovlen)>(
             fu::min_of<std::size_t>(request.length, io_send_vectors_limit_k));
         io_uring_prep_sendmsg(submission, socket, &message, MSG_NOSIGNAL);
-        tally<state_type_::template atomic_ref>(state.statistics.copying_sends);
         break;
     }
     case io_operation_t::read_k:

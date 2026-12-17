@@ -630,7 +630,10 @@ inline descriptor_t attempt_io(io_request_t& request, operation_stage_t& stage, 
         return utilities::read_native_file_vectors(request.file.handle, io_vectors(request), request.file.offset);
     case io_operation_t::zero_copy_release_k: return 1;
     }
-    return result >= 0 ? static_cast<descriptor_t>(result) : -errno;
+    if (result < 0) return -errno;
+    if (io_direction(request.operation) == io_direction_t::transmit_k)
+        tally<atomic_ref_template_>(statistics.copying_sends);
+    return static_cast<descriptor_t>(result);
 }
 
 inline bool io_pending(descriptor_t result) noexcept {
@@ -714,9 +717,6 @@ io_completion_t readiness_finish(queue_type_& queue, unsigned index, descriptor_
     queue.free_list(index).push(queue.operations, index);
     --queue.taken_operations;
     tally<atomic_ref_template_>(queue.statistics.completions);
-    if ((request.operation == io_operation_t::send_k || request.operation == io_operation_t::send_vectors_k) &&
-        result >= 0)
-        tally<atomic_ref_template_>(queue.statistics.copying_sends);
     return {&request, result};
 }
 
