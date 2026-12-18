@@ -15,7 +15,7 @@ from std.ffi import c_int, c_size_t
 from std.memory import stack_allocation
 
 from ucall.library import Library
-from ucall.server import Server, _array, _outcome_in, _pointer_in, _view_in
+from ucall.server import Server
 from ucall.types import (
     Address,
     Backend,
@@ -34,7 +34,12 @@ from ucall.types import (
     Security,
     Status,
     Verb,
+    _array,
     _cross,
+    _outcome_in,
+    _read_only,
+    _pointer_in,
+    _view_in,
 )
 
 # region Signatures
@@ -298,12 +303,12 @@ struct ClientCall(Copyable, Movable):
     @staticmethod
     def post(url: String, body: Span[Byte, _]) -> Self:
         """A POST of `body` to `url` with no headers."""
-        return Self(Verb.POST, url, List[String](), _copied(body), ClientCallOptions())
+        return Self(Verb.POST, url, List[String](), List[Byte](body), ClientCallOptions())
 
     @staticmethod
     def put(url: String, body: Span[Byte, _]) -> Self:
         """A PUT of `body` to `url` with no headers."""
-        return Self(Verb.PUT, url, List[String](), _copied(body), ClientCallOptions())
+        return Self(Verb.PUT, url, List[String](), List[Byte](body), ClientCallOptions())
 
     @staticmethod
     def delete(url: String) -> Self:
@@ -313,15 +318,7 @@ struct ClientCall(Copyable, Movable):
     @staticmethod
     def patch(url: String, body: Span[Byte, _]) -> Self:
         """A PATCH of `body` to `url` with no headers."""
-        return Self(Verb.PATCH, url, List[String](), _copied(body), ClientCallOptions())
-
-
-def _copied(bytes: Span[Byte, _]) -> List[Byte]:
-    """An owned copy of bytes owned elsewhere, which a call keeps until it completes."""
-    var copy = List[Byte](capacity=len(bytes))
-    for byte in bytes:
-        copy.append(byte)
-    return copy^
+        return Self(Verb.PATCH, url, List[String](), List[Byte](body), ClientCallOptions())
 
 
 @fieldwise_init
@@ -453,7 +450,7 @@ struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
             ClientInitArguments(
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer[ClientOptionsArguments, ImmUntrackedOrigin](unsafe_from_address=Int(config)),
+                _read_only(config),
                 config.unsafe_offset(1).unsafe_origin_cast[MutUntrackedOrigin](),
             ),
             library.symbols().client_init,
@@ -491,13 +488,13 @@ struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
         ref call = slot.request.value()
         slot.headers.clear()
         for ref line in call.headers:
-            slot.headers.append(BytesView.of(StringSlice(line)).arguments())
+            slot.headers.append(BytesView.of(StringSpan(line)).arguments())
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
         _cross(
             ClientCallArguments(
                 self.handle,
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                BytesView.of(StringSlice(call.url)).arguments(),
+                BytesView.of(StringSpan(call.url)).arguments(),
                 call.verb,
                 _array(slot.headers),
                 c_size_t(len(slot.headers)),
@@ -626,9 +623,9 @@ struct Client[origin: ImmOrigin = ImmUntrackedOrigin](Movable):
         )
         self.library._check(outcome[unsafe_offset=0], "ucall_client_take_completed_call")
         var done = self._complete(completion[unsafe_offset=0], "ucall_client_take_completed_call")
-        if done.response:
-            return done.response.take()
-        raise done.error.value()
+        guard done.response else:
+            raise done.error.value()
+        return done.response.take()
 
     def get(mut self, url: String) raises Error -> Response:
         """Fetches `url` and polls until the response arrives."""
@@ -750,7 +747,7 @@ struct Response(Movable):
         self.library._check(outcome[unsafe_offset=0], "ucall_client_response_body")
         return body[unsafe_offset=0].span[ImmOrigin(origin_of(self))]()
 
-    def header(ref self, name: StringSlice) -> Optional[Span[Byte, ImmOrigin(origin_of(self))]]:
+    def header(ref self, name: StringSpan) -> Optional[Span[Byte, ImmOrigin(origin_of(self))]]:
         """The value of header `name`, matched case-insensitively, or `None` without one.
         Calls `ucall_client_response_header`."""
         var value = _view_in(stack_allocation[1, BytesView[ImmUntrackedOrigin]]())

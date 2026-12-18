@@ -79,6 +79,8 @@ from ucall.types import (
     Release,
     Status,
     _cross,
+    _outcome_in,
+    _read_only,
     text_at,
 )
 
@@ -115,9 +117,9 @@ def _resolve[
     stale library name the symbol it is missing instead of dying without a message.
     """
     comptime assert __fn_type_is_cabi[Signature](), 'the signature must declare abi("C")'
-    if case .Some(address) = handle.get_symbol[NoneType](name):
-        return Pointer(to=address).unsafe_bitcast[Signature]()[]
-    raise Error(Status.SYMBOL_MISSING, name)
+    guard case .some(address) = handle.get_symbol[NoneType](name) else:
+        raise Error(Status.SYMBOL_MISSING, name)
+    return Pointer(to=address).unsafe_bitcast[Signature]()[]
 
 
 def _version(version: VersionOf) -> Tuple[Int, Int, Int]:
@@ -424,67 +426,51 @@ struct Library(ImplicitlyCopyable):
         Calls `ucall_status_name`."""
         return text_at(self.symbols().status_name(c_int(status.code)))
 
-    def status_from_name(self, name: StringSlice) raises Error -> Status:
+    def status_from_name(self, name: StringSpan) raises Error -> Status:
         """Reads a spelling back. Calls `ucall_status_from_name`.
 
         Raises:
             `Error` with `INVALID_ARGUMENT` on a spelling no status has.
         """
-        var read = stack_allocation[1, c_int]().unsafe_origin_cast[MutAnyOrigin]()
-        var status = self.symbols().status_from_name(BytesView.of(name).arguments(), read)
-        if status != c_int(0):
-            raise Error(Status.of(status), "ucall_status_from_name")
-        return Status.of(read[unsafe_offset=0])
+        return Status.of(self._from_name(self.symbols().status_from_name, name, "ucall_status_from_name"))
 
     def io_backend_name(self, backend: Backend) -> String:
         """The library's spelling of an I/O backend, as `LINUX_URING618` spells "linux-uring618".
         Calls `ucall_io_backend_name`."""
         return text_at(self.symbols().io_backend_name(backend.code))
 
-    def io_backend_from_name(self, name: StringSlice) raises Error -> Backend:
+    def io_backend_from_name(self, name: StringSpan) raises Error -> Backend:
         """Reads a spelling back. Calls `ucall_io_backend_from_name`.
 
         Raises:
             `Error` with `INVALID_ARGUMENT` on a spelling no backend has.
         """
-        var read = stack_allocation[1, c_int]().unsafe_origin_cast[MutAnyOrigin]()
-        var status = self.symbols().io_backend_from_name(BytesView.of(name).arguments(), read)
-        if status != c_int(0):
-            raise Error(Status.of(status), "ucall_io_backend_from_name")
-        return Backend(read[unsafe_offset=0])
+        return Backend(self._from_name(self.symbols().io_backend_from_name, name, "ucall_io_backend_from_name"))
 
     def cpu_class_name(self, cpu_class: CPUClass) -> String:
         """The library's spelling of a CPU class, as `AWS_G5` spells "aws-g5". Calls `ucall_cpu_class_name`."""
         return text_at(self.symbols().cpu_class_name(cpu_class.code))
 
-    def cpu_class_from_name(self, name: StringSlice) raises Error -> CPUClass:
+    def cpu_class_from_name(self, name: StringSpan) raises Error -> CPUClass:
         """Reads a spelling back. Calls `ucall_cpu_class_from_name`.
 
         Raises:
             `Error` with `INVALID_ARGUMENT` on a spelling no CPU class has.
         """
-        var read = stack_allocation[1, c_int]().unsafe_origin_cast[MutAnyOrigin]()
-        var status = self.symbols().cpu_class_from_name(BytesView.of(name).arguments(), read)
-        if status != c_int(0):
-            raise Error(Status.of(status), "ucall_cpu_class_from_name")
-        return CPUClass(read[unsafe_offset=0])
+        return CPUClass(self._from_name(self.symbols().cpu_class_from_name, name, "ucall_cpu_class_from_name"))
 
     def key_exchange_name(self, key_exchange: KeyExchange) -> String:
         """The library's spelling of a key exchange, as `X25519_MLKEM768` spells "x25519-mlkem768".
         Calls `ucall_key_exchange_name`."""
         return text_at(self.symbols().key_exchange_name(key_exchange.code))
 
-    def key_exchange_from_name(self, name: StringSlice) raises Error -> KeyExchange:
+    def key_exchange_from_name(self, name: StringSpan) raises Error -> KeyExchange:
         """Reads a spelling back. Calls `ucall_key_exchange_from_name`.
 
         Raises:
             `Error` with `INVALID_ARGUMENT` on a spelling no key exchange has.
         """
-        var read = stack_allocation[1, c_int]().unsafe_origin_cast[MutAnyOrigin]()
-        var status = self.symbols().key_exchange_from_name(BytesView.of(name).arguments(), read)
-        if status != c_int(0):
-            raise Error(Status.of(status), "ucall_key_exchange_from_name")
-        return KeyExchange(read[unsafe_offset=0])
+        return KeyExchange(self._from_name(self.symbols().key_exchange_from_name, name, "ucall_key_exchange_from_name"))
 
     def decode_percent(self, encoded: Span[Byte, _], mode: PercentMode) raises Error -> List[Byte]:
         """Decodes the `%XX` escapes of `encoded`, like a query value, and '+' as a space in `QUERY`
@@ -524,8 +510,7 @@ struct Library(ImplicitlyCopyable):
             `Error` if the operating system offers no entropy.
         """
         var keys = stack_allocation[2, NoiseKey]().unsafe_origin_cast[MutAnyOrigin]()
-        var outcome = stack_allocation[1, Outcome]().unsafe_origin_cast[MutAnyOrigin]()
-        outcome[unsafe_offset=0] = Outcome()
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
         _cross(
             NoiseKeyGenerateArguments(
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
@@ -552,18 +537,24 @@ struct Library(ImplicitlyCopyable):
         """
         var keys = stack_allocation[2, NoiseKey]().unsafe_origin_cast[MutAnyOrigin]()
         keys[unsafe_offset=0] = private_key
-        var outcome = stack_allocation[1, Outcome]().unsafe_origin_cast[MutAnyOrigin]()
-        outcome[unsafe_offset=0] = Outcome()
+        var outcome = _outcome_in(stack_allocation[1, Outcome]())
         _cross(
             NoiseKeyDeriveArguments(
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer[NoiseKey, ImmUntrackedOrigin](unsafe_from_address=Int(keys)),
+                _read_only(keys),
                 keys.unsafe_offset(1).unsafe_origin_cast[MutUntrackedOrigin](),
             ),
             self.symbols().noise_key_derive,
         )
         self._check(outcome[unsafe_offset=0], "ucall_noise_key_derive")
         return keys[unsafe_offset=1]
+
+    def _from_name(self, verb: FromName, name: StringSpan, symbol: StaticString) raises Error -> c_int:
+        """Reads an enumerator through its native name table."""
+        var value = c_int(0)
+        var status = verb(BytesView.of(name).arguments(), Pointer(to=value).unsafe_origin_cast[MutAnyOrigin]())
+        self._check(Outcome(status, None), symbol)
+        return value
 
     def _error(self, outcome: Outcome, symbol: StaticString) -> Error:
         """The failure a final outcome reports, its status spelled by the library's own table."""

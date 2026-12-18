@@ -11,5 +11,5 @@ name = "ucall_server"
 path = "ucall_server.rs"
 
 [dependencies]
-forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "cde00da6d51120dabc366f553c3b9a8dad7d1d17" }
+forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "05717a3fa24ff49d679ab8c437d005d7949329fc" }
 ucall = { path = ".." }

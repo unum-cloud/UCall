@@ -5,7 +5,7 @@ Handlers are compile-time parameters of their endpoints, and every verb lives on
 
 ## Installation
 
-The package needs Mojo 1.2 through Pixi, on Linux x86-64, Linux AArch64 or macOS on Apple silicon, and glibc 2.39 or newer on Linux.
+The package needs Mojo 1.3 through Pixi, on Linux x86-64, Linux AArch64 or macOS on Apple silicon, and glibc 2.39 or newer on Linux.
 Let Pixi build it from source, with no channel to add; the library arrives as its run dependency, in the environment prefix `mojo build` bakes as runpath.
 
 ```toml
@@ -111,7 +111,7 @@ Registration ends once a loop was polled, and later registrations raise `CONTEND
 UCall writes nothing on its own; a server's or a client's `log` option hands every line to a handler, with state of your own that must outlive the server or client:
 
 ```mojo
-def count(level: LogLevel, line: StringSlice[ImmUntrackedOrigin], mut lines: Int):
+def count(level: LogLevel, line: StringSpan[ImmUntrackedOrigin], mut lines: Int):
     lines += 1
 
 var options = ServerOptions()
@@ -160,9 +160,8 @@ def hand(var request: Request, mut uploads: Uploads):
 
 def store(server: Server, var upload: Request, event_loop: Int) raises Error:
     var received_bytes = 0
-    var pulled = RequestBodyChunk(server)
     while True:
-        server.request_body_chunk(upload, pulled)
+        var pulled = server.request_body_chunk(upload)
         while pulled.status() == Status.DEFERRED:
             _ = server.take_call(event_loop, 1_000)  # this thread's loop receives the bytes
         var chunk = pulled.wait()
@@ -197,9 +196,10 @@ def serve_uploads[
 ```
 
 The pool runs `serve_uploads[ImmOrigin(origin_of(server)), origin_of(uploads)]` over `Serving(Pointer[Server, ImmOrigin(origin_of(server))](to=server), Pointer(to=uploads))`, as the Quickstart runs `serve`.
-A `RequestBodyChunk` and a `Deferred` hold inline the outcome the event loop writes, so the caller declares each once and keeps it in place while its `status` reads `DEFERRED`.
-Mojo copies a returned value, so no verb hands one out.
-Each yields to Mojo's runtime under `await`, and `wait` blocks; both raise the failure, and a pull hands out the bytes, valid until the next pull.
+`Server.request_body_chunk` returns a `RequestBodyChunk` that borrows the server and request through the last read of the chunk.
+Request metadata remains readable, but another pull, a reply or a release raises `CONTENDED` while the chunk is in use.
+Both a pull and a `Deferred` reply hold their outcomes inline while the event loop writes them.
+Use `await` to yield to the runtime or `wait` to block until completion.
 The thread polling a loop finishes that loop's pulls and sends, so there it polls until `status` reads final, as `store` does, rather than waiting or dropping an unfinished slot, both of which wait.
 
 `reply_begin` moves the request into a `ReplyStream`, whose body `reply_append` extends and `reply_end` ends, consuming the stream, and its slot stays `DEFERRED` until every part was sent.
@@ -325,7 +325,7 @@ client.submit(ClientCall.get(String("http+noise://", server.address(0).value(), 
 `generate_noise_keypair` draws a private and public key from the operating system's entropy, and `derive_noise_public_key` recovers the public half of a stored private key.
 IK and KK name the peer through `noise_peer_key`, and `noise_pre_shared_key` and `KeyExchange.X25519_MLKEM768` work as the [C rules](../c/README.md#noise-keys) describe.
 
-The authorizer returns a value through the C calling convention, which Mojo 1.2 was confirmed to lower correctly on Linux x86-64; the CI matrix confirms Linux AArch64 and macOS.
+The authorizer returns a value through the C calling convention.
 
 ## Errors
 

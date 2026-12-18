@@ -186,7 +186,7 @@ struct Error(Copyable, ImplicitlyCopyable, Writable):
             writer: The sink the message is appended to.
         """
         writer.write("UCall: ")
-        if case .Some(name) = self.name:
+        if case .some(name) = self.name:
             writer.write(text_at(name))
         else:
             match self.status:
@@ -199,7 +199,7 @@ struct Error(Copyable, ImplicitlyCopyable, Writable):
                 case _:
                     writer.write("status ", self.status.code)
         writer.write(" [", self.detail, "]")
-        if case .Some(message) = self.message:
+        if case .some(message) = self.message:
             writer.write(": ", text_at(message))
 
 
@@ -212,13 +212,9 @@ def text_at(text: Optional[CString]) -> String:
     Returns:
         A copy of the bytes, since the caller may keep it longer than it wants a raw address.
     """
-    if case .Some(start) = text:
-        var bytes = start.unsafe_bitcast[UInt8]()
-        var length = 0
-        while bytes[unsafe_offset=length] != 0:
-            length += 1
-        return String(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=bytes, length=length))
-    return String("")
+    guard case .some(start) = text else:
+        return String("")
+    return String(unsafe_from_utf8_ptr=start.unsafe_bitcast[UInt8]())
 
 
 # endregion Errors
@@ -242,7 +238,7 @@ struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
     """How many bytes the run covers, since nothing terminates it."""
 
     @staticmethod
-    def of[text_origin: ImmOrigin, //](text: StringSlice[text_origin]) -> BytesView[text_origin]:
+    def of[text_origin: ImmOrigin, //](text: StringSpan[text_origin]) -> BytesView[text_origin]:
         """Views a Mojo string's bytes, which the caller keeps alive across the call.
 
         Parameters:
@@ -254,7 +250,7 @@ struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
         Returns:
             A view of exactly those bytes, with no terminator manufactured.
         """
-        return BytesView[text_origin](text.unsafe_ptr(), c_size_t(text.byte_length()))
+        return BytesView.of(text.as_bytes())
 
     @staticmethod
     def of[bytes_origin: ImmOrigin, //](bytes: Span[Byte, bytes_origin]) -> BytesView[bytes_origin]:
@@ -269,6 +265,8 @@ struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
         Returns:
             A view of exactly those bytes.
         """
+        if len(bytes) == 0:
+            return BytesView[bytes_origin](StaticString("").unsafe_ptr().unsafe_origin_cast[bytes_origin](), 0)
         return BytesView[bytes_origin](bytes.unsafe_ptr(), c_size_t(len(bytes)))
 
     @staticmethod
@@ -293,18 +291,16 @@ struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
     def span[target: Origin](self) -> Span[Byte, target]:
         """Reads a run the library wrote back as a span living as long as `target`.
 
-        The library writes `{NULL, 0}` for an empty run, and a span of no bytes never reads its
-        pointer, so the null needs no branch.
-
         Parameters:
             target: The owner whose lifetime bounds the bytes, such as a request or a response.
 
         Returns:
             The same bytes, owned by `target`.
         """
-        return Span[Byte, target](
-            unsafe_ptr=Pointer[Byte, target](unsafe_from_address=Int(self.data)), length=Int(self.length)
-        )
+        if self.length == 0:
+            return Span[Byte, target]()
+        var data = self.data.unsafe_mut_cast[target.mut]().unsafe_origin_cast[target]()
+        return Span[Byte, target](unsafe_ptr=data, length=Int(self.length))
 
 
 # endregion Byte Runs
@@ -578,10 +574,10 @@ struct LogFormat(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
 
 
 def _log_trampoline[
-    State: AnyType, handler: def(LogLevel, StringSlice[ImmUntrackedOrigin], mut State) thin -> None
+    State: AnyType, handler: def(LogLevel, StringSpan[ImmUntrackedOrigin], mut State) thin -> None
 ](level: c_int, line: BytesView[ImmUntrackedOrigin], context: Pointer[State, MutAnyOrigin]) abi("C"):
     """The `ucall_log_callback_t` of one log sink, instantiated per handler."""
-    handler(LogLevel(level), StringSlice(unsafe_from_utf8=line.span[ImmUntrackedOrigin]()), context[])
+    handler(LogLevel(level), StringSpan(unsafe_from_utf8=line.span[ImmUntrackedOrigin]()), context[])
 
 
 @fieldwise_init
@@ -603,7 +599,7 @@ struct Log(Defaultable, ImplicitlyCopyable, TrivialRegisterPassable):
 
     @staticmethod
     def to[
-        State: AnyType, //, handler: def(LogLevel, StringSlice[ImmUntrackedOrigin], mut State) thin -> None
+        State: AnyType, //, handler: def(LogLevel, StringSpan[ImmUntrackedOrigin], mut State) thin -> None
     ](mut state: State, level: LogLevel = LogLevel.DEBUG, format: LogFormat = LogFormat.HUMAN) -> Self:
         """A sink calling `handler` with every line at or above `level`, on whichever thread made it.
 
@@ -725,6 +721,40 @@ struct NoiseKeyDeriveArguments(ImplicitlyCopyable):
 # endregion Noise Keys
 
 # region Crossing
+
+
+def _read_only[T: AnyType, origin: ImmOrigin](pointer: Pointer[T, origin]) -> Pointer[T, ImmUntrackedOrigin]:
+    return pointer.unsafe_origin_cast[ImmUntrackedOrigin]()
+
+
+def _pointer_in[T: Copyable](ref value: Optional[T]) -> Optional[Pointer[T, ImmUntrackedOrigin]]:
+    """The address of an optional value the caller keeps alive, or `None` for the null the ABI takes."""
+    guard case .some(ref item) = value else:
+        return None
+    return _read_only(Pointer(to=item))
+
+
+def _array[T: Copyable](ref items: List[T]) -> Optional[Pointer[T, ImmUntrackedOrigin]]:
+    """The first element of an array the caller keeps alive, or `None` for an empty one."""
+    if len(items) == 0:
+        return None
+    return _read_only(items.unsafe_ptr())
+
+
+def _outcome_in[origin: MutOrigin](slot: Pointer[Outcome, origin]) -> Pointer[Outcome, MutAnyOrigin]:
+    """Zeroes an outcome slot the caller allocated, as a callee's `alloca` dies with its frame."""
+    var outcome = slot.unsafe_origin_cast[MutAnyOrigin]()
+    outcome[unsafe_offset=0] = Outcome()
+    return outcome
+
+
+def _view_in[
+    origin: MutOrigin
+](slot: Pointer[BytesView[ImmUntrackedOrigin], origin]) -> Pointer[BytesView[ImmUntrackedOrigin], MutAnyOrigin]:
+    """Empties a byte-view slot the caller allocated, for the library to overwrite."""
+    var view = slot.unsafe_origin_cast[MutAnyOrigin]()
+    view[unsafe_offset=0] = BytesView.empty()
+    return view
 
 
 def _cross[Arguments: ImplicitlyCopyable & Deinitable, //](arguments: Arguments, entry: Entry[Arguments]):

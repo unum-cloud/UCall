@@ -42,7 +42,12 @@ from ucall.types import (
     Status,
     Verb,
     _address_of,
+    _array,
     _cross,
+    _outcome_in,
+    _read_only,
+    _pointer_in,
+    _view_in,
 )
 
 # region Signatures
@@ -388,27 +393,13 @@ struct ServerReplyEndArguments(ImplicitlyCopyable):
     var request: Pointer[Address, MutUntrackedOrigin]
 
 
-def _pointer_in[T: Copyable](ref value: Optional[T]) -> Optional[Pointer[T, ImmUntrackedOrigin]]:
-    """The address of an optional value the caller keeps alive, or `None` for the null the ABI takes."""
-    if value:
-        return Pointer[T, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=value.value())))
-    return None
-
-
-def _array[T: Copyable](ref items: List[T]) -> Optional[Pointer[T, ImmUntrackedOrigin]]:
-    """The first element of an array the caller keeps alive, or `None` for an empty one."""
-    if len(items) == 0:
-        return None
-    return Pointer[T, ImmUntrackedOrigin](unsafe_from_address=Int(items.unsafe_ptr()))
-
-
 def _headers[
     origin: ImmOrigin
 ](headers: Span[BytesView[origin], _]) -> Optional[Pointer[BytesView[ImmUntrackedOrigin], ImmUntrackedOrigin]]:
     """The header lines as the ABI's array, their origin erased inside the verb that crosses."""
     if len(headers) == 0:
         return None
-    return Pointer[BytesView[ImmUntrackedOrigin], ImmUntrackedOrigin](unsafe_from_address=Int(headers.unsafe_ptr()))
+    return _read_only(headers.unsafe_ptr().unsafe_bitcast[BytesView[ImmUntrackedOrigin]]())
 
 
 def _parts[
@@ -417,7 +408,7 @@ def _parts[
     """The reply parts as the ABI's array, their origin erased inside the verb that crosses."""
     if len(parts) == 0:
         return None
-    return Pointer[ReplyPart[ImmUntrackedOrigin], ImmUntrackedOrigin](unsafe_from_address=Int(parts.unsafe_ptr()))
+    return _read_only(parts.unsafe_ptr().unsafe_bitcast[ReplyPart[ImmUntrackedOrigin]]())
 
 
 # endregion Arguments
@@ -696,22 +687,6 @@ struct _ServerCore(Movable):
         _ = self.library^
 
 
-def _outcome_in[origin: MutOrigin](slot: Pointer[Outcome, origin]) -> Pointer[Outcome, MutAnyOrigin]:
-    """Zeroes an outcome slot the caller allocated, as a callee's `alloca` dies with its frame."""
-    var outcome = slot.unsafe_origin_cast[MutAnyOrigin]()
-    outcome[unsafe_offset=0] = Outcome()
-    return outcome
-
-
-def _view_in[
-    origin: MutOrigin
-](slot: Pointer[BytesView[ImmUntrackedOrigin], origin]) -> Pointer[BytesView[ImmUntrackedOrigin], MutAnyOrigin]:
-    """Empties a byte-view slot the caller allocated, for the library to overwrite."""
-    var view = slot.unsafe_origin_cast[MutAnyOrigin]()
-    view[unsafe_offset=0] = BytesView.empty()
-    return view
-
-
 def _handle_in[origin: MutOrigin](slot: Pointer[Address, origin], request: Address) -> Pointer[Address, MutAnyOrigin]:
     """Holds `request` in a slot the caller allocated, which a reply clears once it took the request."""
     var handle = slot.unsafe_origin_cast[MutAnyOrigin]()
@@ -792,16 +767,16 @@ struct Server:
         for ref interface in interfaces:
             var views = List[BytesView[ImmUntrackedOrigin]](capacity=len(interface.reply_directories))
             for ref path in interface.reply_directories:
-                views.append(BytesView.of(StringSlice(path)).arguments())
+                views.append(BytesView.of(StringSpan(path)).arguments())
             directories.append(views^)
         var raw = List[NetworkInterfaceArguments](capacity=len(interfaces))
         for index in range(len(interfaces)):
             ref interface = interfaces[index]
             raw.append(
                 NetworkInterfaceArguments(
-                    BytesView.of(StringSlice(interface.address)).arguments(),
+                    BytesView.of(StringSpan(interface.address)).arguments(),
                     _pointer_in(interface.listen_descriptor),
-                    BytesView.of(StringSlice(interface.device_name)).arguments(),
+                    BytesView.of(StringSpan(interface.device_name)).arguments(),
                     interface.security,
                     Int32(-1),
                     _pointer_in(interface.noise_private_key),
@@ -821,16 +796,16 @@ struct Server:
             )
         var tags = List[BytesView[ImmUntrackedOrigin]](capacity=len(options.metrics.tags))
         for ref tag in options.metrics.tags:
-            tags.append(BytesView.of(StringSlice(tag)).arguments())
+            tags.append(BytesView.of(StringSpan(tag)).arguments())
 
         var config = stack_allocation[1, ServerOptionsArguments]().unsafe_origin_cast[MutAnyOrigin]()
         config[unsafe_offset=0] = ServerOptionsArguments(
             _array(raw),
             c_size_t(len(raw)),
             options.log,
-            BytesView.of(StringSlice(options.metrics.address)).arguments(),
+            BytesView.of(StringSpan(options.metrics.address)).arguments(),
             options.metrics.sample_rate,
-            BytesView.of(StringSlice(options.metrics.prefix)).arguments(),
+            BytesView.of(StringSpan(options.metrics.prefix)).arguments(),
             _array(tags),
             c_size_t(len(tags)),
             c_size_t(options.metrics.interval_microseconds),
@@ -845,7 +820,7 @@ struct Server:
             ServerInitArguments(
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer[ServerOptionsArguments, ImmUntrackedOrigin](unsafe_from_address=Int(config)),
+                _read_only(config),
                 None,
             ),
             library.symbols().server_init,
@@ -868,6 +843,13 @@ struct Server:
         if identity != self._identity():
             raise Error(Status.INVALID_ARGUMENT, "the handle belongs to another server")
 
+    def _require_idle(self, request: Request, symbol: StaticString) raises Error:
+        self._refuse_foreign(request._identity)
+        if request._handle == NULL_ADDRESS:
+            self.core.library._check(Outcome(Status.UNINITIALIZED.code, None), symbol)
+        if request._body_pull == _BodyPullState.held:
+            self.core.library._check(Outcome(Status.CONTENDED.code, None), symbol)
+
     def _resolved(self) -> Pointer[ServerOptionsArguments, ImmUntrackedOrigin]:
         """The options as initialization resolved them, read in place. Calls `ucall_server_options`."""
         return self.core.library.symbols().server_options(self.core.handle).value()
@@ -877,18 +859,19 @@ struct Server:
         var resolved = self._resolved()
         if index < 0 or index >= Int(resolved[].interfaces_count):
             return None
-        if case .Some(interfaces) = resolved[].interfaces:
-            return interfaces[unsafe_offset=index]
-        return None
+        guard case .some(interfaces) = resolved[].interfaces else:
+            return None
+        return interfaces[unsafe_offset=index]
 
     def event_loops(self) -> Int:
         """Event loops this server runs, the largest count among its interfaces, each polled by one
         thread at a time."""
         var resolved = self._resolved()
+        guard case .some(interfaces) = resolved[].interfaces else:
+            return 0
         var event_loops = 0
-        if case .Some(interfaces) = resolved[].interfaces:
-            for index in range(Int(resolved[].interfaces_count)):
-                event_loops = max(event_loops, Int(interfaces[unsafe_offset=index].event_loops))
+        for index in range(Int(resolved[].interfaces_count)):
+            event_loops = max(event_loops, Int(interfaces[unsafe_offset=index].event_loops))
         return event_loops
 
     def backend(self) -> Backend:
@@ -908,9 +891,9 @@ struct Server:
         Returns:
             The bound address, or `None` past the last interface.
         """
-        if case .Some(interface) = self._interface(index):
-            return String(unsafe_from_utf8=interface.address.span[ImmUntrackedOrigin]())
-        return None
+        guard case .some(interface) = self._interface(index) else:
+            return None
+        return String(unsafe_from_utf8=interface.address.span[ImmUntrackedOrigin]())
 
     def memory_domain(self, index: Int) -> Optional[Int32]:
         """The NUMA node the kernel ties interface `index`'s device to, or -1.
@@ -921,9 +904,9 @@ struct Server:
         Returns:
             The memory domain to init and poll from, or `None` past the last interface.
         """
-        if case .Some(interface) = self._interface(index):
-            return interface.memory_domain
-        return None
+        guard case .some(interface) = self._interface(index) else:
+            return None
+        return interface.memory_domain
 
     def _add_http_endpoint(
         mut self, path: StaticString, verb: Verb, delivery: BodyDelivery, callback: Address, context: Address
@@ -1283,7 +1266,7 @@ struct Server:
         return view[unsafe_offset=0]
 
     def _named(
-        self, entry: ServerRequestNamed, symbol: StaticString, request: Request, name: StringSlice
+        self, entry: ServerRequestNamed, symbol: StaticString, request: Request, name: StringSpan
     ) raises Error -> BytesView[ImmUntrackedOrigin]:
         """One of the lookups sharing `ServerRequestNamedArguments`."""
         self._refuse_foreign(request._identity)
@@ -1334,7 +1317,7 @@ struct Server:
         ]()
 
     def request_path_parameter(
-        self, ref request: Request, name: StringSlice
+        self, ref request: Request, name: StringSpan
     ) raises Error -> Span[Byte, ImmOrigin(origin_of(request))]:
         """The value the endpoint's template captured under `name`, case-sensitive.
         Calls `ucall_server_request_path_parameter`.
@@ -1350,7 +1333,7 @@ struct Server:
         ).span[ImmOrigin(origin_of(request))]()
 
     def request_query_parameter(
-        self, ref request: Request, name: StringSlice
+        self, ref request: Request, name: StringSpan
     ) raises Error -> Span[Byte, ImmOrigin(origin_of(request))]:
         """The value of query parameter `name`, case-sensitive and still percent-encoded.
         Calls `ucall_server_request_query_parameter`.
@@ -1366,7 +1349,7 @@ struct Server:
         ).span[ImmOrigin(origin_of(request))]()
 
     def request_header(
-        self, ref request: Request, name: StringSlice
+        self, ref request: Request, name: StringSpan
     ) raises Error -> Span[Byte, ImmOrigin(origin_of(request))]:
         """The value of header `name`, matched case-insensitively. Calls `ucall_server_request_header`.
 
@@ -1503,9 +1486,11 @@ struct Server:
             data[unsafe_offset=0].span[ImmOrigin(origin_of(request))](),
         )
 
-    def request_body_chunk(self, mut request: Request, mut into: RequestBodyChunk) raises Error:
-        """Pulls the body bytes of `request` decoded since its last pull into `into`, empty once the
-        body ended; on a buffered endpoint the first pull is the whole body.
+    def request_body_chunk(
+        ref self, mut request: Request
+    ) raises Error -> RequestBodyChunk[origin_of(request), ImmOrigin(origin_of(self))]:
+        """Pulls the next bytes of the request body, empty at the end.
+        On a buffered endpoint the first pull returns the whole body.
         Calls `ucall_server_request_body_chunk`.
 
         The pull is final at once with bytes already decoded, and otherwise finishes as the loop
@@ -1514,20 +1499,9 @@ struct Server:
         arrive while it runs, a pull finding nothing reads `WOULD_BLOCK` instead.
 
         Raises:
-            `Error` with `INVALID_ARGUMENT` for another server's request.
+            `Error` with `INVALID_ARGUMENT` for another server's request or `CONTENDED` while a pull holds it.
         """
-        self._refuse_foreign(request._identity)
-        _ = self.core.library.symbols().outcome_wait(into._outcome())
-        into.outcome = Outcome()
-        _cross(
-            ServerRequestViewArguments(
-                self.core.handle,
-                into._outcome().unsafe_origin_cast[MutUntrackedOrigin](),
-                request._handle,
-                into._data().unsafe_origin_cast[MutUntrackedOrigin](),
-            ),
-            self.core.library.symbols().server_request_body_chunk,
-        )
+        return {self, request}
 
     # endregion Request Reads
 
@@ -1547,7 +1521,7 @@ struct Server:
             `Error` if the reply is refused, leaving `request` with the caller for another reply, or
             `CONNECTION_CLOSED` once the peer left, taking it.
         """
-        self._refuse_foreign(request._identity)
+        self._require_idle(request, "ucall_server_reply_content")
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
         var handle = _handle_in(stack_allocation[1, Address](), request._handle)
         _cross(
@@ -1570,14 +1544,14 @@ struct Server:
         Calls `ucall_server_reply_content`."""
         self.reply_content(request, status, Span[BytesView[ImmUntrackedOrigin], ImmUntrackedOrigin](), body)
 
-    def reply_error(self, mut request: Request, status: HTTPStatus, message: StringSlice) raises Error:
+    def reply_error(self, mut request: Request, status: HTTPStatus, message: StringSpan) raises Error:
         """Replies to `request` with an error `status`, 400 or above, and a plain-text `message`,
         final on return, taking `request`. Calls `ucall_server_reply_error`.
 
         Raises:
             `Error` as `reply_content` does.
         """
-        self._refuse_foreign(request._identity)
+        self._require_idle(request, "ucall_server_reply_error")
         var outcome = _outcome_in(stack_allocation[1, Outcome]())
         var handle = _handle_in(stack_allocation[1, Address](), request._handle)
         _cross(
@@ -1613,7 +1587,7 @@ struct Server:
         Raises:
             `Error` if the reply is refused, leaving `request` with the caller, or fails at once.
         """
-        self._refuse_foreign(request._identity)
+        self._require_idle(request, "ucall_server_reply_vectored")
         var outcome = into._arm("ucall_server_reply_vectored")
         var handle = _handle_in(stack_allocation[1, Address](), request._handle)
         _cross(
@@ -1631,7 +1605,7 @@ struct Server:
         )
         request._handle = handle[unsafe_offset=0]
         if into.status() != Status.DEFERRED:
-            into.wait()
+            into._check()
 
     def reply_begin[
         origin: ImmOrigin
@@ -1654,7 +1628,7 @@ struct Server:
             `Error` if the head is refused, leaving `request` with the caller, or `CONNECTION_CLOSED`
             once the peer left, which ends the reply and takes the request.
         """
-        self._refuse_foreign(request._identity)
+        self._require_idle(request, "ucall_server_reply_begin")
         var outcome = into._arm("ucall_server_reply_begin")
         var handle = _handle_in(stack_allocation[1, Address](), request._handle)
         _cross(
@@ -1670,7 +1644,7 @@ struct Server:
         )
         request._handle = handle[unsafe_offset=0]
         if into.status() != Status.DEFERRED:
-            into.wait()
+            into._check()
         var stream = ReplyStream(request._handle, request._identity)
         request._handle = NULL_ADDRESS
         return stream^
@@ -1721,7 +1695,7 @@ struct Server:
             `Error` with `UNINITIALIZED` for a request a reply or a stream already took, or
             `CONNECTION_CLOSED` once the peer left.
         """
-        self._refuse_foreign(request._identity)
+        self._require_idle(request, "ucall_server_release")
         var status = Status.of(self.core.library.symbols().server_release(self.core.handle, request._handle))
         if status != Status.UNINITIALIZED:
             request._handle = NULL_ADDRESS
@@ -1834,6 +1808,11 @@ struct RequestPart[origin: Origin](ImplicitlyCopyable):
     """Its payload, undecoded."""
 
 
+enum _BodyPullState:
+    case idle
+    case held
+
+
 struct Request(Movable):
     """A received request: a handle kept anywhere, moved to any thread and dropped freely, which the
     verbs of its `Server` read and answer.
@@ -1844,16 +1823,21 @@ struct Request(Movable):
     then holds its slot until the server is freed, and a loop holding too many answers new requests
     503. Its reads point into the received bytes with the request's origin, and every verb refuses
     a request of another server with `INVALID_ARGUMENT` before reading it.
+    While a body pull holds the request, reads remain available but replies, release and further
+    pulls raise `CONTENDED`.
     """
 
     var _handle: Address
     """The `ucall_received_http_request_t`."""
     var _identity: UInt64
     """The identity of the server that received it."""
+    var _body_pull: _BodyPullState
+    """Whether a body pull holds the receive buffer against reuse."""
 
     def __init__(out self, handle: Address, identity: UInt64):
         self._handle = handle
         self._identity = identity
+        self._body_pull = .idle
 
 
 struct ReplyStream(Movable):
@@ -1911,7 +1895,7 @@ struct Deferred:
 
     def _outcome(self) -> Pointer[Outcome, MutAnyOrigin]:
         """The outcome, through the origin the event loop's writes need."""
-        return Pointer[Outcome, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.outcome)))
+        return Pointer(to=self.outcome).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
 
     def _arm(mut self, symbol: StaticString) -> Pointer[Outcome, MutAnyOrigin]:
         """Waits for the previous reply, and hands out the outcome for the next one."""
@@ -1931,9 +1915,11 @@ struct Deferred:
         Raises:
             `Error` carrying the reply's failure.
         """
-        var outcome = self._outcome()
-        _ = self.library.symbols().outcome_wait(outcome)
-        self.library._check(outcome[], self.symbol)
+        _ = self.library.symbols().outcome_wait(self._outcome())
+        self._check()
+
+    def _check(self) raises Error:
+        self.library._check(self._outcome()[], self.symbol)
 
     @always_inline
     def __await__(self) raises Error:
@@ -1941,21 +1927,18 @@ struct Deferred:
         Calls `ucall_outcome_status`."""
         while self.status() == Status.DEFERRED:
             _suspend_async(_requeue)
-        self.wait()
+        self._check()
 
 
-struct RequestBodyChunk:
-    """One pull of a request body, holding inline the outcome and the view the event loop writes.
+struct RequestBodyChunk[origin: MutOrigin, server_origin: ImmOrigin]:
+    """One pull borrowing the request and its server through the last read of the receive buffer.
 
-    The caller declares one and hands it to `Server.request_body_chunk`, which arms it in place
-    after waiting for the previous pull, so it stays where it was declared while `DEFERRED`; one
-    slot serves pull after pull. `status` reads `DEFERRED` until the bytes arrived without
-    blocking, `await` yields to the runtime until then, and `wait` blocks until then; both hand out
-    the bytes, valid until the next pull, or raise the failure. Dropping one that is not final waits
-    for it, as does every wait on the thread polling its loop, which is the one finishing it, so
-    that thread polls until `status` reads final instead.
+    A second pull may recycle the first one's storage.
+    The thread driving the event loop must poll until final before waiting or dropping the pull.
     """
 
+    var _request: Pointer[Request, Self.origin]
+    """The request whose receive buffer becomes available when this pull ends."""
     var library: Library
     """The loaded library, held so the wait can still reach `ucall_outcome_wait`."""
     var outcome: Outcome
@@ -1963,24 +1946,41 @@ struct RequestBodyChunk:
     var data: BytesView[ImmUntrackedOrigin]
     """The bytes the event loop points at once the outcome is final."""
 
-    def __init__(out self, server: Server):
-        """A final, empty slot for pulls of `server`'s requests."""
+    def __init__(
+        out self,
+        ref[Self.server_origin] server: Server,
+        ref[Self.origin] request: Request,
+    ) raises Error:
+        """Starts the pull in its final location. Calls `ucall_server_request_body_chunk`."""
+        server._require_idle(request, "ucall_server_request_body_chunk")
+        request._body_pull = .held
+        self._request = Pointer(to=request)
         self.library = server.core.library
         self.outcome = Outcome()
         self.data = BytesView.empty()
+        _cross(
+            ServerRequestViewArguments(
+                server.core.handle,
+                self._outcome().unsafe_origin_cast[MutUntrackedOrigin](),
+                request._handle,
+                self._data().unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            self.library.symbols().server_request_body_chunk,
+        )
 
     def __deinit__(deinit self):
         """Waits until the pull is final. Calls `ucall_outcome_wait`."""
         _ = self.library.symbols().outcome_wait(self._outcome())
+        self._request[]._body_pull = .idle
         _ = self.library^
 
     def _outcome(self) -> Pointer[Outcome, MutAnyOrigin]:
         """The outcome, through the origin the event loop's writes need."""
-        return Pointer[Outcome, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.outcome)))
+        return Pointer(to=self.outcome).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
 
     def _data(self) -> Pointer[BytesView[ImmUntrackedOrigin], MutAnyOrigin]:
         """The view, through the origin the event loop's writes need."""
-        return Pointer[BytesView[ImmUntrackedOrigin], MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.data)))
+        return Pointer(to=self.data).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
 
     def status(self) -> Status:
         """`DEFERRED` until the bytes arrived, then the pull's final status; never blocks.
@@ -1994,9 +1994,11 @@ struct RequestBodyChunk:
             `Error` with `CONNECTION_CLOSED` for a body cut short, `MALFORMED` for a malformed one,
             or `WOULD_BLOCK` for a pull inside a handler that found nothing.
         """
-        var outcome = self._outcome()
-        _ = self.library.symbols().outcome_wait(outcome)
-        self.library._check(outcome[], "ucall_server_request_body_chunk")
+        _ = self.library.symbols().outcome_wait(self._outcome())
+        return self._check()
+
+    def _check(ref self) raises Error -> Span[Byte, ImmOrigin(origin_of(self))]:
+        self.library._check(self._outcome()[], "ucall_server_request_body_chunk")
         return self._data()[].span[ImmOrigin(origin_of(self))]()
 
     @always_inline
@@ -2005,7 +2007,7 @@ struct RequestBodyChunk:
         Calls `ucall_outcome_status`."""
         while self.status() == Status.DEFERRED:
             _suspend_async(_requeue)
-        return self.wait()
+        return self._check()
 
 
 # endregion Requests
@@ -2093,7 +2095,7 @@ struct ReplyPart[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
     @staticmethod
     def path[
         path_origin: ImmOrigin, //
-    ](directory: Int, relative_path: StringSlice[path_origin], offset: UInt64 = 0, length: UInt64 = 0) -> ReplyPart[
+    ](directory: Int, relative_path: StringSpan[path_origin], offset: UInt64 = 0, length: UInt64 = 0) -> ReplyPart[
         path_origin
     ]:
         """A range of a file beneath one of the interface's reply directories, opened by the event loop.

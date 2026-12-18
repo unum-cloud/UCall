@@ -11,6 +11,7 @@ Date: November 8, 2026
 """
 
 from std.memory import stack_allocation
+from std.runtime._asyncrt import create_raising_task
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from forkunion import CallerExclusivity, Library as ForkUnion, Pool, Topology
@@ -22,6 +23,7 @@ from ucall import (
     CPUClass,
     Client,
     ClientCall,
+    ClientCallOptions,
     ClientOptions,
     Completed,
     Deferred,
@@ -93,6 +95,12 @@ def test_names_come_from_the_library() raises:
     assert_true(library.cpu_class_from_name("serial") == CPUClass.SERIAL, "a CPU class reads back")
     assert_equal(library.key_exchange_name(KeyExchange.X25519_MLKEM768), "x25519-mlkem768")
     assert_true(library.key_exchange_from_name("x25519") == KeyExchange.X25519, "a key exchange reads back")
+    var refusal = Status.SUCCESS
+    try:
+        _ = library.status_from_name(StringSpan[ImmUntrackedOrigin]())
+    except error:
+        refusal = error.status
+    assert_true(refusal == Status.INVALID_ARGUMENT, "an empty status name is refused")
     assert_equal(library.version()[0], 1, "the binding loads only its own major")
     assert_true(library.version_name().startswith("1."), "the version name starts with the major")
 
@@ -100,6 +108,7 @@ def test_names_come_from_the_library() raises:
 def test_percent_escapes_decode_by_mode() raises:
     """Only a query spells a space '+', and a '%' without two hexadecimal digits is refused."""
     var library = Library()
+    assert_equal(len(library.decode_percent(Span[Byte, ImmUntrackedOrigin](), PercentMode.PATH)), 0)
     assert_equal(_text(library.decode_percent("caf%C3%A9+au+lait".as_bytes(), PercentMode.QUERY)), "café au lait")
     assert_equal(_text(library.decode_percent("a+b".as_bytes(), PercentMode.PATH)), "a+b")
     var refusal = Status.SUCCESS
@@ -124,14 +133,6 @@ def test_generated_noise_keys_derive_back() raises:
 # region Server and Client
 
 
-def _owned(bytes: Span[Byte, _]) -> List[Byte]:
-    """A copy of bytes owned by a request, for a reply that takes the request."""
-    var copy = List[Byte](capacity=len(bytes))
-    for byte in bytes:
-        copy.append(byte)
-    return copy^
-
-
 def hello(server: Server, var request: Request):
     """Answers every GET with a fixed greeting."""
     try:
@@ -143,7 +144,7 @@ def hello(server: Server, var request: Request):
 def echo(server: Server, var request: Request):
     """Answers a POST with its own body."""
     try:
-        var body = _owned(server.request_body(request))
+        var body = List[Byte](server.request_body(request))
         server.reply_content(request, HTTPStatus.OK, body)
     except error:
         print("echo:", error)
@@ -173,17 +174,25 @@ def parts(server: Server, var request: Request):
         print("parts:", error)
 
 
+async def _read_chunk(pulled: RequestBodyChunk[_, _]) raises -> List[Byte]:
+    return List[Byte](await pulled)
+
+
+async def _reply_status(sent: Deferred) raises -> Status:
+    await sent
+    return sent.status()
+
+
 def chunks(server: Server, var request: Request):
     """Pulls the body through `request_body_chunk`, which on a buffered endpoint answers it whole, then empty."""
     var body = List[Byte]()
-    var pulled = RequestBodyChunk(server)
     try:
         while True:
-            server.request_body_chunk(request, pulled)
-            var chunk = pulled.wait()
+            var pulled = server.request_body_chunk(request)
+            var chunk = create_raising_task(_read_chunk(pulled)).wait()
             if len(chunk) == 0:
                 break
-            body.extend(chunk)
+            body.extend(chunk^)
         server.reply_content(request, HTTPStatus.OK, body)
     except error:
         print("chunks:", error)
@@ -199,7 +208,7 @@ def score(server: Server, var batch: Batch):
             print("score:", error)
 
 
-def count_line(level: LogLevel, line: StringSlice[ImmUntrackedOrigin], mut lines: Int):
+def count_line(level: LogLevel, line: StringSpan[ImmUntrackedOrigin], mut lines: Int):
     """Counts the server's log lines."""
     lines += 1
 
@@ -263,7 +272,10 @@ def test_server_answers_a_bound_client() raises:
         blocked = error.status
     assert_true(blocked == Status.WOULD_BLOCK, "a bound client's blocking call refuses rather than spins")
     client.submit(ClientCall.get(origin + "/hello"), 0)
-    client.submit(ClientCall.post(origin + "/echo", "ping".as_bytes()), 1)
+    var payload = List[Byte]("ping".as_bytes())
+    var echo_call = ClientCall.post(origin + "/echo", payload)
+    payload[0] = 0
+    client.submit(echo_call^, 1)
     client.submit(ClientCall.get(origin + "/missing"), 2)
     client.submit(ClientCall.get(origin + "/parts"), 3)
     client.submit(ClientCall.post(origin + "/chunks", "chunked body".as_bytes()), 4)
@@ -350,11 +362,11 @@ def test_requests_of_another_server_are_refused() raises:
     var library = Library()
     var kept = Kept()
     var receiving = Server(library, [Interface("127.0.0.1:0", connections=1)])
-    receiving.add_http_endpoint["/kept", keep](Verb.GET, BodyDelivery.BUFFERED, kept)
+    receiving.add_http_endpoint["/kept", keep](Verb.POST, BodyDelivery.BUFFERED, kept)
     var scores = receiving.add_http_pooled_batch_endpoint["/score", score](Verb.POST)
     var other = Server(library, [Interface("127.0.0.1:0", connections=1)])
     var client = Client(receiving, ClientOptions(connections=1), event_loop=0)
-    client.submit(ClientCall.get(String("http://", receiving.address(0).value(), "/kept")))
+    client.submit(ClientCall.post(String("http://", receiving.address(0).value(), "/kept"), "data".as_bytes()))
     var rounds = 0
     while len(kept.requests) == 0 and rounds < 500:
         rounds += 1
@@ -377,6 +389,29 @@ def test_requests_of_another_server_are_refused() raises:
     assert_equal(len(refusals), 3, "every foreign handle was refused")
     for refusal in refusals:
         assert_true(refusal == Status.INVALID_ARGUMENT, "a foreign handle is an invalid argument")
+
+    var pull = receiving.request_body_chunk(request)
+    var chunk = pull.wait()
+    assert_equal(_text(receiving.request_path(request)), "/kept")
+    assert_equal(_text(receiving.request_header(request, "content-length")), "4")
+    refusals.clear()
+    try:
+        _ = receiving.request_body_chunk(request)
+    except error:
+        assert_true(String(error).startswith("UCall: contended ["))
+        refusals.append(error.status)
+    try:
+        receiving.reply_content(request, HTTPStatus.OK, "early".as_bytes())
+    except error:
+        refusals.append(error.status)
+    try:
+        receiving.release(request)
+    except error:
+        refusals.append(error.status)
+    assert_equal(len(refusals), 3)
+    for refusal in refusals:
+        assert_true(refusal == Status.CONTENDED, "a live chunk still borrows the receive buffer")
+    assert_equal(_text(chunk), "data")
 
     var refused = Status.SUCCESS
     try:
@@ -404,7 +439,7 @@ def test_requests_of_another_server_are_refused() raises:
     assert_equal(_text(completed[0].response.value().body()), "kept")
     while sent.status() == Status.DEFERRED:
         _ = receiving.take_call(0, 1_000)
-    sent.wait()
+    assert_true(create_raising_task(_reply_status(sent)).wait() == Status.SUCCESS)
     _ = completed^
     _ = client^
     receiving.stop()
@@ -695,16 +730,20 @@ def hand(var request: Request, mut uploads: Uploads):
     uploads.pending.append(request^)
 
 
-def store(server: Server, var upload: Request, event_loop: Int) raises Error:
+def store(server: Server, var upload: Request, event_loop: Int) raises:
     """Counts an upload's bytes as they arrive and answers the count, polling the upload's own loop
     while it waits."""
     var received_bytes = 0
-    var pulled = RequestBodyChunk(server)
     while True:
-        server.request_body_chunk(upload, pulled)
-        while pulled.status() == Status.DEFERRED:
-            _ = server.take_call(event_loop, 1_000)  # this thread's loop receives the bytes
-        var chunk = pulled.wait()
+        var pulled = server.request_body_chunk(upload)
+        var reading = create_raising_task(_read_chunk(pulled))
+        try:
+            while pulled.status() == Status.DEFERRED:
+                _ = server.take_call(event_loop, 1_000)
+        except error:
+            _ = reading^.wait()
+            raise error
+        var chunk = reading^.wait()
         if len(chunk) == 0:
             break
         received_bytes += len(chunk)
@@ -752,7 +791,8 @@ def test_readme_streamed_upload() raises:
     with pool.unsafe_for_threads[serve_uploads[ImmOrigin(origin_of(server)), origin_of(uploads)]](serving):
         try:
             var upload = List[Byte](length=1 << 20, fill=7)
-            var response = client.post(String("http://", server.address(0).value(), "/upload"), upload)
+            var url = String("http://", server.address(0).value(), "/upload")
+            var response = client.call(ClientCall(Verb.POST, url^, List[String](), upload^, ClientCallOptions()))
             body = String(unsafe_from_utf8=response.body())
         finally:
             server.stop()
