@@ -1,7 +1,7 @@
 # UCall's own checks, behind the settings the shared checks read.
 
 settings(
-    shared_sha256 = "b23b303a32223c54ba5581b2176886a5a52fbed37f68bfd8bdeb9631a6e9402b",
+    shared_sha256 = "8e8298b7509586725835b62c43c46aef4c13a4cbfe1938dc0e2af66836010c3e",
     project_name = "UCall",
     project_namespace = "unum::ucall",
     project_include_prefix = "ucall",
@@ -21,8 +21,10 @@ settings(
     identifier_words_exempt = ["borrow", "borrow_mut", "borrow_raw", "Borrow", "BorrowMut", "Borrowed", "BorrowedFd", "BorrowedHandle"],
     # The static objects that predate the hardening rules; every static UCall keeps is a const table.
     static_objects_kept = [],
-    # Name prefixes of third-party APIs the code calls, whose abbreviations are not this project's to spell out.
-    third_party_identifier_prefixes = ["yyjson_", "Py"],
+    # Patterns that start the names of the third-party APIs the code calls, as `st::` or `io_uring_`: no vocabulary
+    # check judges such a name, nor a member of a value declared with its type.
+    third_party_identifier_prefixes = ["yyjson_", "Py", "std::", "fmt::", "sz_", "sz::", "STRINGZILLA_", "fu_", "fu::", "FORKUNION_", "st::",
+                                       "SMASHTABLE_", "io_uring_"],
     rustfmt_command = "cargo +stable fmt",
     std_collections_baseline_paths = [],
     # Uppercase non-cache CMake names this project publishes, and the third-party and toolchain inputs it sets.
@@ -1190,9 +1192,10 @@ RAFT_PATHS = ["c/ucall/raft.h", "cpp/ucall/raft.hpp", "include/ucall/raft/*.hpp"
 RAFT_REFUSED = "(?i)position|execut|request[ _]id|member|voter|peer|seal|applied|lane"
 
 def _raft_vocabulary(c):
+    hits = c.hits("word")
     refused = []
-    for hit in c.hits("word"):
-        if not hit.line in refused and re.search(RAFT_REFUSED, re.sub("noise_[a-z_]*", "", hit.text)):
+    for hit, line in zip(hits, without_external_names(c, [hit.line for hit in hits], [re.sub("noise_[a-z_]*", "", hit.text) for hit in hits])):
+        if not hit.line in refused and re.search(RAFT_REFUSED, line):
             refused.append(hit.line)
     if not refused:
         return []
@@ -1205,6 +1208,8 @@ inline int probe() { return 0; }
 """))
 example(rejects = "raft_vocabulary", path = "test/network/raft.cpp", text = source_file("test/network/raft.cpp", """/** Executes a command under its request ID and answers the position a member applied. */
 static int probe() { return 0; }
+"""))
+example(accepts = "raft_vocabulary", path = "include/ucall/raft/probe.hpp", text = source_file("include/ucall/raft/probe.hpp", """inline constexpr bool probe_k = std::is_member_object_pointer_v<int>;
 """))
 example(accepts = "raft_vocabulary", path = "include/ucall/raft/probe.hpp", text = source_file("include/ucall/raft/probe.hpp", """/** Proposes a command under its proposal ID, secured for the other replica under
  *  @c noise_replica_keys, and answers its committed generation. */
